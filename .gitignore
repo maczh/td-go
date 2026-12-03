@@ -1,0 +1,4 @@
+# fuzz corpora that pass are kept under testdata/fuzz; the cache is not
+/fuzz
+*.test
+/bench/

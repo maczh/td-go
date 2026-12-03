@@ -1,0 +1,49 @@
+# Two real taosd instances, one per protocol generation the driver supports.
+#
+# TAOS_FQDN is 127.0.0.1 on purpose: the server echoes its own FQDN into the
+# EpSet it sends back on redirects, and a container hostname would not resolve on
+# the host running the tests.
+#
+#   make up     -> both servers
+#   make down   -> remove them and their volumes
+#
+# The 3.4 image lives in tdengine/tsdb: docker.io/tdengine/tdengine was renamed
+# and its tags stop at 3.3.6.x, so tdengine/tdengine:3.4.4.2 does not resolve.
+services:
+  td336:
+    image: tdengine/tdengine:3.3.6.0
+    container_name: td-go-td336
+    hostname: td336
+    environment:
+      TAOS_FQDN: 127.0.0.1
+    ports:
+      - "6130:6030"
+      - "6141:6041"
+    volumes:
+      - td336-data:/var/lib/taos
+    healthcheck:
+      test: ["CMD", "taos", "-s", "select server_version()"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  td344:
+    image: tdengine/tsdb:3.4.4.2
+    container_name: td-go-td344
+    hostname: td344
+    environment:
+      TAOS_FQDN: 127.0.0.1
+    ports:
+      - "6230:6030"
+      - "6241:6041"
+    volumes:
+      - td344-data:/var/lib/taos
+    healthcheck:
+      test: ["CMD", "taos", "-s", "select server_version()"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+volumes:
+  td336-data:
+  td344-data:

@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Generate msgtype's TDMT_* table from TDengine's tmsgdef.h.
+
+The header is an X-macro list: TD_NEW_MSG_SEG opens a segment whose first value
+is (segment index << 8), and each TD_DEF_MSG_TYPE emits two consecutive enum
+members, the request type and its response. That "rsp == req + 1" adjacency is
+the rule transport uses to match a reply to a call, so the generator reproduces
+the C enumeration instead of hand-copying numbers.
+
+Usage:
+    ./gen/gen_msgtype.py [--header PATH] [--out DIR]
+
+The default header is the local TDengine checkout at ver-3.4.4.2; pass a
+different one (for example a `git show ver-3.3.6.0:...` export) to diff two
+server generations against each other.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+DEFAULT_HEADER = os.path.expanduser(
+    "~/Work/go/src/github.com/taosdata/TDengine/include/common/tmsgdef.h")
+DEFAULT_OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "..", "msgtype")
+
+# The macro bodies are guarded by #if defined(TD_MSG_*) and the bare list, which
+# is what the final #else branch feeds to the enum. Locate it by its comment.
+LIST_START = "enum { // WARN: new msg should be appended to segment tail"
+
+SEG_RE = re.compile(r"TD_NEW_MSG_SEG\(\s*(\w+)\s*\)")
+DEF_RE = re.compile(
+    r"TD_DEF_MSG_TYPE\(\s*(\w+)\s*,\s*\"((?:[^\"\\]|\\.)*)\"\s*,"
+    r"\s*(\w+)\s*,\s*(\w+)\s*\)", re.S)
+CLOSE_RE = re.compile(r"TD_CLOSE_MSG_SEG\(\s*(\w+)\s*\)")
+
+
+def strip_comments(text):
+    """Remove // and /* */ comments without touching quoted strings.
+
+    tmsgdef.h keeps retired messages as commented-out TD_DEF_MSG_TYPE lines, and
+    counting one of those shifts every later type up by two, so the comment
+    pass has to come before the token scan.
+    """
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+class Msg:
+    def __init__(self, ident, api, req_struct, rsp_struct, value, segment):
+        self.ident = ident
+        self.api = api
+        self.req_struct = req_struct
+        self.rsp_struct = rsp_struct
+        self.value = value
+        self.segment = segment
+
+
+def extract_list(text):
+    i = text.find(LIST_START)
+    if i < 0:
+        sys.exit("gen_msgtype: %r not found; has tmsgdef.h changed?" % LIST_START)
+    text = text[i:]
+    # The list ends where the guarded region closes: the first "};" after it.
+    j = text.find("};")
+    if j < 0:
+        sys.exit("gen_msgtype: unterminated message list")
+    return text[:j]
+
+
+def parse(text):
+    # Slice on the raw text: the marker that delimits the list is itself a comment,
+    # which strip_comments would otherwise erase.
+    body = strip_comments(extract_list(text))
+    msgs, segments = [], {}
+    seg_index = -1
+    counter = 0
+
+    # Walk the tokens in source order so the enumeration is replayed exactly.
+    tokens = []
+    for m in SEG_RE.finditer(body):
+        tokens.append((m.start(), "seg", m.group(1)))
+    for m in DEF_RE.finditer(body):
+        tokens.append((m.start(), "def", m))
+    for m in CLOSE_RE.finditer(body):
+        tokens.append((m.start(), "close", m.group(1)))
+    tokens.sort(key=lambda t: t[0])
+
+    for _, kind, payload in tokens:
+        if kind == "seg":
+            seg_index += 1
+            segments[payload] = seg_index
+            # TD_NEW_MSG_SEG contributes the TYPE_MIN enumerator itself, so the
+            # first message of a segment lands at (seg << 8) + 1.
+            counter = (seg_index << 8) + 1
+        elif kind == "def":
+            m = payload
+            req = Msg(m.group(1), m.group(2), m.group(3), m.group(4), counter,
+                      seg_index)
+            counter += 1
+            rsp = Msg(m.group(1) + "_RSP", m.group(2) + "-rsp", m.group(3),
+                      m.group(4), counter, seg_index)
+            counter += 1
+            msgs.append(req)
+            msgs.append(rsp)
+    return msgs, segments
+
+
+def go_name(ident):
+    """TDMT_MND_CONNECT -> MndConnect, TDMT_MND_CONNECT_RSP -> MndConnectRsp."""
+    words = ident.split("_")
+    if words[0] == "TDMT":
+        words = words[1:]
+    return "".join(w[:1].upper() + w[1:].lower() for w in words)
+
+
+def emit(msgs, segments):
+    out = []
+    out.append("// Code generated by gen/gen_msgtype.py from TDengine's include/common/"
+               "tmsgdef.h. DO NOT EDIT.")
+    out.append("")
+    out.append("package msgtype")
+    out.append("")
+    out.append("// Type is a TDMT_* message type as it appears in the frame header's")
+    out.append("// msgType field. Types are grouped into segments; a request and its")
+    out.append("// response are adjacent, which is what transport relies on to pair them.")
+    out.append("type Type uint32")
+    out.append("")
+
+    by_seg = {}
+    for m in msgs:
+        by_seg.setdefault(m.segment, []).append(m)
+
+    seg_names = {idx: name for name, idx in segments.items()}
+    for seg in sorted(by_seg):
+        name = seg_names.get(seg, "TDMT_UNKNOWN_MSG")
+        out.append("// Segment %s (%d << 8 = %#06x)." % (name, seg, seg << 8))
+        out.append("const (")
+        for m in by_seg[seg]:
+            out.append("\t%-42s Type = %#06x // \"%s\"" %
+                       (go_name(m.ident), m.value, m.api))
+        out.append(")")
+        out.append("")
+
+    out.append("// apiNames maps a type to the string the server logs for it, which is")
+    out.append("// tMsgInfo's pair entry in tmsgdef.h.")
+    out.append("var apiNames = map[Type]string{")
+    seen = set()
+    for m in msgs:
+        if m.value in seen:
+            # A Go map literal rejects a repeated key, and a collision would mean
+            # the C enumeration is genuinely ambiguous. TestNoValueCollisions fails
+            # loudly rather than letting the table silently drop an entry.
+            continue
+        seen.add(m.value)
+        out.append('\t%s: "%s",' % (go_name(m.ident), m.api))
+    out.append("}")
+    out.append("")
+    out.append("// String names t for logs and error messages, falling back to the raw")
+    out.append("// value for a type this build does not know, so an unknown reply from a")
+    out.append("// newer server is still recognisable in an error.")
+    out.append("func (t Type) String() string {")
+    out.append("\tif s, ok := apiNames[t]; ok {")
+    out.append("\t\treturn s")
+    out.append("\t}")
+    out.append("\treturn fmt.Sprintf(\"msgtype(%#06x)\", uint32(t))")
+    out.append("}")
+    out.append("")
+    out.append("// Rsp returns the type a reply to req carries.")
+    out.append("func (t Type) Rsp() Type { return t + 1 }")
+    out.append("")
+    return "\n".join(out)
+
+
+def oracle_c(msgs, header):
+    """A C program that prints the authoritative value of every name.
+
+    The enumeration in tmsgdef.h is positional, which makes it easy to replay
+    wrongly; this program lets the compiler be the judge. Build and diff its
+    output against --dump:
+
+        python3 gen/gen_msgtype.py --dump > /tmp/py.txt
+        python3 gen/gen_msgtype.py --oracle-c /tmp/oracle.c
+        gcc -I<repo>/include/common -o /tmp/oracle /tmp/oracle.c && /tmp/oracle
+    """
+    lines = [
+        '#include <stdio.h>',
+        '#define TD_MSG_SEG_CODE_',
+        '#include "%s"' % header,
+        '#undef TD_MSG_SEG_CODE_',
+        '#include "%s"' % header,
+        '',
+        'int main(void) {',
+    ]
+    seen = set()
+    for m in msgs:
+        if m.ident in seen:
+            continue
+        seen.add(m.ident)
+        lines.append('    printf("%%s %%04x\\n", "%s", (unsigned) %s);'
+                     % (m.ident, m.ident))
+    lines += ['    return 0;', '}', '']
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--header", default=DEFAULT_HEADER)
+    ap.add_argument("--out", default=os.path.realpath(DEFAULT_OUT))
+    ap.add_argument("--dump", action="store_true",
+                    help="print the table as `NAME 0xVALUE api` instead of Go")
+    ap.add_argument("--oracle-c", metavar="PATH",
+                    help="write a C program that prints the compiler's own values")
+    args = ap.parse_args()
+
+    with open(args.header) as f:
+        text = f.read()
+    msgs, segments = parse(text)
+
+    if args.oracle_c:
+        # The oracle needs an include path the compiler can resolve, so emit the
+        # absolute header path.
+        with open(args.oracle_c, "w") as f:
+            f.write(oracle_c(msgs, os.path.realpath(args.header)))
+        print("wrote %s; compile with -I%s" %
+              (args.oracle_c, os.path.dirname(os.path.realpath(args.header))))
+        return
+
+    if args.dump:
+        for m in msgs:
+            print("%s %04x %s" % (m.ident, m.value, m.api))
+        return
+
+    body = emit(msgs, segments)
+    body = body.replace('package msgtype', 'package msgtype\n\nimport "fmt"', 1)
+    os.makedirs(args.out, exist_ok=True)
+    dest = os.path.join(args.out, "msgtype_gen.go")
+    with open(dest, "w") as f:
+        f.write(body)
+    # The table's column alignment is gofmt's, not ours; running it here keeps a
+    # regenerated file clean without a separate formatting step.
+    if shutil.which("gofmt"):
+        subprocess.run(["gofmt", "-w", dest], check=False)
+    print("wrote %s (%d types, %d segments)" % (dest, len(msgs), len(segments)))
+
+
+if __name__ == "__main__":
+    main()
