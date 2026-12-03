@@ -18,7 +18,7 @@ Milestones are tracked in the repository plan; the honest summary is:
 | `wire` | done, fuzzed | tencode codec: length-prefixed scopes, LEB128, zigzag, `Binary`/`CStr`/`CStrWithLen`, sticky errors |
 | `transport` | done, fuzzed | 62-byte `STransMsgHead` framing, CRC32C/magic seals, transport-layer LZ4, `EpSet`, pipelined `Conn`, endpoint lists and a dial policy |
 | `msgtype`, `errs` | done, generated | 852 message types and 1213 error codes, both regenerated from the C source by `make gen` |
-| `proto` | done, verified against 3.3.6.0 and 3.4.4.2 | version parsing and the four gates, MD5/TOTP/token auth, CONNECT handshake |
+| `proto` | done, verified against 3.3.6.0 and 3.4.4.2 | version parsing and the four gates, MD5/TOTP/token auth, CONNECT handshake, and the write payloads: `VND_SUBMIT` frames (columnar, version 1, with the `SUBMIT_REQ_AUTO_CREATE_TABLE` slot) and their response decoder, `STableMetaRsp` for both table-metadata messages, `STag` values, and the `SVCreateTbReq`/`SVCreateTbBatchReq` encoders |
 | `internal/faked` | done | an in-process taosd: real framing and seals, the mnode's CONNECT answers, a handler per message type |
 | `types` | done | the TSDB data-type table: widths, variable-length and numeric predicates, timestamp precision |
 | `wsx` | done, verified against 3.3.6.0 and 3.4.4.2 | taosadapter's WebSocket transport: handshake, `binary_query`, `fetch_raw_block`, `free_result`, schemaless `insert`, one multiplexed connection |
@@ -49,6 +49,21 @@ string — `SELECT`, `SHOW`, DDL text, `INSERT ... VALUES` — and schemaless te
 for the reason measured below. Routing is decided by operation kind, never by
 guessing at SQL text, and if no adapter is configured a query returns
 `ErrSQLRequiresAdapter`, which is matchable with `errors.Is`.
+
+`proto.SubmitReq` already builds that payload: a columnar `SSubmitReq2Msg`, 16
+big-endian header bytes plus the little-endian body, field for field out of
+`tEncodeSubmitReq`, `tEncodeSSubmitTbData` and `tEncodeColDataVersion0/1`, with
+`proto.DecodeSubmitRsp` for the answer. Around it sits the rest of what the write
+route needs: `proto.DecodeTableMeta` reads an `STableMetaRsp` from either
+generation and yields the uid, schema version, vgroup id and column layout a frame
+is built from; `proto.EncodeTags` writes the `STag` a child table carries;
+`proto.CreateTbReq`/`CreateTbBatchReq` encode `SVCreateTbReq`, and when a submit
+sets `SUBMIT_REQ_AUTO_CREATE_TABLE` the create request rides inside the table slot
+rather than as a separate message. What is missing is the route to send any of it
+on — a table's vgroup has to be resolved to a dnode, which is the next milestone —
+so no native write frame leaves the process yet. Its tests are byte-level: the
+golden frames were derived by transcribing those C encoders a second time in
+Python, and a decoder written from `tDecodeColData` checks every shape round-trips.
 
 ### Why schemaless writes ride the WebSocket too
 
@@ -298,7 +313,17 @@ make test     # CGO_ENABLED=0 go test ./...
 make race     # go test -race ./...
 make fuzz     # frame and codec fuzzers
 make gen      # regenerate msgtype/ and errs/ from the C source, then test them
+make golden   # regenerate the golden wire frames from the Python transcriptions
 ```
+
+The golden frames in `proto/*_test.go` are not what the Go encoders produce -- that
+would only prove the code agrees with itself. `gen/golden_create.py` and
+`gen/golden_submit.py` are a second, independent transcription of the C encoders
+(`tEncodeSVCreateTbReq`, `tEncodeColDataVersion0/1`, and the rest), and
+`gen/golden_apply.py` splices their output into the test files. Hand-copying hex
+into these tests produced two nibble errors that the tests then failed to notice,
+which is why the values are generated text rather than typed literals: if a golden
+changes, the diff says so and `make golden` re-runs the package.
 
 `internal/faked` is the half that needs no server: an in-process taosd that speaks the
 real framing and answers CONNECT the way `mndProcessConnectReq` does, so the layers
@@ -347,7 +372,7 @@ wire/        tencode port: Encoder, Decoder
 transport/   STransMsgHead framing, seals, LZ4 envelope, EpSet, pipelined Conn, endpoints
 msgtype/     generated TDMT_* table (rsp == req + 1)
 errs/        generated TDengine error codes
-proto/       version gates, auth, CONNECT handshake
+proto/       version gates, auth, CONNECT handshake, write payloads (submit, metadata, create-table, tags)
 td/          client API and pool: read path done, native writes planned
 driver/      database/sql on top of td/
 internal/live/  what the TD_LIVE suites agree on
@@ -355,6 +380,6 @@ tmq/         native consumer                               (planned)
 rawblock/    block decoding, from driver-go (MIT)
 wsx/         taosadapter WebSocket transport
 internal/faked/  in-process taosd stand-in
-gen/         the two table generators
+gen/         the message-type and error-code generators, and the golden-frame transcriptions
 compat/      same cases against native / websocket / cgo drivers
 ```

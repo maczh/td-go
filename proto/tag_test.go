@@ -1,0 +1,256 @@
+package proto
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	"github.com/maczh/td-go/types"
+)
+
+// The STag goldens below come from ./gen/golden_create.py, a Python transcription of tTagNew and
+// tPutTagVal (tdataformat.c:3247, :2975) written without reading this package, so agreement means two
+// transcriptions of the C agree rather than that one bug matches another.
+
+const goldTagsTimestampVarChar = "001b00020001000000000a02090068e5cf8b010000040803686579" // 27 bytes
+
+const goldTagsLarge = "20b300020001000000000067000208647a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a" +
+	"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a" +
+	"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a" +
+	"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a04083c797979797979797979" +
+	"7979797979797979797979797979797979797979797979797979797979797979" +
+	"79797979797979797979797979797979797979" // 179 bytes
+
+const goldTagsChild = "001a00020001000000000508080273660a052a00000000000000" // 26 bytes
+
+const goldTagsJSON = "402400020001000000001006616c706861000507000000000000000562657461" +
+	"00080178" // 36 bytes
+
+func i64(v int64) []byte {
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint64(b, uint64(v))
+	return b
+}
+
+// checkSTagHeader asserts the invariant tTagValidateHeader (tdataformat.c:3436) enforces on every
+// blob the server receives: the self-described length is the whole blob, and only the two known flag
+// bits are set.
+func checkSTagHeader(t *testing.T, blob []byte, wantTags int, wantFlags uint8) {
+	t.Helper()
+	if len(blob) < tagHeaderLen {
+		t.Fatalf("blob is %d bytes, shorter than the header", len(blob))
+	}
+	if got := blob[0]; got != wantFlags {
+		t.Errorf("flags = %#02x, want %#02x", got, wantFlags)
+	}
+	if got := binary.LittleEndian.Uint16(blob[1:3]); int(got) != len(blob) {
+		t.Errorf("STag.len = %d, blob is %d bytes", got, len(blob))
+	}
+	if got := binary.LittleEndian.Uint16(blob[3:5]); int(got) != wantTags {
+		t.Errorf("STag.nTag = %d, want %d", got, wantTags)
+	}
+	if got := binary.LittleEndian.Uint32(blob[5:9]); got != tagVersion {
+		t.Errorf("STag.ver = %d, want %d", got, tagVersion)
+	}
+	if got := blob[0] &^ (tagJSON | tagLarge); got != 0 {
+		t.Errorf("unknown tag flags %#02x set", got)
+	}
+}
+
+func TestEncodeTagsGolden(t *testing.T) {
+	tests := []struct {
+		name      string
+		vals      []TagVal
+		hex       string
+		wantFlags uint8
+	}{
+		{
+			// The caller's order is cid 2 then cid 1; the blob has to be 1 then 2, because tTagGet
+			// binary-searches idx[] (tdataformat.c:3380). 001b is flags 00 and len 27, then nTag 0002
+			// and ver 01000000, then the one-byte offsets 00 and 0a, then the entries: 02 09 is cid 1
+			// (zigzag) of type TIMESTAMP followed by eight raw bytes, 04 08 03 686579 is cid 2,
+			// VARCHAR, three length-prefixed bytes.
+			name: "sorted_by_cid",
+			vals: []TagVal{
+				{CID: 2, Type: types.VarChar, Val: []byte("hey")},
+				{CID: 1, Type: types.Timestamp, Val: i64(1700000000000)},
+			},
+			hex:       goldTagsTimestampVarChar,
+			wantFlags: 0,
+		},
+		{
+			// 166 value bytes push the offsets past INT8_MAX, so TD_TAG_LARGE (0x20) is set and the
+			// table is two bytes wide: 20 b300 0200 01000000 then 0000 6700 (0 and 103).
+			name: "large_offsets",
+			vals: []TagVal{
+				{CID: 1, Type: types.VarChar, Val: bytes.Repeat([]byte("z"), 100)},
+				{CID: 2, Type: types.VarChar, Val: bytes.Repeat([]byte("y"), 60)},
+			},
+			hex:       goldTagsLarge,
+			wantFlags: tagLarge,
+		},
+		{
+			// The blob an auto-create write carries: VARCHAR tag 4 and BIGINT tag 5.
+			name: "child_table_tags",
+			vals: []TagVal{
+				{CID: 4, Type: types.VarChar, Val: []byte("sf")},
+				{CID: 5, Type: types.BigInt, Val: i64(42)},
+			},
+			hex:       goldTagsChild,
+			wantFlags: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := EncodeTags(tt.vals)
+			if err != nil {
+				t.Fatalf("EncodeTags: %v", err)
+			}
+			if want := mustHex(t, tt.hex); !bytes.Equal(got, want) {
+				t.Errorf("EncodeTags()\n got %x\nwant %x", got, want)
+			}
+			checkSTagHeader(t, got, len(tt.vals), tt.wantFlags)
+		})
+	}
+}
+
+// TestEncodeTagsLeavesInputAlone pins the copy: encodeTags sorts a clone, so a caller that keeps its
+// tag list in binding order -- stmt2 reuses one list across rows -- does not find it rearranged.
+func TestEncodeTagsLeavesInputAlone(t *testing.T) {
+	vals := []TagVal{
+		{CID: 7, Type: types.Int, Val: i32(1)},
+		{CID: 3, Type: types.Int, Val: i32(2)},
+	}
+	if _, err := EncodeTags(vals); err != nil {
+		t.Fatalf("EncodeTags: %v", err)
+	}
+	if vals[0].CID != 7 || vals[1].CID != 3 {
+		t.Errorf("caller's slice was reordered: %d then %d", vals[0].CID, vals[1].CID)
+	}
+}
+
+func TestEncodeJSONTagsGolden(t *testing.T) {
+	// TD_TAG_JSON makes the entries keyed by name, so CID is ignored and Key is written as a
+	// NUL-terminated string, sorted by strcmp: alpha before beta. 40 2400 0200 01000000 then the
+	// offsets 00 and 10 -- the first entry is 7 bytes of key, one of type, eight of value.
+	vals := []TagVal{
+		{Key: "beta", Type: types.VarChar, Val: []byte("x")},
+		{Key: "alpha", Type: types.BigInt, Val: i64(7)},
+	}
+	got, err := EncodeJSONTags(vals)
+	if err != nil {
+		t.Fatalf("EncodeJSONTags: %v", err)
+	}
+	want := mustHex(t, goldTagsJSON)
+	if !bytes.Equal(got, want) {
+		t.Errorf("EncodeJSONTags()\n got %x\nwant %x", got, want)
+	}
+	checkSTagHeader(t, got, len(vals), tagJSON)
+}
+
+// TestEncodeTagsPassesValueBytesVerbatim covers the rule the package header states: the encoder adds
+// no NUL and trims nothing, so a driver that must reproduce libtaos' stored bytes -- including a
+// trailing NUL on a VARCHAR -- can hand them over as they are.
+func TestEncodeTagsPassesValueBytesVerbatim(t *testing.T) {
+	raw := []byte{0x00, 'a', 0xff, 0x00, 'b'}
+	got, err := EncodeTags([]TagVal{{CID: 1, Type: types.VarBinary, Val: raw}})
+	if err != nil {
+		t.Fatalf("EncodeTags: %v", err)
+	}
+	if !bytes.Contains(got, raw) {
+		t.Errorf("value bytes %x not present verbatim in %x", raw, got)
+	}
+	// The length prefix says five, not four: no truncation at the embedded NUL, which is what
+	// distinguishes tPutBinary from the tPutCStr used for a JSON key.
+	if !bytes.Contains(got, append([]byte{0x05}, raw...)) {
+		t.Errorf("no 5-byte length prefix ahead of the value in %x", got)
+	}
+}
+
+func TestEncodeTagsRejects(t *testing.T) {
+	tests := []struct {
+		name string
+		vals []TagVal
+		json bool
+		want error
+	}{
+		{
+			name: "int_too_short",
+			vals: []TagVal{{CID: 1, Type: types.Int, Val: []byte{1, 2}}},
+			want: ErrBadTag,
+		},
+		{
+			name: "bigint_too_long",
+			vals: []TagVal{{CID: 1, Type: types.BigInt, Val: append(i64(1), 0)}},
+			want: ErrBadTag,
+		},
+		{
+			name: "type_out_of_range",
+			vals: []TagVal{{CID: 1, Type: types.Max, Val: []byte{0}}},
+			want: ErrBadTag,
+		},
+		{
+			// A blob tag lives in an SBlobSet beside the blob, not inside it, which is why tTagNew
+			// has no case for one and neither does this encoder.
+			name: "blob_tag",
+			vals: []TagVal{{CID: 1, Type: types.Blob, Val: []byte("x")}},
+			want: ErrBlobColumn,
+		},
+		{
+			name: "medium_blob_tag",
+			vals: []TagVal{{CID: 1, Type: types.MediumBlob, Val: []byte("x")}},
+			want: ErrBlobColumn,
+		},
+		{
+			name: "json_entry_without_key",
+			vals: []TagVal{{CID: 1, Type: types.VarChar, Val: []byte("x")}},
+			json: true,
+			want: ErrBadTag,
+		},
+		{
+			// tPutCStr writes strlen+1 bytes, so the value after the first NUL would be lost.
+			name: "json_key_with_nul",
+			vals: []TagVal{{Key: "a\x00b", Type: types.VarChar, Val: []byte("x")}},
+			json: true,
+			want: ErrBadTag,
+		},
+		{
+			// One entry wider than STag.len can say: 32767 value bytes plus key and type.
+			name: "one_value_over_int16",
+			vals: []TagVal{{CID: 1, Type: types.VarChar, Val: bytes.Repeat([]byte("a"), 32767)}},
+			want: ErrTagTooLarge,
+		},
+		{
+			// Each entry fits; together with the header and offset table they do not.
+			name: "blob_over_int16",
+			vals: []TagVal{
+				{CID: 1, Type: types.VarChar, Val: bytes.Repeat([]byte("a"), 20000)},
+				{CID: 2, Type: types.VarChar, Val: bytes.Repeat([]byte("b"), 20000)},
+			},
+			want: ErrTagTooLarge,
+		},
+		{
+			name: "more_tags_than_n_tag_holds",
+			vals: make([]TagVal, tagMaxLen+1),
+			want: ErrTooManyTags,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []byte
+			var err error
+			if tt.json {
+				got, err = EncodeJSONTags(tt.vals)
+			} else {
+				got, err = EncodeTags(tt.vals)
+			}
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("EncodeTags error = %v, want %v (encoded %d bytes)", err, tt.want, len(got))
+			}
+			if got != nil {
+				t.Errorf("a rejected tag set returned %d bytes", len(got))
+			}
+		})
+	}
+}

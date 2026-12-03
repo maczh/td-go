@@ -31,7 +31,7 @@ const (
 	Double     Type = 7  // float64
 	VarChar    Type = 8  // length-prefixed bytes
 	Timestamp  Type = 9  // int64, unit decided by the database
-	NChar      Type = 10 // length-prefixed UTF-16LE, four bytes per character
+	NChar      Type = 10 // length-prefixed UCS-4, four bytes per character
 	UTinyInt   Type = 11 // uint8
 	USmallInt  Type = 12 // uint16
 	UInt       Type = 13 // uint32

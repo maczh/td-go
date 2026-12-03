@@ -1,6 +1,6 @@
 GO ?= go
 
-.PHONY: all build test race live vet fmt lint no-cgo fuzz bench tidy gen \
+.PHONY: all build test race live vet fmt lint no-cgo fuzz bench tidy gen golden \
         up down servers container-check
 
 all: no-cgo fmt vet test
@@ -45,6 +45,14 @@ gen:
 	./gen/gen_msgtype.py
 	./gen/gen_errs.py
 	$(GO) test ./msgtype/ ./errs/
+
+# The golden frames are transcribed from the C encoders a second time in Python, so refreshing them
+# is a generation step rather than a paste. The test suite is what notices a real drift: a fixture
+# whose bytes no longer describe the message makes its own test fail.
+golden:
+	./gen/golden_apply.py proto/*_test.go
+	gofmt -w proto/
+	CGO_ENABLED=0 $(GO) test ./proto/
 
 # The version gates, the block layout, the read path and the database/sql adapter are only
 # real against actual servers. Run `make up` first; TD_LIVE is what the live tests wait for.
