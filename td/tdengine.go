@@ -1,11 +1,10 @@
 // Package td is the client API: a connection, a query, and rows you read as Go values.
 //
-// It is the layer a program is written against. Below it sit transports that agree on very
-// little -- wsx speaks taosadapter's WebSocket protocol and is the only one that can run SQL or a
-// schemaless write today, while the native protocol this module is building towards carries
-// stmt2 and raw-block writes, TMQ and structured DDL. Above it sits driver, which adapts all of
-// this to database/sql. td keeps to
-// what every route can do: run a statement, walk a result set.
+// It is the layer a program is written against. Below it sit transports that agree on very little --
+// wsx speaks taosadapter's WebSocket protocol and is the only route that runs SQL or a schemaless write,
+// while the native protocol to taosd itself carries the columnar blocks WriteRows submits. stmt2, TMQ and
+// structured DDL are still to come on that route. Above it sits driver, which adapts all of this to
+// database/sql.
 //
 // A result set arrives as columnar blocks, and that shape shows through here on purpose: Rows
 // reads down one column at a time without materialising a row struct, and no part of this
@@ -13,7 +12,8 @@
 // hold -- a DECIMAL comes back as the text the server meant, a GEOMETRY as its WKB bytes, a
 // NULL as ErrNull rather than as a zero value.
 //
-// The SQL route needs taosadapter; see the README for what works against a bare taosd.
+// The SQL route needs taosadapter and the write route needs Config.Native; see the README for what works
+// against a bare taosd and a bare adapter.
 package td
 
 import (
@@ -36,9 +36,9 @@ const DefaultPort = 6041
 // The zero value is not useful: Endpoints is required. User defaults to root, and the
 // timeouts to the transport's own.
 type Config struct {
-	// Endpoints are taosadapter addresses, as "host:port". TDengine's own client library
-	// calls these the endpoints and uses port 6041; the native port 6030 belongs to taosd and
-	// is a different Config, arrived at through the native route this package gains later.
+	// Endpoints are taosadapter addresses, as "host:port". TDengine's own client library calls these
+	// the endpoints and uses port 6041; the native port 6030 belongs to taosd, is a different server,
+	// and is configured separately as Native.
 	//
 	// More than one means failover: a session dials them in order, starting with the one that
 	// last worked, so a dead adapter costs one connection attempt rather than every one. Pool
@@ -82,6 +82,21 @@ type Config struct {
 	ReadTimeout  time.Duration
 	// MaxFrameBytes is 0 until Pool or Open fills in rawblock's own bound.
 	MaxFrameBytes int64
+
+	// Native are taosd addresses, "host:6030", for the protocol that speaks to the server itself
+	// rather than to taosadapter. This is what WriteRows needs: a submit goes to the vnode that owns
+	// the table, and only taosd has those.
+	//
+	// Leaving it empty leaves a Client with the adapter routes -- SQL through Query and Exec, line
+	// protocols through WriteSchemaless -- and nothing else. Setting it does not open a socket: the
+	// session is created on Open and dialled on the first write, so a pool of idle sessions costs no
+	// taosd connections.
+	Native []string
+	// NativeVersion is the server version the native handshake claims, e.g. "3.4.4.2.community". The
+	// mnode refuses a CONNECT whose version is not its own, so this cannot be guessed. Empty takes
+	// what the adapter reported when the session was opened, which is the right answer whenever both
+	// routes reach one cluster and the version task has not yet learned to probe taosd directly.
+	NativeVersion string
 }
 
 // wsx maps the route-independent part of the config onto the transport that carries SQL.
@@ -124,6 +139,22 @@ var (
 	ErrClosed = errors.New("td: closed")
 	// ErrColumn reports an index outside the result set or a name no column has.
 	ErrColumn = errors.New("td: no such column")
+	// ErrRowLength reports a Row whose value count does not match the columns the write names, which
+	// is a mistake in the caller's data rather than anything the server can be asked about.
+	ErrRowLength = errors.New("td: row has a different number of values than the write has columns")
+	// ErrValue reports a Go value the destination column cannot hold at all -- a string written to
+	// a TIMESTAMP, a []byte to a NCHAR, a value in a BLOB column this route cannot address. Like
+	// ErrType it is a programming mistake rather than a data fault.
+	ErrValue = errors.New("td: value does not fit that column type")
+	// ErrTooLong reports a string, byte slice or NCHAR value whose stored bytes exceed the column's
+	// declared width. It is checked here rather than left to the server because the server's code --
+	// PAR_VALUE_TOO_LONG -- is one a driver must treat as a stale schema cache, which would turn a
+	// bad value into a metadata refresh, a re-encode and the same refusal.
+	ErrTooLong = errors.New("td: value is longer than the column holds")
+	// ErrNoNative reports that a session has no native endpoint to write rows to. Config.Native is
+	// what gives a Client its taosd connection; without it the only writes available are the SQL and
+	// schemaless ones that run on taosadapter.
+	ErrNoNative = errors.New("td: no native endpoint configured")
 )
 
 // Client is one session with the server.
@@ -132,9 +163,13 @@ var (
 // result handles still open on it. A Client is safe for concurrent use -- the transport
 // multiplexes requests by id -- but a result set is not: it belongs to the goroutine that is
 // walking it.
+//
+// native is the optional second half of the session: a set of connections to taosd itself, for
+// what taosadapter does not implement. It is nil unless Config.Native names endpoints.
 type Client struct {
-	ws *wsx.Client
-	db string
+	ws     *wsx.Client
+	db     string
+	native *nativeSession
 }
 
 // Open connects and authenticates, then selects cfg.DB when one is given.
@@ -155,11 +190,23 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 
 // Close ends the session. Result sets opened from this client that are still open are freed by
 // the server when the socket goes, but a caller that wants them gone now closes them first.
+//
+// The native half closes with it. A client that was only ever used to write rows has no adapter
+// socket to shut, so the taosd connections are closed even when there is no WebSocket session.
 func (c *Client) Close() error {
-	if c == nil || c.ws == nil {
+	if c == nil {
 		return nil
 	}
-	return c.ws.Close()
+	var err error
+	if c.ws != nil {
+		err = c.ws.Close()
+	}
+	if c.native != nil {
+		if nerr := c.native.Close(); err == nil {
+			err = nerr
+		}
+	}
+	return err
 }
 
 // Err reports the fault that made this session unusable, or nil. A transport that died under a

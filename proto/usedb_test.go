@@ -1,9 +1,11 @@
 package proto
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -500,5 +502,81 @@ func TestUseDbRspTailAbsentAndPartial(t *testing.T) {
 	}
 	if !rsp.HasTail || rsp.Flags != 1 || rsp.Precision != 0 {
 		t.Errorf("flags-only tail decoded as %+v", rsp)
+	}
+}
+
+// TestDecodeUseDbReq reads back what a driver writes, which is how the fake knows which database a
+// connection is asking about and whether its cache is already current (mndDb.c:2490).
+func TestDecodeUseDbReq(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		want UseDbReq
+	}{
+		{
+			// The inserter's first look at a database whose uid it learned from CONNECT: the name and
+			// the uid, and the version that forces the mnode to send the whole layout (mndDb.c:2490-2492).
+			name: "first use",
+			hex:  goldUseDbReq,
+			want: UseDbReq{DBFName: "1.d", DBID: 100, VGVersion: InvalidVGVersion},
+		},
+		{
+			// A driver that has the database cached sends the four stamps back, and an unchanged
+			// database is answered with no vgroup list at all.
+			name: "warm",
+			hex:  goldUseDbReqStale,
+			want: UseDbReq{DBFName: "1.d", DBID: 100, VGVersion: 7, NumOfTable: 3, StateTs: 1700000000000},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			full := mustHex(t, tt.hex)
+			got, err := DecodeUseDbReq(full)
+			if err != nil {
+				t.Fatalf("DecodeUseDbReq: %v", err)
+			}
+			if !reflect.DeepEqual(got, &tt.want) {
+				t.Errorf("DecodeUseDbReq() = %+v, want %+v", got, tt.want)
+			}
+			if again := got.Encode(); !bytes.Equal(again, full) {
+				t.Errorf("re-encoding the request changed it\n got %x\nwant %x", again, full)
+			}
+		})
+	}
+}
+
+func TestDecodeUseDbReqRejects(t *testing.T) {
+	full := mustHex(t, goldUseDbReqStale)
+
+	// The scope lies about its length, so a reader following it runs past the message.
+	over := append([]byte(nil), full...)
+	binary.LittleEndian.PutUint32(over, uint32(len(over)+8))
+	if _, err := DecodeUseDbReq(over); !errors.Is(err, ErrBadUseDbReq) {
+		t.Errorf("an oversized scope: error = %v, want it to wrap %v", err, ErrBadUseDbReq)
+	}
+
+	// A name longer than TSDB_DB_FNAME_LEN cannot have come from taosd, whose fixed array refuses it
+	// (tencode.h:508-528).
+	e := wire.NewEncoder()
+	e.Start()
+	e.CStr(strings.Repeat("d", dbFNameMaxLen+1))
+	e.I64(0)
+	e.I32(-1)
+	e.I32(0)
+	e.I64(0)
+	e.End()
+	if _, err := DecodeUseDbReq(e.Bytes()); !errors.Is(err, ErrBadUseDbReq) {
+		t.Errorf("a %d character database name: error = %v, want it to wrap %v",
+			dbFNameMaxLen+1, err, ErrBadUseDbReq)
+	}
+
+	// Cut before each field so the decoder cannot have read the whole list.
+	for _, cut := range []int{0, 1, 4, 5, 13, 17, 21, len(full) - 1} {
+		if cut >= len(full) {
+			continue
+		}
+		if _, err := DecodeUseDbReq(full[:cut]); !errors.Is(err, ErrBadUseDbReq) {
+			t.Errorf("truncating to %d bytes: error = %v, want it to wrap %v", cut, err, ErrBadUseDbReq)
+		}
 	}
 }

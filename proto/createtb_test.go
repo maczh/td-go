@@ -40,11 +40,11 @@ const goldCreateBatch = "ce00000004620000000003743100000000000000000000000000000
 	"01000000000508080273660a052a00000000000000020000000467696400046c" +
 	"6f6300000000000000000000000000000000" // 210 bytes
 
-const goldCreateRsp336 = "9200000000000000010000000374310003737400026400640000000000000002" +
+const goldCreateRsp336 = "8e00000000000000010000000374310003737400026400640000000000000002" +
 	"0000000300000000020500000001000000000100000000000000020000000000" +
 	"0007000000090010020374730006000804046375720008002006056e6f746500" +
 	"0801100804676964000501100a046c6f63000200010000000000000400010000" +
-	"00000000060001000000000000000000000003000000" // 150 bytes
+	"000000000600010000000000000000000000" // 146 bytes
 
 const goldCreateRsp344 = "b100000000000000010000000374310003737400026400640000000000000002" +
 	"0000000300000000020500000001000000000100000000000000020000000000" +
@@ -54,6 +54,10 @@ const goldCreateRsp344 = "b10000000000000001000000037431000373740002640064000000
 	"000000000000000000000000000000000003000000" // 181 bytes
 
 const goldCreateRspNoMeta = "0c000000010200000000000000000000" // 16 bytes
+
+// goldCreateRspNoMeta336 is the same refusal from a 3.3.6.0 vnode, which stops at the presence flag and so
+// is 12 bytes -- the size createRspMinLen is derived from.
+const goldCreateRspNoMeta336 = "080000000102000000000000" // 12 bytes
 
 const goldCreateBatchRsp = "c600000004b10000000000000001000000037431000373740002640064000000" +
 	"0000000002000000030000000002050000000100000000010000000000000002" +
@@ -241,21 +245,25 @@ func TestCreateTbBatchReqRejects(t *testing.T) {
 
 func TestDecodeCreateTbRspBothGenerations(t *testing.T) {
 	tests := []struct {
-		name string
-		hex  string
+		name  string
+		hex   string
+		tail  bool
+		index int32
 	}{
-		{"3.3.6.0", goldCreateRsp336},
-		{"3.4.4.2", goldCreateRsp344},
+		// The 3.3.6.0 reply has no index at all (tmsg.c:11195 at that tag), so the metadata owns every
+		// byte left in the scope and the field stays at zero.
+		{"3.3.6.0", goldCreateRsp336, false, 0},
+		{"3.4.4.2", goldCreateRsp344, true, 3},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := wire.NewDecoder(mustHex(t, tt.hex))
-			rsp, err := decodeCreateTbRsp(d)
+			rsp, err := decodeCreateTbRsp(d, tt.tail)
 			if err != nil {
 				t.Fatalf("decodeCreateTbRsp: %v", err)
 			}
-			if rsp.Code != 0 || rsp.Index != 3 {
-				t.Errorf("code, index = %d, %d, want 0, 3", rsp.Code, rsp.Index)
+			if rsp.Code != 0 || rsp.Index != tt.index {
+				t.Errorf("code, index = %d, %d, want 0, %d", rsp.Code, rsp.Index, tt.index)
 			}
 			if rsp.Meta == nil {
 				t.Fatal("the metadata was not decoded")
@@ -272,11 +280,38 @@ func TestDecodeCreateTbRspBothGenerations(t *testing.T) {
 	}
 }
 
+// TestDecodeCreateTbRspRefusesTheOtherGeneration is why the flag is a caller's argument rather than
+// something read off the bytes. What the two directions cost is not symmetric, and only one of them is
+// loud: a 3.3.6.0 reply decoded as a 3.4 one loses the last four bytes of its metadata and says so, while
+// a 3.4 reply decoded as 3.3.6.0 is accepted in silence. A decoder that guessed would therefore answer a
+// real 3.4 batch with the metadata of the table and no index at all -- a table the driver knows everything
+// about except which slot of the request it answers.
+func TestDecodeCreateTbRspRefusesTheOtherGeneration(t *testing.T) {
+	short := mustHex(t, goldCreateRsp336)
+	if _, err := decodeCreateTbRsp(wire.NewDecoder(short), true); !errors.Is(err, ErrShortTableMeta) {
+		t.Errorf("decoding a 3.3.6.0 reply as 3.4: err = %v, want %v", err, ErrShortTableMeta)
+	}
+
+	// The metadata's own tail is gated on the end of its scope (tmsg.c:13171 and 13194, where rversion
+	// joins the list), so the four bytes this caller refused to reserve disappear into it.
+	long := mustHex(t, goldCreateRsp344)
+	rsp, err := decodeCreateTbRsp(wire.NewDecoder(long), false)
+	if err != nil {
+		t.Fatalf("a 3.4 reply read as 3.3.6.0 was refused (%v); the assertion below is that it is not", err)
+	}
+	if rsp.Meta == nil || rsp.Meta.TableName != "t1" {
+		t.Errorf("Meta = %+v, want the table still described", rsp.Meta)
+	}
+	if rsp.Index != 0 {
+		t.Errorf("Index = %d, want the field never read", rsp.Index)
+	}
+}
+
 func TestDecodeCreateTbRspWithoutMeta(t *testing.T) {
 	// A failure answers with no metadata at all (tmsg.c:22106 writes the presence flag as 0), which is
 	// the shape a duplicate-key or wrong-vgroup reply has.
 	d := wire.NewDecoder(mustHex(t, goldCreateRspNoMeta))
-	rsp, err := decodeCreateTbRsp(d)
+	rsp, err := decodeCreateTbRsp(d, true)
 	if err != nil {
 		t.Fatalf("decodeCreateTbRsp: %v", err)
 	}
@@ -289,7 +324,7 @@ func TestDecodeCreateTbRspWithoutMeta(t *testing.T) {
 }
 
 func TestDecodeCreateTbBatchRsp(t *testing.T) {
-	rsps, err := DecodeCreateTbBatchRsp(mustHex(t, goldCreateBatchRsp))
+	rsps, err := DecodeCreateTbBatchRsp(mustHex(t, goldCreateBatchRsp), true)
 	if err != nil {
 		t.Fatalf("DecodeCreateTbBatchRsp: %v", err)
 	}
@@ -321,17 +356,29 @@ func TestDecodeCreateTbBatchRspRejects(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := DecodeCreateTbBatchRsp(mustHex(t, tt.hex)); err == nil {
+			if _, err := DecodeCreateTbBatchRsp(mustHex(t, tt.hex), true); err == nil {
 				t.Errorf("DecodeCreateTbBatchRsp accepted %s", tt.hex)
 			}
 		})
 	}
+	// A count the message could not hold even one of. C mallocs nRsps * sizeof(SVCreateTbRsp) before it
+	// reads the first response (tmsg.c:20658), so half a billion of them is ~16 GB asked for on trust;
+	// the bound has to land before the allocation, which is why this case is not in the table above.
+	e := wire.NewEncoder()
+	e.Start()
+	e.I32v(500_000_000)
+	e.Raw(mustHex(t, goldCreateRspNoMeta))
+	e.End()
+	if _, err := DecodeCreateTbBatchRsp(e.Bytes(), true); !errors.Is(err, ErrBadCreateRsp) {
+		t.Errorf("500000000 responses: error = %v, want it to wrap %v", err, ErrBadCreateRsp)
+	}
+
 	// Truncated at every boundary, including inside an embedded metadata reply.
 	for _, cut := range []int{0, 1, 4, 5, 6, 10, 100, 150, 201} {
 		if cut >= len(full) {
 			continue
 		}
-		if _, err := DecodeCreateTbBatchRsp(full[:cut]); err == nil {
+		if _, err := DecodeCreateTbBatchRsp(full[:cut], true); err == nil {
 			t.Errorf("truncating to %d bytes decoded without error", cut)
 		}
 	}
@@ -572,5 +619,112 @@ func TestDecodeCreateTbReqRejects(t *testing.T) {
 		if _, err := DecodeCreateTbBatchReq(full[:cut]); err == nil {
 			t.Errorf("a batch cut to %d of %d bytes decoded without error", cut, len(full))
 		}
+	}
+}
+
+// TestEncodeCreateTbRspBothGenerations writes the reply a vnode gives an auto-create write and checks it
+// against the generator's transcription of tEncodeSVCreateTbRsp (tmsg.c:22102). The metadata sits inside
+// with no scope of its own, so the only thing keeping index from being read as rversion is that the
+// encoder and decoder agree on where the metadata ends -- which is what the tail argument decides.
+func TestEncodeCreateTbRspBothGenerations(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		tail bool
+	}{
+		{"3.3.6.0", goldCreateRsp336, false},
+		{"3.4.4.2", goldCreateRsp344, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			full := mustHex(t, tt.hex)
+			rsp := CreateTableRsp{Code: 0, Index: 3, Meta: wantMeta()}
+			got, err := EncodeCreateTbRsp(&rsp, tt.tail)
+			if err != nil {
+				t.Fatalf("EncodeCreateTbRsp: %v", err)
+			}
+			if !bytes.Equal(got, full) {
+				t.Errorf("EncodeCreateTbRsp()\n got %x\nwant %x", got, full)
+			}
+
+			// The path the fake server takes: read what the driver asked, answer with metadata it
+			// already holds in decoded form.
+			back, err := decodeCreateTbRsp(wire.NewDecoder(full), tt.tail)
+			if err != nil {
+				t.Fatalf("decodeCreateTbRsp: %v", err)
+			}
+			again, err := EncodeCreateTbRsp(&back, tt.tail)
+			if err != nil {
+				t.Fatalf("EncodeCreateTbRsp after decode: %v", err)
+			}
+			if !bytes.Equal(again, full) {
+				t.Errorf("decode then encode changed the response\n got %x\nwant %x", again, full)
+			}
+		})
+	}
+
+	// A refusal has no metadata, and that is the same shape in either release: the presence flag is 0,
+	// so nothing after the code is metadata's business (tmsg.c:22106). 513 is the fixture's stand-in for
+	// any refusal code; the value is not what this is about.
+	for _, tt := range []struct {
+		name string
+		hex  string
+		tail bool
+	}{
+		{"3.3.6.0", goldCreateRspNoMeta336, false},
+		{"3.4.4.2", goldCreateRspNoMeta, true},
+	} {
+		got, err := EncodeCreateTbRsp(&CreateTableRsp{Code: 513}, tt.tail)
+		if err != nil {
+			t.Fatalf("EncodeCreateTbRsp of a refusal: %v", err)
+		}
+		if want := mustHex(t, tt.hex); !bytes.Equal(got, want) {
+			t.Errorf("%s refusal\n got %x\nwant %x", tt.name, got, want)
+		}
+	}
+}
+
+// TestEncodeCreateTbBatchRsp pins the batch envelope: a varint count, then one scope per response
+// (tEncodeSVCreateTbBatchRsp, tmsg.c:20641), and the responses keep their own index rather than being
+// assumed to arrive in request order.
+func TestEncodeCreateTbBatchRsp(t *testing.T) {
+	full := mustHex(t, goldCreateBatchRsp)
+	rsps, err := DecodeCreateTbBatchRsp(full, true)
+	if err != nil {
+		t.Fatalf("DecodeCreateTbBatchRsp: %v", err)
+	}
+	got, err := EncodeCreateTbBatchRsp(rsps, true)
+	if err != nil {
+		t.Fatalf("EncodeCreateTbBatchRsp: %v", err)
+	}
+	if !bytes.Equal(got, full) {
+		t.Errorf("EncodeCreateTbBatchRsp()\n got %x\nwant %x", got, full)
+	}
+
+	// Out of order is legal, and the decoder has to be able to tell which response answers which
+	// request from the bytes rather than the position.
+	swapped, err := EncodeCreateTbBatchRsp([]CreateTableRsp{
+		{Code: 513, Index: 1},
+		{Code: 0, Index: 0, Meta: wantMeta()},
+	}, true)
+	if err != nil {
+		t.Fatalf("EncodeCreateTbBatchRsp of a reordered batch: %v", err)
+	}
+	back, err := DecodeCreateTbBatchRsp(swapped, true)
+	if err != nil {
+		t.Fatalf("DecodeCreateTbBatchRsp of a reordered batch: %v", err)
+	}
+	if len(back) != 2 || back[0].Index != 1 || back[1].Index != 0 || back[1].Meta == nil {
+		t.Errorf("reordered batch decoded as %+v", back)
+	}
+
+	// An empty batch is a message, not an error: the server that created nothing answers with a zero
+	// count, and a caller must be able to tell that apart from a transport failure.
+	none, err := EncodeCreateTbBatchRsp(nil, true)
+	if err != nil {
+		t.Fatalf("EncodeCreateTbBatchRsp(nil): %v", err)
+	}
+	if got, err := DecodeCreateTbBatchRsp(none, true); err != nil || len(got) != 0 {
+		t.Errorf("the empty batch decoded as %+v, %v", got, err)
 	}
 }

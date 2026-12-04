@@ -123,11 +123,19 @@ func MustParseVersion(text string) Version {
 // driver that reports a server's version string sends that version's number.
 func (v Version) CompatVer() int32 { return v.Num }
 
+// AtLeast34 is the boundary the protocol moved on: TRANS_VER became 3 and magicNum became a CRC32C of
+// the frame (Seal), and 3.4's encoders append reply fields that 3.3.x's stop before -- flags and
+// precision on SUseDbRsp (tmsg.c:11044-11045 against tag tmsg.c:5127), and everything from rversion
+// on in STableMetaRsp (tmsg.c:12800 against tag tmsg.c:6349).
+func (v Version) AtLeast34() bool {
+	return v.Major > 3 || (v.Major == 3 && v.Minor >= 4)
+}
+
 // Seal is protocol gate 1: TRANS_VER became 3 in 3.4.0.0, which is also when
 // magicNum turned into a CRC32C of the frame. Everything up to 3.3.x is framed
 // with version 2 and the constant magic number.
 func (v Version) Seal() transport.Seal {
-	if v.Major > 3 || (v.Major == 3 && v.Minor >= 4) {
+	if v.AtLeast34() {
 		return transport.SealCRC
 	}
 	return transport.SealMagicV2

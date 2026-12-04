@@ -23,15 +23,16 @@ Milestones are tracked in the repository plan; the honest summary is:
 | `types` | done | the TSDB data-type table: widths, variable-length and numeric predicates, timestamp precision |
 | `wsx` | done, verified against 3.3.6.0 and 3.4.4.2 | taosadapter's WebSocket transport: handshake, `binary_query`, `fetch_raw_block`, `free_result`, schemaless `insert`, one multiplexed connection |
 | `rawblock` | done, from wire captures of both generations | the columnar `SSDataBlock` decoder: bitmap-nulled fixed columns, offset-list variable columns, DECIMAL/GEOMETRY/BLOB, without `unsafe` |
-| `td` | read path and schemaless write done, verified live | the client API: `Open`, `Pool`, `Query`, `Exec`, `Use`, `WriteSchemaless`, and typed getters that read the block rather than text |
+| `td` | read and native write done, verified live | the client API: `Open`, `Pool`, `Query`, `Exec`, `Use`, `WriteRows` (native `VND_SUBMIT`, with auto-create), `WriteSchemaless`, and typed getters that read the block rather than text |
 | `driver` | done, verified live | `database/sql`: `sql.Open("tdengine", dsn)`, argument interpolation, the four `Rows` metadata interfaces, pool health checks |
 | `tmq` | not yet written | TMQ consumer |
 
 `proto.Dial` completes a real native handshake today, and `wsx.Dial` completes a real
 adapter session and reads rows back as columnar blocks — the parts of the protocol that
 cannot be faked convincingly. `td` is usable against a taosadapter now, for everything the
-SQL route carries, and `driver` puts it behind `database/sql`. The native write paths sit
-above both.
+SQL route carries, and `driver` puts it behind `database/sql`. Give the same `td` session
+`Config.Native` and `WriteRows` submits on the native protocol instead, verified live against
+both target generations.
 
 ## Why SQL needs taosadapter
 
@@ -42,8 +43,9 @@ porting roughly 240k lines of parser, planner, and catalog code, so td-go does n
 do it.
 
 What the native protocol carries, td-go speaks natively: connect and
-authenticate, heartbeat, endpoint redirection, and — once the write milestone
-lands — `VND_SUBMIT` (stmt2, raw block) and TMQ consumption. Everything the
+authenticate, heartbeat, endpoint redirection, and `VND_SUBMIT` — the columnar
+rows `td.WriteRows` sends. `stmt2` binding and TMQ consumption are still ahead.
+Everything the
 client has to think about first is routed to taosadapter (`/ws` on 6041): a SQL
 string — `SELECT`, `SHOW`, DDL text, `INSERT ... VALUES` — and schemaless text,
 for the reason measured below. Routing is decided by operation kind, never by
@@ -59,11 +61,18 @@ generation and yields the uid, schema version, vgroup id and column layout a fra
 is built from; `proto.EncodeTags` writes the `STag` a child table carries;
 `proto.CreateTbReq`/`CreateTbBatchReq` encode `SVCreateTbReq`, and when a submit
 sets `SUBMIT_REQ_AUTO_CREATE_TABLE` the create request rides inside the table slot
-rather than as a separate message. What is missing is the route to send any of it
-on — a table's vgroup has to be resolved to a dnode, which is the next milestone —
-so no native write frame leaves the process yet. Its tests are byte-level: the
-golden frames were derived by transcribing those C encoders a second time in
-Python, and a decoder written from `tDecodeColData` checks every shape round-trips.
+rather than as a separate message. `td.WriteRows` sends all of it: the batch is
+routed by hashing the table's full name into the database's vgroup ranges
+(`proto.Route`), so the frame reaches the dnode that owns the table, and the
+answer is decoded per generation — a 3.4 vnode names the request each create
+answer belongs to, a 3.3.6.0 one does not, and reading one as the other swallows
+bytes instead of failing. What the route does not carry yet is `stmt2` binding and
+a BLOB column, both refused rather than approximated (`ErrBlobColumn`). Its tests
+are byte-level — the golden frames were derived by transcribing those C encoders a
+second time in Python, and a decoder written from `tDecodeColData` checks every
+shape round-trips — and the live suite writes to both generations and reads every
+value back with SQL, which is the only check that a frame the server accepts is a
+frame the server understood.
 
 ### Why schemaless writes ride the WebSocket too
 
@@ -137,9 +146,11 @@ Two spellings there are traps, both measured against the two adapter generations
    | 3.4.4.2 | `3.4.4.2.community` | `3.4.4.3.community` — same /100 bucket, same edition | `3.4.4.3`, `3.3.6.0` |
 
    So td-go needs the server version up front: set `ConnectReq.ServerVersion`.
-   Learning it on its own -- through the adapter, or by reading `compatibilityVer` off a reply
-   header -- arrives with the native route, which is where a wrong guess has to be recovered from.
-   The WebSocket route already learns the version from the adapter's own answer.
+   The WebSocket route learns it from the adapter's own answer, and a `Client` with `Config.Native`
+   hands that same string to the native `CONNECT` — the mnode refuses a version that is not its own,
+   so a session that reached both is the evidence the claim was right. `Config.NativeVersion`
+   overrides it for the cluster where an adapter fronts a differently versioned dnode, which is the
+   one mistake only a live run can see.
 2. **Frame generation differs.** Up to 3.3.6.0 uses `TRANS_VER = 2` with the
    constant magic `0x5f375a86` and no checksum. 3.4.4.2 uses `TRANS_VER = 3` and
    fills `magicNum` with a CRC32C over the whole frame (`rpcCrcEnable` defaults to
@@ -249,6 +260,55 @@ A NULL is `ErrNull` rather than a zero value, a getter the column cannot answer 
 and a BIGINT UNSIGNED above `MaxInt64` read into an int64 is `ErrRange` — so a missing reading
 cannot be reported as a temperature of 0.
 
+Writes go natively, which means no SQL text is built and no parser is asked to read one back:
+
+```go
+c, err := td.Open(ctx, td.Config{
+	Endpoints: []string{"127.0.0.1:6041"}, // taosadapter, which carries SQL
+	Native:    []string{"127.0.0.1:6030"}, // taosd, which carries the rows
+	User:      "root", Password: "taosdata", DB: "weather",
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer c.Close()
+
+n, err := c.WriteRows(ctx, "",
+	// No Stable: the table has to exist. A Go nil is a stored NULL, td.None says nothing about
+	// the column, so its default applies instead.
+	td.Batch{Table: "dev1", Rows: []td.Row{
+		{time.Now(), 21.5, nil},
+		{time.Now().Add(time.Second), 22.0, td.None},
+	}},
+	// With a Stable, the child table's create rides inside the submit, so the first write to a new
+	// device needs no DDL round trip. A nil tag is absent from the STag rather than present and zero.
+	td.Batch{Table: "dev2", Stable: "meters", Tags: []any{"SF", int32(3)}, Rows: []td.Row{
+		{time.Now(), 12.5, "L1"},
+	}},
+)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(n, "rows stored") // the server's count, not the number of rows handed in
+```
+
+`n` counts what landed, because it is read out of the submit response. A refusal that a refreshed
+vgroup layout or table schema could fix is retried inside the call; anything else comes back with the
+TDengine code wrapped in it, and since an `errs.Code` is itself an `error`, the refusal is matchable:
+
+```go
+if errors.Is(err, errs.ParTableNotExist) { ... }   // a Batch.Table the mnode has never heard of
+```
+
+Without `Config.Native`, `WriteRows` reports `ErrNoNative` rather than quietly routing the write
+through the adapter.
+
+One deployment constraint: taosd answers the handshake with the address it registered itself under,
+and a submit is then sent to the dnode that owns the table's vgroup at *that* address. So the host
+name in `Config.Native` has to be one the client can resolve and reach, not the mapped port of a
+container. `docker exec`-style setups and any host on the taosd's own network satisfy this; a client
+outside an isolated compose network does not, and fails at the write rather than at the encoding.
+
 The same session behind `database/sql`:
 
 ```go
@@ -340,7 +400,15 @@ be. It is skipped unless `TD_LIVE=1`:
 ```sh
 make up      # tdengine/tdengine:3.3.6.0 and tdengine/tsdb:3.4.4.2
 make live
+make live-native   # the native write suite, inside each server's own network namespace
 ```
+
+`make live-native` exists because `td/native_live_test.go` cannot run from the host. A submit is
+sent to the dnode that owns the table's vgroup at the address that dnode registered, which is
+`127.0.0.1:6030` inside its own container, so a host-side write fails on the way to the server rather
+than in the encoder — an apparent pass would prove nothing and an apparent failure would blame the
+wrong layer. The target builds a static test binary, copies it into each container, and runs only that
+generation's subtests there.
 
 `wsx/live_test.go`, `td/live_test.go`, `td/schemaless_live_test.go` and
 `driver/live_test.go` are the other half of the

@@ -41,10 +41,11 @@ const submitAutoCreate = 0x1
 // tail of the metadata decoder stop where the metadata stops.
 const createRspIndexLen = 4
 
-// createRspMinLen is the smallest SVCreateTbRsp that can exist: its own int32 scope, the int32 code,
-// and the int32 index, with the metadata flag at zero (tmsg.c:22102-22112, and goldCreateRspNoMeta in
-// the tests is exactly this shape at 16 bytes on the wire). DecodeCreateTbBatchRsp divides the message
-// by it to see how many responses could possibly fit.
+// createRspMinLen is the smallest SVCreateTbRsp that can exist: its own int32 scope, the int32 code and
+// the int32 metadata flag (tmsg.c:22104-22106), which is 12 bytes; a 3.4 one adds index and so is 16, as
+// goldCreateRspNoMeta336 and goldCreateRspNoMeta in the tests show. DecodeCreateTbBatchRsp divides the
+// message by it to see how many responses could possibly fit, so the smaller of the two shapes is the bound
+// that is always safe.
 const createRspMinLen = 12
 
 var (
@@ -272,8 +273,12 @@ type CreateTableRsp struct {
 	// Code is TSDB_CODE_SUCCESS when the table exists, whether this request created it or a
 	// concurrent one did.
 	Code int32
-	// Index is the position of the request this answer belongs to, which is how a batch response is
-	// matched up rather than being assumed to be in order.
+	// Index is the position of the request this answer belongs to, and only a 3.4-or-later server can
+	// report it: the field is not on the wire before that, and a create that reaches a vnode as its own
+	// batch leaves it zero anyway (vnodeSvr.c memsets the entry before filling it, :1966). Only the
+	// submit path assigns it, as its loop runs (vnodeSvr.c:3490 and :3566). Nothing in the C client reads
+	// it -- the answers are walked in the order they arrived (clientImpl.c:2038-2040) -- so td-go matches
+	// them to requests by position too.
 	Index int32
 	// Meta is nil unless the server sent the table's schema along, which an auto-create write needs
 	// in order to learn the uid and schema version it did not have.
@@ -282,17 +287,23 @@ type CreateTableRsp struct {
 
 // decodeCreateTbRsp reads one SVCreateTbRsp scope from a decoder positioned at its length prefix
 // (tmsg.c:22116). Both callers -- the batch response and the submit response -- hand it a scope.
-func decodeCreateTbRsp(d *wire.Decoder) (CreateTableRsp, error) {
+//
+// tail says the reply came from a 3.4-or-later server, which is the generation that writes index after
+// the metadata (tmsg.c:22110 versus ver-3.3.6.0's tmsg.c:11195, where the response stops at the metadata).
+// It is not something the bytes can show: the metadata is embedded with no scope of its own, so the only
+// way to know where it ends is to know which fields the sender wrote. Guessing instead cuts four bytes off
+// the end of a 3.3.6.0 metadata -- past its virtualStb and numOfColRefs -- and the reply then fails to
+// decode for a reason that has nothing to do with what went wrong.
+func decodeCreateTbRsp(d *wire.Decoder, tail bool) (CreateTableRsp, error) {
 	rsp := CreateTableRsp{}
 	d.Start()
 	rsp.Code = d.I32()
 	if d.I32() != 0 {
-		// The metadata is inline, with no scope of its own (tmsg.c:22108), so the only way to know
-		// where it ends is that nothing else follows it but index. Hand the decoder everything
-		// except those last four bytes and its IsEnd gates report the end of the metadata at the
-		// right place: a 3.4 reply decodes its tail, and a 3.3.6.0 reply, whose encoder wrote no
-		// tail, stops after the column references instead of reading index as a version.
-		body := d.Raw(d.Remaining() - createRspIndexLen)
+		reserved := 0
+		if tail {
+			reserved = createRspIndexLen
+		}
+		body := d.Raw(d.Remaining() - reserved)
 		if err := d.Err(); err != nil {
 			return rsp, fmt.Errorf("%w: table metadata truncated: %w", ErrBadCreateRsp, err)
 		}
@@ -302,7 +313,9 @@ func decodeCreateTbRsp(d *wire.Decoder) (CreateTableRsp, error) {
 		}
 		rsp.Meta = meta
 	}
-	rsp.Index = d.I32()
+	if tail {
+		rsp.Index = d.I32()
+	}
 	d.End()
 	if err := d.Err(); err != nil {
 		return rsp, fmt.Errorf("%w: %w", ErrBadCreateRsp, err)
@@ -310,8 +323,9 @@ func decodeCreateTbRsp(d *wire.Decoder) (CreateTableRsp, error) {
 	return rsp, nil
 }
 
-// DecodeCreateTbBatchRsp reads the body of a TDMT_VND_CREATE_TABLE answer (tmsg.c:20656).
-func DecodeCreateTbBatchRsp(body []byte) ([]CreateTableRsp, error) {
+// DecodeCreateTbBatchRsp reads the body of a TDMT_VND_CREATE_TABLE answer (tmsg.c:20656). tail says which
+// generation sent it; see decodeCreateTbRsp.
+func DecodeCreateTbBatchRsp(body []byte, tail bool) ([]CreateTableRsp, error) {
 	d := wire.NewDecoder(body)
 	d.Start()
 	n := int(d.I32v())
@@ -330,7 +344,7 @@ func DecodeCreateTbBatchRsp(body []byte) ([]CreateTableRsp, error) {
 	}
 	rsps := make([]CreateTableRsp, 0, n)
 	for i := 0; i < n; i++ {
-		rsp, err := decodeCreateTbRsp(d)
+		rsp, err := decodeCreateTbRsp(d, tail)
 		if err != nil {
 			return nil, fmt.Errorf("proto: create table response %d: %w", i, err)
 		}
@@ -341,4 +355,55 @@ func DecodeCreateTbBatchRsp(body []byte) ([]CreateTableRsp, error) {
 		return nil, fmt.Errorf("%w: %w", ErrBadCreateRsp, err)
 	}
 	return rsps, nil
+}
+
+// EncodeCreateTbRsp returns one SVCreateTbRsp scope as tEncodeSVCreateTbRsp writes it (tmsg.c:22102):
+// the code, whether metadata follows, the metadata inline with no scope of its own, and -- on 3.4 only --
+// the index. tail decides both which generation's metadata fields are written and whether the index is
+// there at all; see EncodeTableMeta.
+func EncodeCreateTbRsp(rsp *CreateTableRsp, tail bool) ([]byte, error) {
+	e := wire.NewEncoder()
+	if err := encodeCreateTbRsp(e, rsp, tail); err != nil {
+		return nil, err
+	}
+	return e.Bytes(), nil
+}
+
+func encodeCreateTbRsp(e *wire.Encoder, rsp *CreateTableRsp, tail bool) error {
+	e.Start()
+	e.I32(rsp.Code)
+	if rsp.Meta != nil {
+		e.I32(1)
+		if err := encodeTableMeta(e, rsp.Meta, tail); err != nil {
+			return err
+		}
+	} else {
+		// A refusal carries no metadata: the server that could not create the table has none to hand
+		// back, which is why the field is a presence flag rather than a length.
+		e.I32(0)
+	}
+	if tail {
+		e.I32(rsp.Index)
+	}
+	e.End()
+	return nil
+}
+
+// EncodeCreateTbBatchRsp returns the body of a TDMT_VND_CREATE_TABLE answer
+// (tEncodeSVCreateTbBatchRsp, tmsg.c:20641), the counterpart of DecodeCreateTbBatchRsp. The answers come
+// back one per request, in request order: the vnode's loop pushes an entry for every table it was asked
+// about, whether it created it or refused it (vnodeSvr.c:2077, :2091, :2115). A batch shorter than the
+// request is possible but exceptional -- the loop gives up on an allocation failure (rcode = -1 at
+// vnodeSvr.c:2117) -- so a caller matches by position and stops when either list runs out.
+func EncodeCreateTbBatchRsp(rsps []CreateTableRsp, tail bool) ([]byte, error) {
+	e := wire.NewEncoder()
+	e.Start()
+	e.I32v(int32(len(rsps)))
+	for i := range rsps {
+		if err := encodeCreateTbRsp(e, &rsps[i], tail); err != nil {
+			return nil, fmt.Errorf("proto: create table response %d: %w", i, err)
+		}
+	}
+	e.End()
+	return e.Bytes(), nil
 }

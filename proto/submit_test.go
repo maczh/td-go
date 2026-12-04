@@ -432,16 +432,27 @@ const goldSubmitRspAutoCreate = "c70000000402b1000000000000000100000003743100037
 	"0000000000000000000000000000000000000000000000030000000c00000001" +
 	"0200000000000000000000" // 203 bytes
 
+// goldSubmitRspAutoCreate336 is the same answer from a 3.3.6.0 vnode. The wrapper is identical and each
+// entry is shorter: no metadata tail fields and no index after the metadata.
+const goldSubmitRspAutoCreate336 = "a000000004028e00000000000000010000000374310003737400026400640000" +
+	"0000000000020000000300000000020500000001000000000100000000000000" +
+	"0200000000000007000000090010020374730006000804046375720008002006" +
+	"056e6f7465000801100804676964000501100a046c6f63000200010000000000" +
+	"0004000100000000000006000100000000000000000000000800000001020000" +
+	"00000000" // 164 bytes
+
 func TestDecodeSubmitRsp(t *testing.T) {
 	tests := []struct {
 		name string
 		hex  string
+		tail bool
 		want SubmitRsp
 	}{
 		{
 			// 02000000 scope, 06 = zigzag 3 rows, 00 = no auto-create answers.
 			name: "no_auto_create",
 			hex:  "02000000 0600",
+			tail: true,
 			want: SubmitRsp{AffectedRows: 3},
 		},
 		{
@@ -452,6 +463,7 @@ func TestDecodeSubmitRsp(t *testing.T) {
 			// a reply it cannot read is a table the driver still does not know.
 			name: "two_created_tables",
 			hex:  goldSubmitRspAutoCreate,
+			tail: true,
 			want: SubmitRsp{
 				AffectedRows: 2,
 				CreatedTables: []CreateTableRsp{
@@ -460,10 +472,27 @@ func TestDecodeSubmitRsp(t *testing.T) {
 				},
 			},
 		},
+		{
+			// The same write answered by a 3.3.6.0 vnode: tEncodeSSubmitRsp2 is the same bytes in both
+			// releases (compare tmsg.c:24420 with ver-3.3.6.0's tmsg.c:12684), so the whole difference
+			// sits inside each entry -- a metadata without the 3.4 tail fields and no index after it.
+			// This is the reply a 3.3.6.0 server sent td-go before the flag existed, which the driver
+			// then failed to read.
+			name: "two_created_tables_336",
+			hex:  goldSubmitRspAutoCreate336,
+			tail: false,
+			want: SubmitRsp{
+				AffectedRows: 2,
+				CreatedTables: []CreateTableRsp{
+					{Code: 0, Index: 0, Meta: wantMeta()},
+					{Code: 513, Index: 0},
+				},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := DecodeSubmitRsp(mustHex(t, tt.hex))
+			got, err := DecodeSubmitRsp(mustHex(t, tt.hex), tt.tail)
 			if err != nil {
 				t.Fatalf("DecodeSubmitRsp: %v", err)
 			}
@@ -488,7 +517,7 @@ func TestDecodeSubmitRspRefusesShortMessages(t *testing.T) {
 	// before the entries, so a truncated reply must fail rather than report fewer tables created.
 	full := mustHex(t, goldSubmitRspAutoCreate)
 	for _, cut := range []int{0, 1, 4, 5, 6, 10, 100, 190, 202} {
-		if _, err := DecodeSubmitRsp(full[:cut]); err == nil {
+		if _, err := DecodeSubmitRsp(full[:cut], true); err == nil {
 			t.Errorf("truncating to %d bytes decoded without error", cut)
 		}
 	}
@@ -497,7 +526,7 @@ func TestDecodeSubmitRspRefusesShortMessages(t *testing.T) {
 	one := mustHex(t, goldCreateRspNoMeta)
 	bad := append([]byte{0x00, 0x00, 0x00, 0x00, 0x04, 0x02}, one...)
 	binary.LittleEndian.PutUint32(bad, uint32(len(bad)-4))
-	if _, err := DecodeSubmitRsp(bad); err == nil {
+	if _, err := DecodeSubmitRsp(bad, true); err == nil {
 		t.Error("decoded fewer entries than the message counted without complaining")
 	}
 }
@@ -715,4 +744,66 @@ func TestSubmitScopesCoverTheFrame(t *testing.T) {
 	if !d.IsEnd() {
 		t.Errorf("%d bytes left over after the request scope", d.Remaining())
 	}
+}
+
+// TestEncodeSubmitRsp writes the answer a vnode gives a submit that auto-created tables, and checks it
+// against the generator's transcription of tEncodeSSubmitRsp2 (tmsg.c:24420): a varint row count, a
+// varint-of-uint64 entry count, then one SVCreateTbRsp scope each.
+func TestEncodeSubmitRsp(t *testing.T) {
+	full := mustHex(t, goldSubmitRspAutoCreate)
+	rsp, err := DecodeSubmitRsp(full, true)
+	if err != nil {
+		t.Fatalf("DecodeSubmitRsp: %v", err)
+	}
+	if rsp.AffectedRows != 2 || len(rsp.CreatedTables) != 2 {
+		t.Fatalf("decoded response = %d rows, %d tables", rsp.AffectedRows, len(rsp.CreatedTables))
+	}
+	got, err := EncodeSubmitRsp(rsp, true)
+	if err != nil {
+		t.Fatalf("EncodeSubmitRsp: %v", err)
+	}
+	if !bytes.Equal(got, full) {
+		t.Errorf("EncodeSubmitRsp()\n got %x\nwant %x", got, full)
+	}
+
+	// The ordinary case has no create answers at all: the rows went to tables that already existed, so
+	// the list is empty and the message is the count and nothing else (tmsg.c:24427).
+	plain, err := EncodeSubmitRsp(&SubmitRsp{AffectedRows: 512}, true)
+	if err != nil {
+		t.Fatalf("EncodeSubmitRsp of a plain write: %v", err)
+	}
+	back, err := DecodeSubmitRsp(plain, true)
+	if err != nil {
+		t.Fatalf("DecodeSubmitRsp of a plain write: %v", err)
+	}
+	if back.AffectedRows != 512 || len(back.CreatedTables) != 0 {
+		t.Errorf("a plain write round-trips as %+v", back)
+	}
+
+	// A row count below zero is a caller that has not counted, not a server's answer, so the encoder
+	// refuses it instead of writing a reply that would report a negative write as a success.
+	if _, err := EncodeSubmitRsp(&SubmitRsp{AffectedRows: -1}, true); !errors.Is(err, ErrBadSubmitRsp) {
+		t.Errorf("EncodeSubmitRsp of a negative count: error = %v, want it to wrap %v", err, ErrBadSubmitRsp)
+	}
+	// An auto-create answer carries metadata, so a reply no server sends -- the 3.4 tail on a virtual
+	// table -- is refused by name and by position rather than written out.
+	if _, err := EncodeSubmitRsp(&SubmitRsp{
+		CreatedTables: []CreateTableRsp{{Meta: mustDecode(t, goldMetaVirtual)}},
+	}, true); !errors.Is(err, ErrUnencodableMeta) {
+		t.Errorf("EncodeSubmitRsp of a virtual table's metadata: error = %v, want it to wrap %v",
+			err, ErrUnencodableMeta)
+	} else if !strings.Contains(err.Error(), "submit response: table 0") {
+		t.Errorf("the refusal does not name the response: %v", err)
+	}
+}
+
+// mustDecode reads a metadata golden so a test can state a reply shape without repeating the error
+// handling.
+func mustDecode(t *testing.T, hex string) *TableMeta {
+	t.Helper()
+	m, err := DecodeTableMeta(mustHex(t, hex))
+	if err != nil {
+		t.Fatalf("DecodeTableMeta: %v", err)
+	}
+	return m
 }

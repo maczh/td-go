@@ -325,3 +325,285 @@ func TestTableInfoReqEncode(t *testing.T) {
 		})
 	}
 }
+
+// TestEncodeTableMetaBothGenerations is the reply-side half of what the lenient decoder claims: one
+// TableMeta, and tail deciding which release's bytes come out. The goldens are the generator's own
+// transcription of tEncodeSTableMetaRsp (tmsg.c:12766, tag tmsg.c:6316), written without reading this
+// file, so matching them is matching the C rather than matching this encoder to itself.
+func TestEncodeTableMetaBothGenerations(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		tail bool
+	}{
+		{"3.3.6.0", goldMeta336, false},
+		{"3.4.4.2", goldMeta344, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			full := mustHex(t, tt.hex)
+
+			got, err := EncodeTableMeta(wantMeta(), tt.tail)
+			if err != nil {
+				t.Fatalf("EncodeTableMeta: %v", err)
+			}
+			if !bytes.Equal(got, full) {
+				t.Errorf("EncodeTableMeta()\n got %x\nwant %x", got, full)
+			}
+
+			// What the fake server actually does: read a reply shape, hand back the same one.
+			m, err := DecodeTableMeta(full)
+			if err != nil {
+				t.Fatalf("DecodeTableMeta: %v", err)
+			}
+			again, err := EncodeTableMeta(m, tt.tail)
+			if err != nil {
+				t.Fatalf("EncodeTableMeta after decode: %v", err)
+			}
+			if !bytes.Equal(again, full) {
+				t.Errorf("decode then encode changed the reply\n got %x\nwant %x", again, full)
+			}
+			if n := int(binary.LittleEndian.Uint32(got)); n != len(got)-4 {
+				t.Errorf("scope length = %d, body is %d bytes", n, len(got)-4)
+			}
+		})
+	}
+
+	// The tail is a fixed 31 bytes for a table with no references: rversion, ownerId, flag,
+	// secureDelete, numOfTagRefs, numOfSeries, hasInheritors and the two counts repeated
+	// (tmsg.c:12800-12840). Anything else about the two goldens would mean the fields before the tail
+	// were written differently, which is the bug worth catching here.
+	if d := len(mustHex(t, goldMeta344)) - len(mustHex(t, goldMeta336)); d != 31 {
+		t.Errorf("the 3.4 tail is %d bytes, want 31", d)
+	}
+}
+
+// TestEncodeTableMetaVirtual covers the one shape the tail cannot describe: a virtual table's 3.4 reply
+// repeats its reference counts and then writes extension entries, filter conditions and a marker
+// (tmsg.c:12833-12853) that no decoder here reads. Refusing is what stops the encoder from writing
+// counts that lie about the bytes after them.
+func TestEncodeTableMetaVirtual(t *testing.T) {
+	full := mustHex(t, goldMetaVirtual)
+	v, err := DecodeTableMeta(full)
+	if err != nil {
+		t.Fatalf("DecodeTableMeta: %v", err)
+	}
+	if _, err := EncodeTableMeta(v, true); !errors.Is(err, ErrUnencodableMeta) {
+		t.Errorf("a virtual table's 3.4 reply was encoded as %x, want a refusal", err)
+	}
+
+	// The 3.3.6.0 shape is the modelled prefix, so past its own scope length it has to be the front of
+	// the 3.4 fixture -- same fields, same order, no invented bytes.
+	head, err := EncodeTableMeta(v, false)
+	if err != nil {
+		t.Fatalf("EncodeTableMeta without the tail: %v", err)
+	}
+	if !bytes.HasPrefix(full[4:], head[4:]) {
+		t.Errorf("the 3.3.6.0-shaped reply is not a prefix of the golden\n got %x\nof   %x", head[4:], full[4:])
+	}
+	back, err := DecodeTableMeta(head)
+	if err != nil {
+		t.Fatalf("DecodeTableMeta of the reply td-go wrote: %v", err)
+	}
+	// Four fields live in the tail -- the reference version, the owner, the privilege byte, and the tag
+	// references, which 3.3.6.0 has no section for at all (tag tmsg.c:6349) -- so a round trip through a
+	// 3.3.6.0-shaped reply loses them and nothing else.
+	if back.RVer != 0 || back.OwnerID != 0 || back.Flag != 0 || back.TagRefs != nil {
+		t.Errorf("a reply with no tail decoded back rver %d owner %d flag %d tagRefs %+v, want all empty",
+			back.RVer, back.OwnerID, back.Flag, back.TagRefs)
+	}
+	want := *v
+	want.RVer, want.OwnerID, want.Flag, want.TagRefs = 0, 0, 0, nil
+	if !reflect.DeepEqual(back, &want) {
+		t.Errorf("the prefix round trip changed the metadata:\n got %+v\nwant %+v", back, &want)
+	}
+}
+
+func TestEncodeTableMetaRejects(t *testing.T) {
+	base := wantMeta()
+	with := func(f func(m *TableMeta)) *TableMeta {
+		m := *base
+		m.Columns = append([]Schema(nil), base.Columns...)
+		m.Tags = append([]Schema(nil), base.Tags...)
+		m.Exts = append([]SchemaExt(nil), base.Exts...)
+		f(&m)
+		return &m
+	}
+	wideTags := make([]Schema, maxTableTags+1)
+	for i := range wideTags {
+		wideTags[i] = Schema{Type: types.VarChar, Flags: 1, Bytes: 8, CID: int16(10 + i), Name: "t"}
+	}
+
+	tests := []struct {
+		name string
+		m    *TableMeta
+		tail bool
+	}{
+		{
+			// The same rule the decoder applies (tmsg.c:13139-13145): only a child table with no tags
+			// may inherit its columns from a stable.
+			name: "normal_table_with_no_columns",
+			m:    with(func(m *TableMeta) { m.Columns, m.Exts = nil, nil; m.TableType = types.Normal }),
+		},
+		{
+			name: "tags_over_the_limit",
+			m:    with(func(m *TableMeta) { m.Tags = wideTags; m.TableType = types.Super }),
+		},
+		{
+			// References exist only on a virtual table, so a reply that names them on a child is one no
+			// server sent.
+			name: "column_references_on_a_child",
+			m:    with(func(m *TableMeta) { m.ColRefs = []ColRef{{ID: 1, HasRef: true}} }),
+		},
+		{
+			name: "tag_references_on_a_child",
+			m:    with(func(m *TableMeta) { m.TagRefs = []ColRef{{ID: 4, HasRef: true}} }),
+		},
+		{
+			// Extended schemas are read for the column types that have them (tcol.c:382), so options on a
+			// system table would be written nowhere and read back as a reference count.
+			name: "extended_schemas_on_a_type_without_them",
+			m: with(func(m *TableMeta) {
+				m.TableType = types.System
+				m.Columns = []Schema{{Type: types.Timestamp, Bytes: 8, CID: 1, Name: "ts"}}
+				m.Exts = []SchemaExt{{CID: 1, Compress: 0x0100}}
+			}),
+		},
+		{
+			name: "too_few_extended_schemas",
+			m:    with(func(m *TableMeta) { m.Exts = m.Exts[:2] }),
+		},
+		{
+			// A type outside the table the server has codecs for is refused on the way in
+			// (tmsg.h:1879), so it cannot be written on the way out either.
+			name: "column_of_unknown_type",
+			m: with(func(m *TableMeta) {
+				m.Columns = []Schema{{Type: types.Max, Bytes: 1, CID: 1, Name: "x"}}
+				m.Exts = nil
+			}),
+		},
+		{
+			name: "virtual_table_with_the_tail",
+			m:    with(func(m *TableMeta) { m.TableType = types.Virtual }),
+			tail: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := EncodeTableMeta(tt.m, tt.tail); !errors.Is(err, ErrUnencodableMeta) {
+				t.Fatalf("EncodeTableMeta error = %v, want %v", err, ErrUnencodableMeta)
+			}
+		})
+	}
+}
+
+// TestDecodeTableInfoReq is the server-side half of the request: what the fake reads to know which
+// table a driver wants metadata for, and which vgroup it thinks that table lives in.
+func TestDecodeTableInfoReq(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		want TableInfoReq
+	}{
+		{"mnode_by_name", goldTableInfoMnode, TableInfoReq{DBFName: "d", TBName: "t1"}},
+		{
+			"vnode_auto_create", goldTableInfoVnode,
+			TableInfoReq{DBFName: "d", TBName: "t1", VgID: 7, AutoCreateCtb: true, TxnID: 9},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			full := mustHex(t, tt.hex)
+			got, err := DecodeTableInfoReq(full)
+			if err != nil {
+				t.Fatalf("DecodeTableInfoReq: %v", err)
+			}
+			if !reflect.DeepEqual(got, &tt.want) {
+				t.Errorf("DecodeTableInfoReq() = %+v, want %+v", got, tt.want)
+			}
+			// The request a driver writes and the one a server reads have to be the same bytes, since
+			// the fake's refusals are only meaningful if it saw what was actually sent.
+			if again := got.Encode(); !bytes.Equal(again, full) {
+				t.Errorf("re-encoding the request changed it\n got %x\nwant %x", again, full)
+			}
+		})
+	}
+
+	// A request by uid rather than by name is a different lookup, and the field that says so has to
+	// survive the trip.
+	byUID := TableInfoReq{DBFName: "d", TBName: "512", Option: ReqOptTableUID}
+	got, err := DecodeTableInfoReq(byUID.Encode())
+	if err != nil {
+		t.Fatalf("DecodeTableInfoReq of a uid request: %v", err)
+	}
+	if got.Option != ReqOptTableUID || got.TBName != "512" {
+		t.Errorf("a uid request decoded as %+v", got)
+	}
+}
+
+func TestDecodeTableInfoReqRejects(t *testing.T) {
+	full := mustHex(t, goldTableInfoVnode)
+	tests := []struct {
+		name string
+		body []byte
+	}{
+		// Too short to hold the head, let alone the names.
+		{"no_head", full[:4]},
+		{"empty", nil},
+		// contLen is the whole message (tmsg.c:13536), so a value that disagrees with the bytes the
+		// transport delivered is a framing bug rather than a shorter request.
+		{"contLen_short", patchLenBE(full, len(full)-1)},
+		{"contLen_long", patchLenBE(full, len(full)+1)},
+		// A scope longer than the message it sits in: the reader would run past the reply.
+		{"scope_over_bytes", tableInfoReqBody(7, scopeOf("d", "t1", 40))},
+		// An option outside the two the server defines (tmsg.h:4549-4550).
+		{"unknown_option", tableInfoReqBody(7, scopeOf("d", "t1", 0, 7))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := DecodeTableInfoReq(tt.body); !errors.Is(err, ErrBadTableInfoReq) {
+				t.Errorf("DecodeTableInfoReq(%x) error = %v, want it to wrap %v", tt.body, err, ErrBadTableInfoReq)
+			}
+		})
+	}
+
+	// A request truncated inside the scope, which is what a driver that mis-counted contLen produces
+	// when the bytes are shorter than the scope claims.
+	if _, err := DecodeTableInfoReq(patchLenBE(full, 12)); !errors.Is(err, ErrBadTableInfoReq) {
+		t.Errorf("a head shorter than the message: error = %v, want it to wrap %v", err, ErrBadTableInfoReq)
+	}
+}
+
+// tableInfoReqBody puts the inner SMsgHead in front of a body so a test can state the scope and leave
+// the framing to one place.
+func tableInfoReqBody(vgID int32, scope []byte) []byte {
+	out := make([]byte, tableInfoHeadLen+len(scope))
+	binary.BigEndian.PutUint32(out, uint32(len(out)))
+	binary.BigEndian.PutUint32(out[4:], uint32(vgID))
+	copy(out[tableInfoHeadLen:], scope)
+	return out
+}
+
+// scopeOf writes a table-info scope of the given field values, with wantLen forcing the scope prefix
+// away from the truth for the tests that need it to be wrong.
+func scopeOf(db, tb string, wantLen int, fields ...uint8) []byte {
+	e := wire.NewEncoder()
+	e.Start()
+	e.CStr(db)
+	e.CStr(tb)
+	for _, f := range fields {
+		e.U8(f)
+	}
+	e.End()
+	if wantLen != 0 {
+		binary.LittleEndian.PutUint32(e.Bytes(), uint32(wantLen))
+	}
+	return e.Bytes()
+}
+
+// patchLenBE returns a copy of a message with its big-endian contLen set to n.
+func patchLenBE(body []byte, n int) []byte {
+	out := append([]byte(nil), body...)
+	binary.BigEndian.PutUint32(out, uint32(n))
+	return out
+}

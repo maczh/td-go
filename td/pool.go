@@ -22,7 +22,9 @@ import (
 // metric.
 //
 // It holds no connections and opens none in the background: database/sql, or the caller, decides
-// how many sessions exist. Concurrent Dial is safe.
+// how many sessions exist. Concurrent Dial is safe. A session it returns also carries the taosd
+// half of itself when Config.Native is set, and that half opens its sockets the same way -- on
+// the first write that needs one, never before.
 type Pool struct {
 	cfg    Config
 	eps    *transport.Endpoints
@@ -95,7 +97,26 @@ func (p *Pool) Dial(ctx context.Context) (*Client, error) {
 	// The handshake carries the database, so a session with a DB set has already had it
 	// checked by the server; there is nothing to re-apply here. Keeping the name is what lets
 	// the next Dial from this Pool land on another adapter with the same database selected.
-	return &Client{ws: ws, db: p.cfg.DB}, nil
+	return &Client{ws: ws, db: p.cfg.DB, native: p.nativeSession(ws)}, nil
+}
+
+// nativeSession is the taosd half of a dialled client, or nil for a client that was never given an
+// endpoint to write rows to.
+//
+// The version the native handshake claims has to be the server's own, because the framing
+// generation and the compatibility field are read out of it. Config.NativeVersion is the answer for
+// a program that knows; otherwise the adapter reports what it is talking to, which is the only way
+// to learn it without a socket to taosd. Where the adapter is a proxy in front of a differently
+// versioned dnode, that guess is wrong and Config.NativeVersion has to be set.
+func (p *Pool) nativeSession(ws *wsx.Client) *nativeSession {
+	if len(p.cfg.Native) == 0 {
+		return nil
+	}
+	ver := p.cfg.NativeVersion
+	if ver == "" {
+		ver = ws.ServerVersion()
+	}
+	return newNativeSession(p.cfg, p.cfg.Native, ver)
 }
 
 // learn adopts what the adapter told us about the deployment, once per Pool.

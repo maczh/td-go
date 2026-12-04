@@ -31,6 +31,13 @@ const (
 	maxTableTags    = 128
 )
 
+// REQ_OPT_TBNAME and REQ_OPT_TBUID (tmsg.h:4549-4550) say what the tbName field of a table-info
+// request holds: the table's name, which is what a driver sends, or its uid.
+const (
+	ReqOptTableName uint8 = 0
+	ReqOptTableUID  uint8 = 1
+)
+
 // tableInfoHeadLen is the SMsgHead tSerializeSTableInfoReq reserves in front of the body
 // (tmsg.c:13510-13515, filled at :13536): int32 contLen then int32 vgId, both network order, where
 // contLen counts the head itself. The mnode's tDeserializeSTableInfoReq skips exactly these eight
@@ -43,6 +50,12 @@ var (
 	ErrBadTableMeta = errors.New("proto: table metadata is out of range")
 	// ErrShortTableMeta reports a reply that ends in the middle of a field.
 	ErrShortTableMeta = errors.New("proto: table metadata truncated")
+	// ErrBadTableInfoReq reports a table-metadata request that cannot be read -- the shape a fake server
+	// answers with TSDB_CODE_INVALID_MSG, so it needs its own sentinel.
+	ErrBadTableInfoReq = errors.New("proto: table info request is malformed")
+	// ErrUnencodableMeta reports metadata this package cannot put on the wire: counts no server would
+	// answer with, or a 3.4-shaped reply for a virtual table, whose reference extensions are not modelled.
+	ErrUnencodableMeta = errors.New("proto: table metadata cannot be encoded")
 )
 
 // Schema is one SSchema (include/common/ttypes.h), the stored form of a column: what it is, what it
@@ -147,6 +160,10 @@ type TableInfoReq struct {
 	TBName  string
 	// VgID goes in the inner SMsgHead. Zero for the mnode; a vnode request names the vgroup.
 	VgID int32
+	// Option says what TBName holds, ReqOptTableName (the zero value, what td-go sends) or
+	// ReqOptTableUID. The server reads it to decide whether to look the table up by name
+	// (mndStb.c:6688) or by uid.
+	Option uint8
 	// AutoCreateCtb asks a vnode to answer with the metadata a not-yet-created child table would
 	// have, which is how the C client prepares an auto-create write (tmsg.h:4556, whose
 	// sibling at :1216 documents 0x01 as the auto-create value).
@@ -163,7 +180,7 @@ func (r *TableInfoReq) Encode() []byte {
 	e.Start()
 	e.CStr(r.DBFName)
 	e.CStr(r.TBName)
-	e.U8(0) // option: REQ_OPT_TBNAME, since TBName is a name rather than a uid
+	e.U8(r.Option) // REQ_OPT_TBNAME, since TBName is a name rather than a uid
 	if r.AutoCreateCtb {
 		e.U8(1)
 	} else {
@@ -178,6 +195,49 @@ func (r *TableInfoReq) Encode() []byte {
 	out = binary.BigEndian.AppendUint32(out, uint32(total))
 	out = binary.BigEndian.AppendUint32(out, uint32(r.VgID))
 	return append(out, body...)
+}
+
+// DecodeTableInfoReq reads the body of a table-metadata request, the inverse of Encode and the field
+// list of tDeserializeSTableInfoReq (tmsg.c:13547). The inner SMsgHead is read rather than stepped over
+// because its vgId is what tells a vnode which of its own vgroups was addressed -- the check a fake
+// server needs in order to refuse a write that a driver routed to the wrong one.
+//
+// contLen has to agree with the length of the message, which is stricter than the C: it only requires
+// the buffer to hold the head (tmsg.c:13550-13552). A fake that were as lax would let a driver's framing
+// bug through, and finding it later looks like a server problem.
+func DecodeTableInfoReq(body []byte) (*TableInfoReq, error) {
+	if len(body) < tableInfoHeadLen {
+		return nil, fmt.Errorf("%w: %d bytes, the head alone is %d", ErrBadTableInfoReq, len(body), tableInfoHeadLen)
+	}
+	contLen := int32(binary.BigEndian.Uint32(body))
+	if int(contLen) != len(body) {
+		return nil, fmt.Errorf("%w: contLen %d for a %d byte message", ErrBadTableInfoReq, contLen, len(body))
+	}
+	req := &TableInfoReq{VgID: int32(binary.BigEndian.Uint32(body[4:]))}
+
+	d := wire.NewDecoder(body[tableInfoHeadLen:])
+	d.Start()
+	req.DBFName = d.CStr()
+	req.TBName = d.CStr()
+	// Everything after the names is optional, which is how a request from before the fields existed
+	// still reads (tmsg.c:13566, :13571, :13576 each gate on !tDecodeIsEnd).
+	if !d.IsEnd() {
+		req.Option = d.U8()
+	}
+	if !d.IsEnd() {
+		req.AutoCreateCtb = d.U8() != 0
+	}
+	if !d.IsEnd() {
+		req.TxnID = d.I64()
+	}
+	d.End()
+	if err := d.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrBadTableInfoReq, err)
+	}
+	if req.Option > ReqOptTableUID {
+		return nil, fmt.Errorf("%w: option %d", ErrBadTableInfoReq, req.Option)
+	}
+	return req, nil
 }
 
 // DecodeTableMeta reads a standalone STableMetaRsp: the body of a TDMT_MND_TABLE_META or
@@ -366,3 +426,152 @@ func withExtSchema(t types.TableType) bool {
 }
 
 func hasColRef(t types.TableType) bool { return t.IsVirtual() }
+
+// EncodeTableMeta returns the body of a table-metadata answer: the int32 scope tSerializeSTableMetaRsp
+// puts around tEncodeSTableMetaRsp (tmsg.c:13303, :13310, :12766), which is what
+// TDMT_MND_TABLE_META and TDMT_VND_TABLE_META carry.
+//
+// tail decides which generation's reply is written. The fields from rversion on exist only in a 3.4
+// reply (tmsg.c:12800); the 3.3.6.0 encoder ends after the column references (tag tmsg.c:6349), and
+// DecodeTableMeta reads either, so a fake server answers as whichever release it is standing in for.
+// Dropping the tail costs the RVer, OwnerID and Flag a driver would otherwise see, which is the point
+// rather than a flaw: those are the fields 3.3.6.0 does not send.
+func EncodeTableMeta(m *TableMeta, tail bool) ([]byte, error) {
+	e := wire.NewEncoder()
+	e.Start()
+	if err := encodeTableMeta(e, m, tail); err != nil {
+		return nil, err
+	}
+	e.End()
+	return e.Bytes(), nil
+}
+
+// encodeTableMeta writes the field list into an encoder already inside its scope, so the same code
+// serves the standalone reply and the one embedded in SVCreateTbRsp, which tEncodeSVCreateTbRsp calls
+// without a scope of its own (tmsg.c:22108).
+func encodeTableMeta(e *wire.Encoder, m *TableMeta, tail bool) error {
+	numCols, numTags := int32(len(m.Columns)), int32(len(m.Tags))
+	// The bounds the decoder insists on are the ones a server insists on, from the same lines
+	// (tmsg.c:13137, and the child-table rule at :13139-13145): a reply outside them is one this
+	// package would refuse to read back, so there is no sense writing it.
+	if numCols > maxTableColumns || numTags > maxTableTags ||
+		(numCols == 0 && (m.TableType != types.Child || numTags != 0)) {
+		return fmt.Errorf("%w: %d columns, %d tags of type %s", ErrUnencodableMeta, numCols, numTags, m.TableType)
+	}
+	// A virtual table's 3.4 reply repeats the reference counts and, between them and after them, writes
+	// the reference extensions, the filter conditions and the marker (tmsg.c:12833-12853). None of that is
+	// modelled here, and a tail written without it is a reply whose counts lie about the entries.
+	if tail && hasColRef(m.TableType) {
+		return fmt.Errorf("%w: a %s table's 3.4 reply carries reference extensions", ErrUnencodableMeta, m.TableType)
+	}
+	if !hasColRef(m.TableType) && (len(m.ColRefs) > 0 || len(m.TagRefs) > 0) {
+		return fmt.Errorf("%w: a %s table has no column references", ErrUnencodableMeta, m.TableType)
+	}
+	if len(m.Exts) > 0 && (!withExtSchema(m.TableType) || int32(len(m.Exts)) != numCols) {
+		return fmt.Errorf("%w: %d extended schemas for %d columns of type %s",
+			ErrUnencodableMeta, len(m.Exts), numCols, m.TableType)
+	}
+
+	e.CStr(m.TableName)
+	e.CStr(m.STBName)
+	e.CStr(m.DBFName)
+	e.I64(m.DBID)
+	e.I32(numTags)
+	e.I32(numCols)
+	e.I8(int8(m.Precision))
+	e.I8(int8(m.TableType))
+	e.I32(m.SVer)
+	e.I32(m.TVer)
+	e.U64(uint64(m.SUID))
+	e.U64(uint64(m.TUID))
+	e.I32(m.VgID)
+	for i := range m.Columns {
+		if err := encodeSchema(e, m.Columns[i]); err != nil {
+			return err
+		}
+	}
+	for i := range m.Tags {
+		if err := encodeSchema(e, m.Tags[i]); err != nil {
+			return err
+		}
+	}
+
+	// One entry per column for a type with extended schemas, whether the caller filled any in: C indexes
+	// pSchemaExt[i] for i < numOfColumns (tmsg.c:12785-12789), and a table created with no compression
+	// clause has an array of zeros rather than no array.
+	if withExtSchema(m.TableType) {
+		for i := int32(0); i < numCols; i++ {
+			var ext SchemaExt
+			if int(i) < len(m.Exts) {
+				ext = m.Exts[i]
+			}
+			e.I16v(ext.CID)
+			e.U32(ext.Compress)
+			e.I32(ext.TypeMod)
+		}
+	}
+
+	// The counts are the array lengths, which is what a server's are for a table whose references it
+	// fills in; for a type without references both are zero, as the gate above ensures.
+	numRefs := int32(len(m.ColRefs))
+	e.I8(boolByte(m.VirtualStb))
+	e.I32(numRefs)
+	if hasColRef(m.TableType) {
+		for _, r := range m.ColRefs {
+			encodeColRef(e, r)
+		}
+	}
+	if !tail {
+		return nil
+	}
+	e.I32(m.RVer)
+	e.I64(m.OwnerID)
+	e.U8(m.Flag)
+	// secureDelete is read by a drop-and-purge path only (tmsg.c:12803), so td-go carries no field for it
+	// and every reply it writes says ordinary delete.
+	e.I8(0)
+	numTagRefs := int32(len(m.TagRefs))
+	e.I32(numTagRefs)
+	if hasColRef(m.TableType) {
+		for _, r := range m.TagRefs {
+			encodeColRef(e, r)
+		}
+	}
+	// Then what this decoder does not read: the series list (tmsg.c:12815), the inheritor marker
+	// (:12831), and the two reference counts again ahead of the extension entries (:12833, :12839) that
+	// only a virtual table has, which tail && hasColRef already refused. Written as C does, so a 3.4
+	// reply has the 31 bytes of tail a 3.3.6.0 reply lacks and nothing else.
+	e.I32(0)
+	e.I8(0)
+	e.I32(numRefs)
+	e.I32(numTagRefs)
+	return nil
+}
+
+// encodeSchema writes one SSchema in tEncodeSSchema's order -- type, flags, declared bytes, column id,
+// name (tmsg.h:1845) -- refusing a type the server has no codec for, which is the one field a caller
+// cannot be trusted with: the decoder rejects such a reply (tmsg.h:1879), so writing one would only
+// produce something that cannot be read back.
+func encodeSchema(e *wire.Encoder, s Schema) error {
+	if !s.Type.Valid() {
+		return fmt.Errorf("%w: column %q has type %s", ErrUnencodableMeta, s.Name, s.Type)
+	}
+	e.U8(uint8(s.Type))
+	e.I8(s.Flags)
+	e.I32v(s.Bytes)
+	e.I16v(s.CID)
+	e.CStr(s.Name)
+	return nil
+}
+
+// encodeColRef writes one SColRef (tmsg.h:1900): the flag, the column id, and the three names a
+// referenced column needs.
+func encodeColRef(e *wire.Encoder, r ColRef) {
+	e.I8(boolByte(r.HasRef))
+	e.I16(r.ID)
+	if r.HasRef {
+		e.CStr(r.RefDB)
+		e.CStr(r.RefTable)
+		e.CStr(r.RefCol)
+	}
+}

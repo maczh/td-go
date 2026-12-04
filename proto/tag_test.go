@@ -24,6 +24,8 @@ const goldTagsLarge = "20b300020001000000000067000208647a7a7a7a7a7a7a7a7a7a7a7a7
 
 const goldTagsChild = "001a00020001000000000508080273660a052a00000000000000" // 26 bytes
 
+const goldTagsNull = "002000030001000000000a0e02090068e5cf8b010000040000000604f9ffffff" // 32 bytes // filled by ./gen/golden_apply.py
+
 const goldTagsJSON = "402400020001000000001006616c706861000507000000000000000562657461" +
 	"00080178" // 36 bytes
 
@@ -168,6 +170,43 @@ func TestEncodeTagsPassesValueBytesVerbatim(t *testing.T) {
 	}
 }
 
+// TestEncodeTagsNullTagWidth covers the one type whose tag slot is not its block width:
+// tDataTypes[TSDB_DATA_TYPE_NULL].bytes is two (ttypes.c:48), where a query's NULL column is one byte,
+// and tPutTagVal reserves the descriptor's width whatever the type (tdataformat.c:2992-2995). The
+// fixture therefore puts a value *after* the NULL: a blob that spent one byte on it would shift that
+// entry, and the server's tGetTagVal -- which advances by the same descriptor -- would read the
+// following tag out of the middle of its predecessor's bytes.
+func TestEncodeTagsNullTagWidth(t *testing.T) {
+	// A writer other than a driver can put a NULL-typed entry in a blob, so reading one has to consume the
+	// two bytes its descriptor reserves. td-go never writes one: the layer above leaves a NULL tag out of
+	// the array before EncodeTags is called (parInsertSql.c:1720), which is the shape taosd reads back as
+	// NULL. This case pins the width rule, not a message the driver sends.
+	vals := []TagVal{
+		{CID: 1, Type: types.Timestamp, Val: i64(1700000000000)},
+		{CID: 2, Type: types.Null, Val: make([]byte, nullTagBytes)},
+		{CID: 3, Type: types.Int, Val: []byte{0xf9, 0xff, 0xff, 0xff}},
+	}
+	got, err := EncodeTags(vals)
+	if err != nil {
+		t.Fatalf("EncodeTags: %v", err)
+	}
+	want := mustHex(t, goldTagsNull)
+	if !bytes.Equal(got, want) {
+		t.Errorf("EncodeTags(NULL tag)\n got %x\nwant %x", got, want)
+	}
+	checkSTagHeader(t, got, len(vals), 0)
+
+	// The offset table is the same claim in another form: the entries are 10, 4 and 6 bytes, the
+	// NULL's two value bytes included.
+	if idx := got[tagHeaderLen : tagHeaderLen+3]; idx[0] != 0 || idx[1] != 10 || idx[2] != 14 {
+		t.Errorf("idx = %v, want [0 10 14]", idx)
+	}
+	// And the trap the helper exists for: a caller reading the block width would write one byte here.
+	if types.Null.Size() == nullTagBytes {
+		t.Errorf("types.Null.Size() = %d, so tagFixedBytes has nothing to correct", types.Null.Size())
+	}
+}
+
 func TestEncodeTagsRejects(t *testing.T) {
 	tests := []struct {
 		name string
@@ -178,6 +217,12 @@ func TestEncodeTagsRejects(t *testing.T) {
 		{
 			name: "int_too_short",
 			vals: []TagVal{{CID: 1, Type: types.Int, Val: []byte{1, 2}}},
+			want: ErrBadTag,
+		},
+		{
+			// The block width, not the tag width: the bug this check exists to catch.
+			name: "null_one_byte",
+			vals: []TagVal{{CID: 1, Type: types.Null, Val: []byte{0}}},
 			want: ErrBadTag,
 		},
 		{

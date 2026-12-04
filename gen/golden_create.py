@@ -29,6 +29,14 @@ FIXED_BYTES = {0: 1, 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 4, 7: 8, 9: 8, 11: 1, 12: 
 # include/client/taos.h:35-56: NULL0 BOOL1 TINYINT2 SMALLINT3 INT4 BIGINT5 FLOAT6 DOUBLE7
 # VARCHAR8 TIMESTAMP9 NCHAR10 ... JSON15 VARBINARY16 DECIMAL17 BLOB18 MEDIUMBLOB19 GEOMETRY20.
 
+# TAG_FIXED_BYTES is the same table as tPutTagVal sees it. The one entry that differs is NULL:
+# tDataTypes[TSDB_DATA_TYPE_NULL].bytes is 2 (ttypes.c:48, and the same row at the ver-3.3.6.0 tag),
+# where a block's NULL column is a byte wide, because the row count lives in the flag rather than in the
+# value area. A tag blob therefore spends two bytes on a NULL tag -- tPutTagVal copies
+# tDataTypes[type].bytes out of the int64 (tdataformat.c:2993-2995, tag :1553-1558), and tGetTagVal
+# advances by the same amount, so the width is what keeps every entry behind it aligned.
+TAG_FIXED_BYTES = {**FIXED_BYTES, 0: 2}
+
 
 def uleb(n):
     out = bytearray()
@@ -147,7 +155,7 @@ def stag(vals, is_json=False, version=1):
         if not is_var(t):
             # A fixed-width tag value occupies exactly tDataTypes[type].bytes bytes; the C code copies
             # that many out of an int64 (tdataformat.c:2993-2995), so a short fixture would be a lie.
-            assert len(v) == FIXED_BYTES[t], (t, len(v), FIXED_BYTES[t])
+            assert len(v) == TAG_FIXED_BYTES[t], (t, len(v), TAG_FIXED_BYTES[t])
         e = Enc()
         if is_json:
             e.cstr(key)
@@ -266,12 +274,16 @@ def create_tb_batch(reqs, source=0):
 
 
 # ---- responses -----------------------------------------------------------------------------
-def create_tb_rsp(code, index, meta=None, tail34=True, stop_at='tagrefs'):
+def create_tb_rsp(code, index, meta=None, tail34=True, stop_at='tagrefs', index_field=True):
+    """One SVCreateTbRsp scope. index_field is the generation difference the decoder has to know
+    about: tEncodeSVCreateTbRsp writes index after the metadata at tmsg.c:22110, and the same
+    function at ver-3.3.6.0's tmsg.c:11195 stops at the metadata, which has no scope of its own."""
     e = Enc().start()
     e.i32(code).i32(1 if meta else 0)
     if meta:
         meta_fields(e, meta, tail34=tail34, stop_at=stop_at)
-    e.i32(index)
+    if index_field:
+        e.i32(index)
     return e.end().out()
 
 
@@ -394,6 +406,11 @@ if __name__ == '__main__':
     put('goldTagsTimestampVarChar', stag([(1, '', 9, struct.pack('<q', 1700000000000)), (2, '', 8, b'hey')]))
     put('goldTagsJSON', stag([(0, 'beta', 8, b'x'), (0, 'alpha', 5, struct.pack('<q', 7))], is_json=True))
     put('goldTagsLarge', stag([(1, '', 8, b'z' * 100), (2, '', 8, b'y' * 60)]))
+    # A NULL between two values: the entry behind it starts where the NULL's two-byte slot ends, so this
+    # fixture is the one that catches a driver that wrote one byte for it.
+    put('goldTagsNull', stag([(1, '', 9, struct.pack('<q', 1700000000000)),
+                             (2, '', 0, b'\x00\x00'),
+                             (3, '', 4, struct.pack('<i', -7))]))
 
     meta = dict(tb='t1', stb='st', db='d', dbid=100, numTags=2, numCols=3,
                 precision=0, ttype=2, sver=5, tver=1, suid=256, tuid=512, vgid=7,
@@ -418,9 +435,13 @@ if __name__ == '__main__':
 
     rsp344 = create_tb_rsp(0, 3, meta)
     put('goldCreateRsp344', rsp344)
-    put('goldCreateRsp336', create_tb_rsp(0, 3, meta, stop_at='colrefs'))
+    rsp336 = create_tb_rsp(0, 3, meta, tail34=False, stop_at='colrefs', index_field=False)
+    put('goldCreateRsp336', rsp336)
     noMeta = create_tb_rsp(513, 0)
     put('goldCreateRspNoMeta', noMeta)
+    # A 3.3.6.0 refusal is 4 bytes shorter: the index is the field that generation does not write.
+    noMeta336 = create_tb_rsp(513, 0, index_field=False)
+    put('goldCreateRspNoMeta336', noMeta336)
     put('goldCreateBatchRsp', create_tb_batch_rsp([rsp344, noMeta]))
 
     c1 = col(1, 9, [('v', struct.pack('<q', 1700000000000)), ('v', struct.pack('<q', 1700000001000))], cflag=1)
@@ -435,5 +456,14 @@ if __name__ == '__main__':
     e.raw(rsp344)
     e.raw(noMeta)
     put('goldSubmitRspAutoCreate', e.end().out())
+
+    # The same answer from a 3.3.6.0 vnode: tEncodeSSubmitRsp2 is byte-identical across the two (compare
+    # worktree tmsg.c:24420 with tag ver-3.3.6.0's tmsg.c:12684), so the whole difference sits inside each
+    # SVCreateTbRsp -- no metadata tail fields and no index.
+    e = Enc().start()
+    e.i32v(2).u64v(2)
+    e.raw(rsp336)
+    e.raw(create_tb_rsp(513, 0, index_field=False))
+    put('goldSubmitRspAutoCreate336', e.end().out())
 
     emit_go()

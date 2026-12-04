@@ -1,6 +1,6 @@
 GO ?= go
 
-.PHONY: all build test race live vet fmt lint no-cgo fuzz bench tidy gen golden \
+.PHONY: all build test race live live-native vet fmt lint no-cgo fuzz bench tidy gen golden \
         up down servers container-check
 
 all: no-cgo fmt vet test
@@ -58,6 +58,23 @@ golden:
 # real against actual servers. Run `make up` first; TD_LIVE is what the live tests wait for.
 live:
 	TD_LIVE=1 CGO_ENABLED=0 $(GO) test -count=1 -run TestLive ./proto/ ./wsx/ ./td/ ./driver/
+
+# The native half of the live suite cannot run from the host. taosd answers the CONNECT handshake with
+# the address it registered itself under -- 127.0.0.1:6030 inside its own netns -- so the vgroup endpoint
+# a submit reply names is unreachable through the compose port mappings, and a host-side write fails in a
+# way that says nothing about the encoder. Each half therefore runs inside its own server container, with
+# the env overrides pointing at the in-container ports and -test.run selecting only that generation.
+live-native: container-check
+	CGO_ENABLED=0 $(GO) test -c -o /tmp/td-go-native-live.test ./td/
+	docker cp /tmp/td-go-native-live.test td-go-td336:/tmp/td-go-native-live.test
+	docker cp /tmp/td-go-native-live.test td-go-td344:/tmp/td-go-native-live.test
+	docker exec -e TD_LIVE=1 -e TD336_WS_ADDR=127.0.0.1:6041 -e TD336_ADDR=127.0.0.1:6030 \
+		td-go-td336 /tmp/td-go-native-live.test -test.run 'TestLiveNative.*/3\.3\.6\.0' -test.v
+	docker exec -e TD_LIVE=1 -e TD344_WS_ADDR=127.0.0.1:6041 -e TD344_ADDR=127.0.0.1:6030 \
+		td-go-td344 /tmp/td-go-native-live.test -test.run 'TestLiveNative.*/3\.4\.4\.2' -test.v
+	@echo "cleaning the binaries out of the containers"
+	docker exec td-go-td336 rm -f /tmp/td-go-native-live.test
+	docker exec td-go-td344 rm -f /tmp/td-go-native-live.test
 
 # A real taosd on both target versions, which is the only way to verify the four
 # version gates rather than reason about them.

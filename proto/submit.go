@@ -345,6 +345,10 @@ func bitmap(flag uint8, cells []Cell) []byte {
 	}
 }
 
+// ErrBadSubmitRsp reports a response td-go cannot write. A server answers with the rows it counted,
+// so a negative count means the caller has not counted rather than that the write was odd.
+var ErrBadSubmitRsp = errors.New("proto: submit response is not encodable")
+
 // SubmitRsp is the SSubmitRsp2 body of a TDMT_VND_SUBMIT answer (tmsg.c:24438). The transport
 // carries the protocol-level error, so a round trip that returned no error means the write was
 // accepted; what is left here is how many rows landed and what auto-create said about each table.
@@ -356,8 +360,9 @@ type SubmitRsp struct {
 	CreatedTables []CreateTableRsp
 }
 
-// DecodeSubmitRsp reads the body of a submit response.
-func DecodeSubmitRsp(body []byte) (*SubmitRsp, error) {
+// DecodeSubmitRsp reads the body of a submit response. tail says which generation answered, which is what
+// decides whether each auto-create entry ends with an index; see decodeCreateTbRsp.
+func DecodeSubmitRsp(body []byte, tail bool) (*SubmitRsp, error) {
 	d := wire.NewDecoder(body)
 	d.Start()
 	rsp := &SubmitRsp{AffectedRows: d.I32v()}
@@ -368,7 +373,7 @@ func DecodeSubmitRsp(body []byte) (*SubmitRsp, error) {
 		return nil, fmt.Errorf("proto: submit response claims %d created tables", n)
 	}
 	for i := int64(0); i < n; i++ {
-		cr, err := decodeCreateTbRsp(d)
+		cr, err := decodeCreateTbRsp(d, tail)
 		if err != nil {
 			return nil, fmt.Errorf("proto: submit response: table %d: %w", i, err)
 		}
@@ -379,4 +384,26 @@ func DecodeSubmitRsp(body []byte) (*SubmitRsp, error) {
 		return nil, fmt.Errorf("proto: submit response: %w", err)
 	}
 	return rsp, nil
+}
+
+// EncodeSubmitRsp returns the body of a TDMT_VND_SUBMIT answer, tEncodeSSubmitRsp2 (tmsg.c:24420): the
+// row count, then one SVCreateTbRsp scope per table whose auto-create ran. It is the counterpart of
+// DecodeSubmitRsp, and tail says which generation's metadata -- and index -- an auto-create answer carries.
+func EncodeSubmitRsp(rsp *SubmitRsp, tail bool) ([]byte, error) {
+	// A server counts rows it wrote, so the field is never negative; one that is means the caller has
+	// not counted, and answering a write with a nonsense row count is worse than refusing to answer.
+	if rsp.AffectedRows < 0 {
+		return nil, fmt.Errorf("%w: %d rows", ErrBadSubmitRsp, rsp.AffectedRows)
+	}
+	e := wire.NewEncoder()
+	e.Start()
+	e.I32v(rsp.AffectedRows)
+	e.U64v(uint64(len(rsp.CreatedTables)))
+	for i := range rsp.CreatedTables {
+		if err := encodeCreateTbRsp(e, &rsp.CreatedTables[i], tail); err != nil {
+			return nil, fmt.Errorf("proto: submit response: table %d: %w", i, err)
+		}
+	}
+	e.End()
+	return e.Bytes(), nil
 }

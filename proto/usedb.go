@@ -43,6 +43,10 @@ const (
 // ErrBadUseDbRsp reports a USE DB reply that cannot be read.
 var ErrBadUseDbRsp = errors.New("proto: use db response is malformed")
 
+// ErrBadUseDbReq reports a USE DB request that cannot be read. The fake server answers one with the
+// same code the mnode's own failure path uses, so the two directions get separate sentinels.
+var ErrBadUseDbReq = errors.New("proto: use db request is malformed")
+
 // UseDbReq is SUseDbReq (tmsg.h:3197-3203), the body of TDMT_MND_USE_DB.
 type UseDbReq struct {
 	// DBFName is the qualified database name, "acctId.db" rather than the bare name the user typed:
@@ -79,6 +83,31 @@ func (r *UseDbReq) Encode() []byte {
 	e.I64(r.StateTs)
 	e.End()
 	return e.Bytes()
+}
+
+// DecodeUseDbReq reads the body of a TDMT_MND_USE_DB or TDMT_MND_GET_DB_INFO request
+// (tDeserializeSUseDbReq, tmsg.c:8369): the five fields tSerializeSUseDbReq wrote, in that order, with no
+// optional tail in either generation (tag tmsg.c:4499 writes the same five). A server needs the three
+// cache stamps back in order to answer an unchanged database with no vgroup list (mndDb.c:2490-2493).
+func DecodeUseDbReq(body []byte) (*UseDbReq, error) {
+	d := wire.NewDecoder(body)
+	d.Start()
+	req := &UseDbReq{
+		DBFName:    d.CStr(),
+		DBID:       d.I64(),
+		VGVersion:  d.I32(),
+		NumOfTable: d.I32(),
+		StateTs:    d.I64(),
+	}
+	d.End()
+	if err := d.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrBadUseDbReq, err)
+	}
+	if len(req.DBFName) > dbFNameMaxLen {
+		return nil, fmt.Errorf("%w: database name is %d characters, the server stores %d",
+			ErrBadUseDbReq, len(req.DBFName), dbFNameMaxLen)
+	}
+	return req, nil
 }
 
 // VgroupInfo is SVgroupInfo (tmsg.h:4572-4581), one vgroup of a database.

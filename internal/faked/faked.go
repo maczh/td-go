@@ -182,6 +182,8 @@ type Server struct {
 	ln   net.Listener
 	addr string
 
+	cat *catalog
+
 	mu       sync.Mutex
 	requests []Request
 	conns    map[net.Conn]struct{}
@@ -215,6 +217,7 @@ func Listen(addr string, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg:      cfg,
 		ver:      ver,
+		cat:      newCatalog(),
 		seal:     seal,
 		frameVer: seal.Version(),
 		ln:       ln,

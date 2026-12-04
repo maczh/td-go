@@ -8,10 +8,11 @@
 // tdataformat.h:433-440 versus include/common/tdataformat.h:435-440), and one entry per tag is
 // cid-or-key, type, value.
 //
-// A NULL tag has no flag of its own. STagVal carries a cid, a type and either an int64 or a byte
-// pointer, with no null bit anywhere, so whatever bytes the caller hands in are what gets stored. A
-// driver that must write a NULL tag passes the pattern TDengine uses for that type, which is a
-// decision for the layer above rather than something this encoder can infer.
+// A NULL tag has no flag of its own, because it has no entry: the parser drops a tag whose value is NULL
+// from the array before tTagNew runs (parInsertSql.c:1720) and leaves its name out of the list beside it
+// (:1703), so the blob holds only the tags that carry something and a reader that does not find a column
+// id answers NULL. The NULL type still needs a width, because a blob built by another writer may contain
+// such an entry and reading it has to consume the bytes it wrote -- which is all tagFixedBytes decides.
 
 package proto
 
@@ -41,6 +42,9 @@ const (
 	tagLargeLimit = math.MaxInt8
 	// tagMaxLen is INT16_MAX, the width of STag.len and of a large offset (tdataformat.c:3274).
 	tagMaxLen = math.MaxInt16
+	// nullTagBytes is tDataTypes[TSDB_DATA_TYPE_NULL].bytes, the two bytes a NULL tag occupies in
+	// the blob (ttypes.c:47). See tagFixedBytes.
+	nullTagBytes = 2
 )
 
 var (
@@ -53,11 +57,28 @@ var (
 	ErrTooManyTags = errors.New("proto: too many tags")
 )
 
+// tagFixedBytes is the slot tPutTagVal reserves for a fixed-width tag value: the type's
+// tDataTypes[].bytes, copied out of an int64 (tdataformat.c:2992-2995, table at ttypes.c:47, field
+// order at ttypes.h:368-379).
+//
+// It differs from types.Type.Size() in exactly one place: the NULL type, whose descriptor is two
+// bytes where a query's block column holds one. Getting this wrong is not cosmetic -- the reader
+// consumes tDataTypes[type].bytes per entry, so a blob that wrote one byte for a NULL tag would
+// desync every entry behind it.
+func tagFixedBytes(t types.Type) int {
+	if t == types.Null {
+		return nullTagBytes
+	}
+	return t.Size()
+}
+
 // TagVal is one tag value: which tag, of what type, holding which stored bytes.
 //
 // Val follows the same convention as Cell in submit.go -- little-endian for a fixed-width type, no
 // length prefix of its own for a variable-width one, four bytes per character for NCHAR. Key
-// replaces CID in the JSON form, where tags are named rather than numbered.
+// replaces CID in the JSON form, where tags are named rather than numbered. A NULL tag is not one of
+// these at all: EncodeTags is tTagNew, and the caller has already left the tag out of the array the way
+// parseTagValue does (see nullTagBytes for what a NULL entry means when reading one back).
 type TagVal struct {
 	CID  int16
 	Key  string
@@ -152,7 +173,7 @@ func encodeTags(vals []TagVal, isJSON bool) ([]byte, error) {
 //
 // The key is a zigzag LEB128 column id in the plain form and a NUL-terminated string in the JSON
 // one; the value is raw little-endian bytes for a fixed-width type and a U32v length plus bytes for
-// a variable-width one (tPutTagVal, tdataformat.c:2979-2995).
+// a variable-width one (tPutTagVal, tdataformat.c:2975-2995).
 func tagEntry(v TagVal, isJSON bool) ([]byte, error) {
 	if !v.Type.Valid() {
 		return nil, fmt.Errorf("%w: type %s", ErrBadTag, v.Type)
@@ -163,7 +184,7 @@ func tagEntry(v TagVal, isJSON bool) ([]byte, error) {
 		if v.Type == types.Blob || v.Type == types.MediumBlob {
 			return nil, fmt.Errorf("%w: %s", ErrBlobColumn, v.Type)
 		}
-	} else if n := v.Type.Size(); len(v.Val) != n {
+	} else if n := tagFixedBytes(v.Type); len(v.Val) != n {
 		return nil, fmt.Errorf("%w: %s needs %d bytes, got %d", ErrBadTag, v.Type, n, len(v.Val))
 	}
 	if isJSON && v.Key == "" {

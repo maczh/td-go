@@ -102,9 +102,14 @@ func (s *Server) answerConnect(st *connState, req *Request) Response {
 }
 
 // hasDB reports whether the fake knows a database, including the two the C always
-// allows through without a catalog entry.
+// allows through without a catalog entry. A login names a database the way a user types it, so
+// either form counts, and a database a test added with AddDB is as available as one the config
+// listed at startup.
 func (s *Server) hasDB(db string) bool {
 	if db == "information_schema" || db == "performance_schema" {
+		return true
+	}
+	if s.DB(db) != nil {
 		return true
 	}
 	for _, d := range s.cfg.Databases {
