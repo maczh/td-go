@@ -18,8 +18,8 @@ cd "$root"
 offenders=$(CGO_ENABLED=1 go list -deps ./... 2>/dev/null | grep -x cgo || true)
 if [ -n "$offenders" ]; then
     echo "FAIL: module depends on cgo; TDengine access must stay pure Go." >&2
-    echo "files importing \"C\":" >&2
-    grep -rln --include='*.go' '^[[:space:]]*import[[:space:]]*"C"' . >&2 || true
+    # bench/ is a nested module and the one place a cgo import belongs, so it is not a suspect here.
+    grep -rln --include='*.go' --exclude-dir=bench '^[[:space:]]*import[[:space:]]*"C"' . >&2 || true
     exit 1
 fi
 

@@ -41,17 +41,42 @@ func liveOpen(t *testing.T, ep live.Endpoint, db string) *Client {
 	return c
 }
 
+// createDatabase makes the fresh database a case needs, waiting out the server's vnode budget.
+//
+// taosd caps the vnodes a dnode holds at supportVnodes -- a small multiple of the core count unless the
+// config raises it -- and a dropped database's vnodes are only released when the mnode's own timer gets to
+// them, so a run of cases that each need a database can be refused two tests in for a reason that has
+// nothing to do with this driver. Retrying covers the reclaim lag; a run that still cannot get one is
+// reported as a skip rather than as a failure, with what to do about it.
+func createDatabase(t *testing.T, c *Client, db, opts string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		_, err := c.Exec(context.Background(),
+			fmt.Sprintf("create database if not exists %s vgroups 1 %s", db, opts))
+		if err == nil {
+			return
+		}
+		var we *wsx.Error
+		if !errors.As(err, &we) || we.TD != errs.MndNoEnoughVnodes {
+			t.Fatalf("create database %s (%s): %v", db, opts, err)
+		}
+		if time.Now().After(deadline) {
+			t.Skipf("the dnode is at supportVnodes, so a database cannot be made for %s: drop the scratch"+
+				" databases or raise supportVnodes in the server's taos.cfg and restart it", db)
+		}
+		t.Logf("no free vnode for %s, waiting for the mnode to release one", db)
+		time.Sleep(5 * time.Second)
+	}
+}
+
 // liveSession is a database of its own, dropped afterwards, so a live run cannot disturb a
 // server somebody is using by hand.
 func liveSession(t *testing.T, ep live.Endpoint, opts string) (*Client, string) {
 	t.Helper()
 	db := live.DBName("td")
 	admin := liveOpen(t, ep, "")
-	if _, err := admin.Exec(context.Background(),
-		fmt.Sprintf("create database if not exists %s vgroups 1 %s", db, opts)); err != nil {
-		admin.Close()
-		t.Fatalf("create database %s (%s): %v", db, opts, err)
-	}
+	createDatabase(t, admin, db, opts)
 	admin.Close()
 
 	c := liveOpen(t, ep, db)
@@ -507,7 +532,9 @@ func TestLiveCanceledWalkLeavesTheSessionUsable(t *testing.T) {
 			if err != nil {
 				t.Fatalf("query: %v", err)
 			}
-			if !r.Next(ctx) || !r.Next(ctx) {
+			first := r.Next(ctx)
+			second := r.Next(ctx)
+			if !first || !second {
 				t.Fatalf("first rows: %v", r.Err())
 			}
 			cancel()

@@ -2,6 +2,7 @@ package proto
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -23,6 +24,11 @@ var processStart = time.Now()
 // The caller owns the connection and must Close it. If the handshake fails the
 // connection is already closed and the error explains why.
 func Dial(ctx context.Context, addr string, req ConnectReq) (*transport.Conn, *ConnectRsp, error) {
+	return DialConfig(ctx, addr, req, transport.Config{})
+}
+
+// DialConfig also applies socket timeouts and outbound compression to the management connection.
+func DialConfig(ctx context.Context, addr string, req ConnectReq, cfg transport.Config) (*transport.Conn, *ConnectRsp, error) {
 	ver, err := ParseVersion(req.ServerVersion)
 	if err != nil {
 		return nil, nil, err
@@ -34,11 +40,9 @@ func Dial(ctx context.Context, addr string, req ConnectReq) (*transport.Conn, *C
 		req.StartTime = processStart
 	}
 
-	cfg := transport.Config{
-		User:      req.User,
-		Seal:      ver.Seal(),
-		CompatVer: ver.CompatVer(),
-	}
+	cfg.User = req.User
+	cfg.Seal = ver.Seal()
+	cfg.CompatVer = ver.CompatVer()
 	if req.Token != "" {
 		// A token authenticating connection carries the 128-byte identifier
 		// field instead of the 24-byte user name.
@@ -53,8 +57,7 @@ func Dial(ctx context.Context, addr string, req ConnectReq) (*transport.Conn, *C
 
 	rsp, err := Handshake(ctx, conn, req)
 	if err != nil {
-		conn.Close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, conn.Close())
 	}
 	return conn, rsp, nil
 }
@@ -68,6 +71,13 @@ func Handshake(ctx context.Context, conn *transport.Conn, req ConnectReq) (*Conn
 	}
 	if req.StartTime.IsZero() {
 		req.StartTime = processStart
+	}
+	if req.SCRAM {
+		token, err := authenticateSCRAM(ctx, conn, req)
+		if err != nil {
+			return nil, err
+		}
+		req.SASLToken = token
 	}
 	body, err := req.Encode()
 	if err != nil {

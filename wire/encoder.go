@@ -29,6 +29,11 @@ type Encoder struct {
 // NewEncoder returns an empty encoder.
 func NewEncoder() *Encoder { return &Encoder{} }
 
+// NewEncoderOn returns an encoder that appends onto the end of buf and keeps what buf already holds,
+// which is how a caller writes a header, then a body after it, then patches the header in place: the whole
+// message lives in one buffer the caller may reuse, rather than in an encoding and a copy of it.
+func NewEncoderOn(buf []byte) *Encoder { return &Encoder{buf: buf} }
+
 // Bytes returns the encoded message. It is only complete after every Start
 // has been matched by an End.
 func (e *Encoder) Bytes() []byte { return e.buf }

@@ -1,4 +1,8 @@
 # fuzz corpora that pass are kept under testdata/fuzz; the cache is not
 /fuzz
 *.test
-/bench/
+# bench/ is the CGO throughput comparison, and its sources belong in the repository. What does not is the
+# binary it links and the libtaos tree scripts/bench-lib.sh extracts from the image (~90 MB of vendor
+# objects that a `make bench-lib` brings back).
+/bench/bench
+/bench/.lib/

@@ -46,6 +46,8 @@ type Config struct {
 	ReadTimeout time.Duration
 	// MaxFrameLen caps an inbound frame; 0 uses MsgLimit.
 	MaxFrameLen int32
+	// CompressThreshold enables outbound LZ4 for payloads at least this size; zero disables it.
+	CompressThreshold int
 }
 
 func (c Config) withDefaults() Config {
@@ -356,7 +358,14 @@ func (c *Conn) send(seq int64, req *Request) error {
 		MsgType:      req.Type,
 		Seq:          seq,
 	}
-	c.wbuf = Frame(c.wbuf, c.cfg.Seal, h, user, req.Body)
+	body := req.Body
+	if c.cfg.CompressThreshold > 0 && len(body) >= c.cfg.CompressThreshold {
+		if compressed, ok := CompressContent(body); ok {
+			body = compressed
+			h.Compressed = true
+		}
+	}
+	c.wbuf = Frame(c.wbuf, c.cfg.Seal, h, user, body)
 
 	if c.cfg.WriteTimeout > 0 {
 		_ = c.tc.SetWriteDeadline(time.Now().Add(c.cfg.WriteTimeout))

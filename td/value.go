@@ -31,6 +31,111 @@ type none struct{}
 // assumption that column zero is that unit).
 type valueEncoder struct {
 	prec types.Precision
+	// at is the block the stored bytes go into, shared by the batch being encoded. Nil asks the
+	// allocator for each value instead.
+	at *arena
+}
+
+// arena is the one buffer a batch's stored values share, held by the frameScratch that builds the batch so
+// the next batch writes over it instead of allocating another.
+//
+// A value used to get a slice of its own, so a 1000-row, four-column write handed the collector four
+// thousand allocations to find and mark -- which costs more than the encoding does, as the CPU profile of
+// that write showed (runtime.scanobject above every function of the driver). Views of a single block are
+// one allocation, and the block grows by doubling as the rows come in.
+type arena struct {
+	buf []byte
+}
+
+// put reserves n zeroed bytes for the caller to fill, sealed to that length so that a value which appends
+// to what it is handed cannot reach into the next value's space.
+func (a *arena) put(n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	if a == nil {
+		return make([]byte, n)
+	}
+	at := len(a.buf)
+	if cap(a.buf)-at < n {
+		a.grow(n)
+	}
+	a.buf = a.buf[:at+n]
+	return a.buf[at : at+n : at+n]
+}
+
+// reset rewinds the block so the next batch writes over this one's bytes, keeping the capacity: that is the
+// whole point of an arena a session holds on to rather than one allocated per frame.
+func (a *arena) reset() {
+	if a != nil {
+		a.buf = a.buf[:0]
+	}
+}
+
+// grow makes room for n more bytes, doubling rather than growing to fit so that a batch of many small
+// values pays for the block a logarithmic number of times.
+func (a *arena) grow(n int) {
+	want := len(a.buf) + n
+	if 2*cap(a.buf) > want {
+		want = 2 * cap(a.buf)
+	}
+	grow := make([]byte, len(a.buf), want)
+	copy(grow, a.buf)
+	a.buf = grow
+}
+
+// reserve widens the block for a batch of the given shape before its rows are encoded, so that the growth
+// copies happen once instead of between values. A batch whose declared column widths would book more than
+// reserveCeiling is left to grow on demand: a VARCHAR(65531) column says nothing about the values coming.
+func (a *arena) reserve(rows, width int) {
+	if a == nil || rows <= 0 || width <= 0 {
+		return
+	}
+	if want := rows * width; want > 0 && want <= reserveCeiling && want > cap(a.buf)-len(a.buf) {
+		a.grow(want)
+	}
+}
+
+// reserveCeiling is the largest up-front reservation one batch's arena makes.
+const reserveCeiling = 1 << 20
+
+// raw copies b into the arena, so that a caller may reuse its buffer for the next row.
+func (a *arena) raw(b []byte) []byte {
+	out := a.put(len(b))
+	copy(out, b)
+	return out
+}
+
+// str is raw for text.
+func (a *arena) str(s string) []byte {
+	out := a.put(len(s))
+	copy(out, s)
+	return out
+}
+
+func (a *arena) le16(v uint16) []byte {
+	b := a.put(2)
+	binary.LittleEndian.PutUint16(b, v)
+	return b
+}
+
+func (a *arena) le32(v uint32) []byte {
+	b := a.put(4)
+	binary.LittleEndian.PutUint32(b, v)
+	return b
+}
+
+func (a *arena) le64(v uint64) []byte {
+	b := a.put(8)
+	binary.LittleEndian.PutUint64(b, v)
+	return b
+}
+
+// one reserves a single byte, for BOOL and the one-byte integers.
+func (a *arena) one(v byte) []byte {
+	b := a.put(1)
+	b[0] = v
+	return b
 }
 
 // cell converts one Go value into one cell of a column.
@@ -89,7 +194,7 @@ func (e valueEncoder) value(s proto.Schema, v any) ([]byte, error) {
 		if !ok {
 			return nil, e.mismatch(s, v)
 		}
-		return []byte{boolByte(b)}, nil
+		return e.at.one(boolByte(b)), nil
 	case types.TinyInt:
 		return e.signed(s, v, 1)
 	case types.SmallInt:
@@ -117,21 +222,21 @@ func (e valueEncoder) value(s proto.Schema, v any) ([]byte, error) {
 		if f > math.MaxFloat32 || f < -math.MaxFloat32 {
 			return nil, fmt.Errorf("%w: %v does not fit FLOAT", ErrRange, f)
 		}
-		return le32(math.Float32bits(float32(f))), nil
+		return e.at.le32(math.Float32bits(float32(f))), nil
 	case types.Double:
 		f, err := e.float(v)
 		if err != nil {
 			return nil, err
 		}
-		return le64(math.Float64bits(f)), nil
+		return e.at.le64(math.Float64bits(f)), nil
 	case types.Timestamp:
 		t, err := e.ticks(v)
 		if err != nil {
 			return nil, err
 		}
-		return le64(uint64(t)), nil
+		return e.at.le64(uint64(t)), nil
 	case types.VarChar, types.VarBinary, types.JSON, types.Geometry:
-		b, err := bytesValue(v)
+		b, err := e.bytes(v)
 		if err != nil {
 			return nil, err
 		}
@@ -141,7 +246,7 @@ func (e valueEncoder) value(s proto.Schema, v any) ([]byte, error) {
 		if !ok {
 			return nil, e.mismatch(s, v)
 		}
-		b, err := ucs4(str)
+		b, err := e.ucs4(str)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s: %v", ErrValue, s.Name, err)
 		}
@@ -155,7 +260,7 @@ func (e valueEncoder) value(s proto.Schema, v any) ([]byte, error) {
 	case types.Decimal64:
 		// DECIMAL64 is an int64 with a scale, same reasoning as DECIMAL.
 		if i, ok := signedInt(v); ok {
-			return le64(uint64(i)), nil
+			return e.at.le64(uint64(i)), nil
 		}
 		return e.rawFixed(s, v, types.Decimal64.Size())
 	case types.Blob, types.MediumBlob:
@@ -194,19 +299,19 @@ func (e valueEncoder) signed(s proto.Schema, v any, width int) ([]byte, error) {
 		if i < math.MinInt8 || i > math.MaxInt8 {
 			return nil, fmt.Errorf("%w: %d does not fit %s", ErrRange, i, s.Type)
 		}
-		return []byte{byte(i)}, nil
+		return e.at.one(byte(i)), nil
 	case 2:
 		if i < math.MinInt16 || i > math.MaxInt16 {
 			return nil, fmt.Errorf("%w: %d does not fit %s", ErrRange, i, s.Type)
 		}
-		return le16(uint16(i)), nil
+		return e.at.le16(uint16(i)), nil
 	case 4:
 		if i < math.MinInt32 || i > math.MaxInt32 {
 			return nil, fmt.Errorf("%w: %d does not fit %s", ErrRange, i, s.Type)
 		}
-		return le32(uint32(i)), nil
+		return e.at.le32(uint32(i)), nil
 	default:
-		return le64(uint64(i)), nil
+		return e.at.le64(uint64(i)), nil
 	}
 }
 
@@ -229,19 +334,19 @@ func (e valueEncoder) unsigned(s proto.Schema, v any, width int) ([]byte, error)
 		if u > math.MaxUint8 {
 			return nil, fmt.Errorf("%w: %d does not fit %s", ErrRange, u, s.Type)
 		}
-		return []byte{byte(u)}, nil
+		return e.at.one(byte(u)), nil
 	case 2:
 		if u > math.MaxUint16 {
 			return nil, fmt.Errorf("%w: %d does not fit %s", ErrRange, u, s.Type)
 		}
-		return le16(uint16(u)), nil
+		return e.at.le16(uint16(u)), nil
 	case 4:
 		if u > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: %d does not fit %s", ErrRange, u, s.Type)
 		}
-		return le32(uint32(u)), nil
+		return e.at.le32(uint32(u)), nil
 	default:
-		return le64(u), nil
+		return e.at.le64(u), nil
 	}
 }
 
@@ -255,16 +360,17 @@ func (e valueEncoder) rawFixed(s proto.Schema, v any, width int) ([]byte, error)
 	if len(b) != width {
 		return nil, fmt.Errorf("%w: %d bytes for a %s column, wants %d", ErrValue, len(b), s.Type, width)
 	}
-	return append([]byte(nil), b...), nil
+	return e.at.raw(b), nil
 }
 
-func bytesValue(v any) ([]byte, error) {
+// bytes is a variable-width value's stored bytes. A []byte is copied rather than taken as given, so that a
+// caller may reuse its buffer for the next row.
+func (e valueEncoder) bytes(v any) ([]byte, error) {
 	switch x := v.(type) {
 	case string:
-		return []byte(x), nil
+		return e.at.str(x), nil
 	case []byte:
-		// The bytes are copied into the cell, so a caller may reuse its buffer for the next row.
-		return append([]byte(nil), x...), nil
+		return e.at.raw(x), nil
 	case nil:
 		return nil, fmt.Errorf("%w: a NULL reaches cell(), not value()", ErrValue)
 	default:
@@ -281,13 +387,15 @@ func bytesValue(v any) ([]byte, error) {
 // osString.c:551), and the server re-validates every NCHAR value it stores (taosValidateUcs4 at
 // tdataformat.c:5124), so a U+FFFD substituted by Go would be a difference between what the caller
 // wrote and what is stored.
-func ucs4(s string) ([]byte, error) {
+func (e valueEncoder) ucs4(s string) ([]byte, error) {
 	if !utf8.ValidString(s) {
 		return nil, fmt.Errorf("string is not valid UTF-8")
 	}
-	out := make([]byte, 0, utf8.RuneCountInString(s)*4)
+	out := e.at.put(utf8.RuneCountInString(s) * 4)
+	rest := out
 	for _, r := range s {
-		out = binary.LittleEndian.AppendUint32(out, uint32(r))
+		binary.LittleEndian.PutUint32(rest, uint32(r))
+		rest = rest[4:]
 	}
 	return out, nil
 }
@@ -376,22 +484,4 @@ func boolByte(b bool) byte {
 		return 1
 	}
 	return 0
-}
-
-func le16(v uint16) []byte {
-	b := make([]byte, 2)
-	binary.LittleEndian.PutUint16(b, v)
-	return b
-}
-
-func le32(v uint32) []byte {
-	b := make([]byte, 4)
-	binary.LittleEndian.PutUint32(b, v)
-	return b
-}
-
-func le64(v uint64) []byte {
-	b := make([]byte, 8)
-	binary.LittleEndian.PutUint64(b, v)
-	return b
 }

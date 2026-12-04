@@ -148,7 +148,8 @@ type UseDbRsp struct {
 	HashMethod int8
 	// Vgroups is empty when the mnode decided the caller's cache is still current (mndDb.c:2490-2493)
 	// or when the request named a database it could not find. It is sorted by HashBegin, the way the
-	// catalog and the inserter both sort before searching (ctgUtil.c:1358, dataInserter.c:829).
+	// catalog and the inserter both sort before searching (ctgMakeVgArray at ctgUtil.c:1341 with
+	// ctgVgInfoComp at :1358; dataInserter.c:829).
 	Vgroups []VgroupInfo
 	// ErrCode is the reason the database could not be used, carried inside a successful RPC: the mnode
 	// answers a USE of a missing database with the RPC's own code and no vgroups (mndDb.c:2533-2541).

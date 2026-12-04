@@ -2,8 +2,9 @@
 //
 // It is the layer a program is written against. Below it sit transports that agree on very little --
 // wsx speaks taosadapter's WebSocket protocol and is the only route that runs SQL or a schemaless write,
-// while the native protocol to taosd itself carries the columnar blocks WriteRows submits. stmt2, TMQ and
-// structured DDL are still to come on that route. Above it sits driver, which adapts all of this to
+// while the native protocol to taosd itself carries the columnar blocks WriteRows submits, and the ones a
+// prepared insert (PrepareInsert, the stmt2 equivalent) binds into the same frames. TMQ and structured DDL
+// are still to come on that route. Above it sits driver, which adapts all of this to
 // database/sql.
 //
 // A result set arrives as columnar blocks, and that shape shows through here on purpose: Rows
@@ -97,6 +98,21 @@ type Config struct {
 	// what the adapter reported when the session was opened, which is the right answer whenever both
 	// routes reach one cluster and the version task has not yet learned to probe taosd directly.
 	NativeVersion string
+	// NativeSCRAM requires SASL/SCRAM-SHA-256 support from the server.
+	NativeSCRAM bool
+	// NativeCompressThreshold enables outbound native LZ4 at this payload size.
+	NativeCompressThreshold int
+	// NativeHeartbeat makes each native session report itself to the mnode on a timer, which is what the
+	// C client does every 1500ms and what lets an admin's KILL CONNECTION, a password change, or a moved
+	// mnode reach a client that is otherwise doing nothing. Zero -- the default -- sends no heartbeats: the
+	// session then still works, and what is lost is the server's view of it (SHOW CONNECTIONS goes stale,
+	// KILL CONNECTION only lands on the client's next request) plus the endpoint refresh.
+	//
+	// Set it on a long-lived pool, where a stale connection matters, and leave it off on a short one,
+	// where a tick would outlive the work. DefaultNativeHeartbeat is the interval this package recommends
+	// when you want it; a value below one second is honoured but is the C's rate times the number of
+	// sessions, which a pool of any size will feel.
+	NativeHeartbeat time.Duration
 }
 
 // wsx maps the route-independent part of the config onto the transport that carries SQL.
@@ -155,6 +171,8 @@ var (
 	// what gives a Client its taosd connection; without it the only writes available are the SQL and
 	// schemaless ones that run on taosadapter.
 	ErrNoNative = errors.New("td: no native endpoint configured")
+	// ErrSQLRequiresAdapter reports SQL on a native-only session.
+	ErrSQLRequiresAdapter = errors.New("td: SQL requires taosadapter; configure Config.Endpoints")
 )
 
 // Client is one session with the server.
@@ -181,6 +199,13 @@ type Client struct {
 // the order it learned only for this call. A program that opens sessions repeatedly wants Pool,
 // which is the same thing with the learning kept between dials.
 func Open(ctx context.Context, cfg Config) (*Client, error) {
+	if len(cfg.Endpoints) == 0 && len(cfg.Native) > 0 {
+		n := newNativeSession(cfg, append([]string(nil), cfg.Native...), cfg.NativeVersion)
+		if err := n.ensure(ctx); err != nil {
+			return nil, errors.Join(err, n.Close())
+		}
+		return &Client{native: n, db: cfg.DB}, nil
+	}
 	p, err := NewPool(cfg)
 	if err != nil {
 		return nil, err
@@ -212,21 +237,38 @@ func (c *Client) Close() error {
 // Err reports the fault that made this session unusable, or nil. A transport that died under a
 // query reports it here rather than pretending the answer was empty.
 func (c *Client) Err() error {
-	if c == nil || c.ws == nil {
+	if c == nil {
 		return ErrClosed
 	}
-	return c.ws.Err()
+	if c.ws != nil {
+		return c.ws.Err()
+	}
+	if c.native == nil {
+		return ErrClosed
+	}
+	c.native.mu.Lock()
+	defer c.native.mu.Unlock()
+	if c.native.closed {
+		return ErrClosed
+	}
+	return c.native.hbErr
 }
 
 // IsClosed reports whether the session can carry a request. A Client with no transport is
 // closed: that is what a failed Open leaves behind, and every call on it has to say so rather
 // than follow a nil connection.
-func (c *Client) IsClosed() bool { return c == nil || c.ws == nil || c.ws.IsClosed() }
+func (c *Client) IsClosed() bool { return c.Err() != nil }
 
 // ServerVersion is the version string the server reported at connect time, e.g.
 // "3.4.4.2.community". It is empty until a session exists.
 func (c *Client) ServerVersion() string {
-	if c == nil || c.ws == nil {
+	if c == nil {
+		return ""
+	}
+	if c.ws == nil {
+		if c.native != nil {
+			return c.native.version.Text
+		}
 		return ""
 	}
 	return c.ws.ServerVersion()
@@ -253,8 +295,11 @@ func (c *Client) DB() string {
 // A statement that returns rows is refused rather than silently drained: a caller that wrote
 // Exec for a SELECT wants an error, not a count of zero. Use Query for those.
 func (c *Client) Exec(ctx context.Context, sql string) (int64, error) {
-	if c == nil || c.ws == nil {
+	if c == nil || c.IsClosed() {
 		return 0, ErrClosed
+	}
+	if c.ws == nil {
+		return 0, ErrSQLRequiresAdapter
 	}
 	n, err := c.ws.Exec(ctx, sql)
 	if err != nil {
@@ -269,8 +314,11 @@ func (c *Client) Exec(ctx context.Context, sql string) (int64, error) {
 // the Rows; the server keeps the set open until then. Close on the Client frees whatever is
 // left, but only when the socket closes, which is not a thing to rely on.
 func (c *Client) Query(ctx context.Context, sql string) (*Rows, error) {
-	if c == nil || c.ws == nil {
+	if c == nil || c.IsClosed() {
 		return nil, ErrClosed
+	}
+	if c.ws == nil {
+		return nil, ErrSQLRequiresAdapter
 	}
 	res, err := c.ws.Query(ctx, sql)
 	if err != nil {
@@ -298,8 +346,18 @@ func (c *Client) Query(ctx context.Context, sql string) (*Rows, error) {
 // name. The server's own answer decides success: an unknown database is an error here rather
 // than a session that quietly keeps writing to the old one.
 func (c *Client) Use(ctx context.Context, db string) error {
-	if c == nil || c.ws == nil {
+	if c == nil || c.IsClosed() {
 		return ErrClosed
+	}
+	if c.ws == nil {
+		n := c.native
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if _, err := n.layout(ctx, db); err != nil {
+			return err
+		}
+		c.db = db
+		return nil
 	}
 	q, err := quoteIdent(db)
 	if err != nil {
@@ -311,7 +369,9 @@ func (c *Client) Use(ctx context.Context, db string) error {
 	if err != nil {
 		return fmt.Errorf("td: use %s: %w", db, err)
 	}
-	defer res.Close()
+	if err := res.Close(); err != nil {
+		return err
+	}
 	c.db = db
 	return nil
 }

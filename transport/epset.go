@@ -49,6 +49,21 @@ func (s EpSet) Current() (Ep, bool) {
 	return s.Eps[s.InUse], true
 }
 
+// Equal is isEpsetEqual (tmisce.c:143): the same endpoint list in the same order, including which entry the
+// says is current. A redirect is worth adopting only when it differs from what is already held, which is
+// what keeps a client that is being answered with its own address from logging a move every tick.
+func (s EpSet) Equal(o EpSet) bool {
+	if s.InUse != o.InUse || len(s.Eps) != len(o.Eps) {
+		return false
+	}
+	for i := range s.Eps {
+		if s.Eps[i] != o.Eps[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (s EpSet) String() string {
 	parts := make([]string, 0, len(s.Eps))
 	for _, e := range s.Eps {
@@ -101,6 +116,48 @@ func EncodeSEpSet(e *wire.Encoder, es EpSet) {
 		e.U16(ep.Port)
 		e.CStrWithLen(ep.FQDN, fqdnLen)
 	}
+}
+
+// EncodeLegacySEpSet writes es in the legacy walker's form (taosEncodeSEpSet, tmsg.c:286): the two counts
+// as bytes, then all MaxReplicas slots as a fixed-width port and a length-prefixed host. It differs from
+// EncodeSEpSet in the host: tencode carries the whole 128-byte array plus its terminator whether or not the
+// name is short, the legacy form carries the name. The TMQ ask-ep answer is written this way.
+func EncodeLegacySEpSet(e *wire.Encoder, es EpSet) {
+	e.I8(es.InUse)
+	e.I8(int8(len(es.Eps)))
+	for i := 0; i < MaxReplicas; i++ {
+		var ep Ep
+		if i < len(es.Eps) {
+			ep = es.Eps[i]
+		}
+		e.U16(ep.Port)
+		e.LegacyStr(ep.FQDN)
+	}
+}
+
+// DecodeLegacySEpSet reads the legacy form, the counterpart of EncodeLegacySEpSet and the field order of
+// taosDecodeSEpSet (tmsg.c:296). Like that reader it validates nothing: the checks a client actually needs
+// belong to the message being read, since the ask-ep reader rejects a count the payload cannot hold while
+// the plain walker would walk straight off the end.
+func DecodeLegacySEpSet(d *wire.Decoder) (EpSet, error) {
+	inUse := d.I8()
+	num := d.I8()
+	if d.Err() != nil {
+		return EpSet{}, d.Err()
+	}
+	if num < 0 || num > MaxReplicas {
+		return EpSet{}, fmt.Errorf("%w: numOfEps=%d", ErrBadEpSet, num)
+	}
+	eps := make([]Ep, MaxReplicas)
+	for i := 0; i < MaxReplicas; i++ {
+		port := d.U16()
+		fqdn := d.LegacyStrInto(fqdnLen)
+		if d.Err() != nil {
+			return EpSet{}, d.Err()
+		}
+		eps[i] = Ep{FQDN: fqdn, Port: port}
+	}
+	return EpSet{InUse: inUse, Eps: eps[:num]}, nil
 }
 
 // DecodeEpSet reads a standalone SEpSet, the inline fields with a scope length

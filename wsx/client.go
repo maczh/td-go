@@ -219,8 +219,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	go c.readLoop()
 
 	if err := c.handshake(ctx); err != nil {
-		c.Close()
-		return nil, err
+		return nil, errors.Join(err, c.Close())
 	}
 	return c, nil
 }

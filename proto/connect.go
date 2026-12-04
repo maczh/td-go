@@ -16,6 +16,9 @@ import (
 // which is what the C client puts there, and StartTime is the process start,
 // used by the server only for SHOW CONNECTIONS uptime.
 type ConnectReq struct {
+	// SCRAM performs SASL/SCRAM-SHA-256 before CONNECT, without a legacy fallback.
+	SCRAM bool
+
 	ConnType ConnType
 	PID      int32
 
@@ -51,7 +54,9 @@ type ConnectReq struct {
 	SASLToken string
 }
 
-const defaultAppName = "td-go"
+// DefaultAppName is what a CONNECT with no App set reports, and what a heartbeat's application block has to
+// carry to agree with the handshake it belongs to. It is exported so the two cannot drift apart.
+const DefaultAppName = "td-go"
 
 // ConnectFields is an SConnectReq in the form it travels in: strings cut to the
 // width of the C char arrays that hold them, the password replaced by its hex
@@ -100,7 +105,7 @@ func (r ConnectReq) Fields() (ConnectFields, error) {
 	}
 	app := r.App
 	if app == "" {
-		app = defaultAppName
+		app = DefaultAppName
 	}
 	now := time.Now()
 	start, connect := r.StartTime, r.ConnectTime
@@ -124,6 +129,11 @@ func (r ConnectReq) Fields() (ConnectFields, error) {
 		SASLToken:   cut(r.SASLToken, MaxTokenLen-1),
 		StartTime:   msOrZero(start),
 		ConnectTime: msOrZero(connect),
+	}
+	// A verified one-time token replaces the reusable legacy credential entirely,
+	// matching buildConnectMsg. Sending both would still expose a replayable hash.
+	if f.SASLToken != "" {
+		f.PassHash = ""
 	}
 	f.Signature = f.sign(r.SignatureSalt)
 	return f, nil

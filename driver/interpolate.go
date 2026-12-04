@@ -27,8 +27,8 @@ var (
 	ErrArgType = errors.New("driver: argument has no SQL literal form")
 	// ErrBindNotSupported reports arguments on a connection with interpolateParams off.
 	// The binary_query the adapter answers carries the statement text and nothing else;
-	// server-side binding arrives with the native stmt2 path.
-	ErrBindNotSupported = errors.New("driver: arguments need interpolateParams=true until the native stmt2 route exists")
+	// server-side binding is what td.PrepareInsert does, one layer below this driver.
+	ErrBindNotSupported = errors.New("driver: arguments need interpolateParams=true until a bind route reaches database/sql")
 )
 
 // interpolate writes the arguments into the statement as literals.

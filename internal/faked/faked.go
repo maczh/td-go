@@ -185,6 +185,7 @@ type Server struct {
 	cat *catalog
 
 	mu       sync.Mutex
+	hb       HbPolicy
 	requests []Request
 	conns    map[net.Conn]struct{}
 	nextSID  uint32
@@ -227,6 +228,7 @@ func Listen(addr string, cfg Config) (*Server, error) {
 	}
 	s.wg.Add(1)
 	go s.accept()
+	s.installHeartbeatHandler()
 	return s, nil
 }
 
@@ -367,7 +369,8 @@ type connState struct {
 // the connection.
 func (s *Server) serve(c net.Conn) {
 	defer s.untrack(c)
-	defer c.Close()
+	// The peer owns the socket lifetime; teardown cannot affect an already delivered response.
+	defer func() { _ = c.Close() }()
 
 	st := &connState{}
 	for {

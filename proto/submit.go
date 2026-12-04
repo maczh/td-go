@@ -147,6 +147,16 @@ type SubmitReq struct {
 // little-endian tEncodeSubmitReq body. contLen is the length of the result, which is how the
 // server finds the end of one request when several are pipelined behind it.
 func (r *SubmitReq) Encode(vgID int32) ([]byte, error) {
+	return r.AppendEncode(nil, vgID)
+}
+
+// AppendEncode is Encode onto the end of dst, which a caller that writes often keeps warm: a submit is the
+// biggest thing the write path builds, and encoding one into a buffer that already has the room for it costs
+// no allocation and no copy, where building a fresh one pays for both the doubling series and the copy out.
+//
+// The bytes are the same either way. dst may be non-empty, in which case the message starts where dst ended,
+// which is the only reason the length field is patched by offset rather than written outright.
+func (r *SubmitReq) AppendEncode(dst []byte, vgID int32) ([]byte, error) {
 	if len(r.Tables) == 0 {
 		return nil, ErrNoTables
 	}
@@ -156,7 +166,12 @@ func (r *SubmitReq) Encode(vgID int32) ([]byte, error) {
 		}
 	}
 
-	body := wire.NewEncoder()
+	at := len(dst)
+	dst = binary.BigEndian.AppendUint32(dst, 0) // contLen, patched below
+	dst = binary.BigEndian.AppendUint32(dst, uint32(vgID))
+	dst = binary.BigEndian.AppendUint64(dst, 1)
+
+	body := wire.NewEncoderOn(dst)
 	body.Start()
 	body.U64v(uint64(len(r.Tables)))
 	for i := range r.Tables {
@@ -164,12 +179,9 @@ func (r *SubmitReq) Encode(vgID int32) ([]byte, error) {
 	}
 	body.End()
 
-	total := submitHeaderLen + len(body.Bytes())
-	out := make([]byte, 0, total)
-	out = binary.BigEndian.AppendUint32(out, uint32(total))
-	out = binary.BigEndian.AppendUint32(out, uint32(vgID))
-	out = binary.BigEndian.AppendUint64(out, 1)
-	return append(out, body.Bytes()...), nil
+	out := body.Bytes()
+	binary.BigEndian.PutUint32(out[at:], uint32(len(out)-at))
+	return out, nil
 }
 
 func (t *TableData) check() error {

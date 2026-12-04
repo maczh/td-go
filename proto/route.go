@@ -11,9 +11,10 @@
 // says: taosGetTbHashVal takes the method argument and never reads it (tutil.h:307), and
 // ctgGetHashFunction returns MurmurHash3_32 for every value it is given (ctgUtil.c:1286-1291).
 //
-// The search side is the catalog's: vgroups sorted by hashBegin (ctgVgInfoComp, ctgUtil.c:1358) and a
-// binary search for the entry whose [hashBegin, hashEnd] holds the value (ctgHashValueComp,
-// ctgUtil.c:1370, through taosArraySearch with TD_EQ, which is an ordinary bsearch -- talgo.c:284).
+// The search side is the catalog's: vgroups sorted by hashBegin (ctgVgInfoComp, ctgUtil.c:1358, applied
+// in ctgMakeVgArray at :1341) and a binary search for the entry whose [hashBegin, hashEnd] holds the
+// value (ctgHashValueComp, ctgUtil.c:1370, through taosArraySearch with TD_EQ, which is an ordinary
+// bsearch -- talgo.c:284).
 
 package proto
 
@@ -209,9 +210,9 @@ func TrimMountPrefix(fullName string) string {
 	return fullName[:i+1] + fullName[i+1+j+1:]
 }
 
-// sortVgroupsByHash orders a routing table the way ctgVgInfoComp does (ctgUtil.c:1358), which is what
-// makes the binary search in Vgroup valid. Ranges of distinct vgroups never share a start, so the
-// order is fully determined even though the C's sort is not stable.
+// sortVgroupsByHash orders a routing table the way ctgVgInfoComp does (ctgUtil.c:1358, applied at :1341),
+// which is what makes the binary search in Vgroup valid. Ranges of distinct vgroups never share a start,
+// so the order is fully determined even though the C's sort is not stable.
 func sortVgroupsByHash(vgs []VgroupInfo) {
 	slices.SortFunc(vgs, func(a, b VgroupInfo) int {
 		switch {

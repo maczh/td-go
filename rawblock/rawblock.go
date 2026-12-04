@@ -582,3 +582,19 @@ func formatDecimal(mantissa string, scale int) string {
 	}
 	return out
 }
+
+// DecimalMantissa returns the stored little-endian decimal integer without
+// converting through text. It borrows the block buffer; NULL returns nil.
+func (c *Column) DecimalMantissa(row int) ([]byte, error) {
+	if c.typ != types.Decimal && c.typ != types.Decimal64 {
+		return nil, ErrTypeMismatch
+	}
+	width := c.typ.Size()
+	if row < 0 || row >= len(c.data)/width {
+		return nil, ErrRowRange
+	}
+	if c.IsNull(row) {
+		return nil, nil
+	}
+	return c.slice(row*width, width)
+}

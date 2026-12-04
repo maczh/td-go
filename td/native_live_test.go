@@ -53,7 +53,7 @@ func liveNative(t *testing.T, ep live.Endpoint, opts string) (*Client, *Client, 
 		}
 		sql.Close()
 	})
-	mustExec(t, sql, fmt.Sprintf("create database if not exists %s vgroups 1 %s", db, opts))
+	createDatabase(t, sql, db, opts)
 
 	c, err := Open(ctx, Config{
 		Endpoints: []string{live.Addr(t, ep)},
@@ -238,6 +238,125 @@ func TestLiveNativeWriteRows(t *testing.T) {
 						t.Errorf("%s: group_id = %d (%v), want %d", w.tb, g, err, w.group)
 					}
 				})
+		})
+	}
+}
+
+// TestLiveNativeWritesRepeatAnAutoCreatedChild covers the metadata a write leaves behind, which is the part
+// of the route a single submit cannot show. The first batch to a child the server has never heard of carries a
+// create request and no uid; what the answer teaches the session has to be used by the next batch to the same
+// table, or every following write pays for a create it does not need -- and, worse, a frame built against the
+// super table's version instead of the child's own is what a schema change would then be measured against.
+//
+// The third write is the mirror case: a child that already exists on the server, named anyway, so the create
+// entry comes back TABLE_ALREADY_EXIST. That is an answer about a table the rows still belong to, not a
+// failure, and only a live server gives it.
+func TestLiveNativeWritesRepeatAnAutoCreatedChild(t *testing.T) {
+	live.SkipUnless(t)
+	for _, ep := range live.Adapters {
+		t.Run(ep.Name, func(t *testing.T) {
+			c, sql, db := liveNative(t, ep, "")
+			mustExec(t, sql, fmt.Sprintf("create stable %s.meters (ts timestamp, current float, phase nchar(16))"+
+				" tags (location nchar(32), group_id int)", db))
+			base := time.Now().Add(-time.Hour).Truncate(time.Second)
+
+			batch := func(rows ...Row) Batch {
+				return Batch{Table: "d1", Stable: "meters", Tags: []any{"Delhi", int32(7)}, Rows: rows}
+			}
+			for i := 1; i <= 3; i++ {
+				if _, err := c.WriteRows(context.Background(), "", batch(
+					Row{base.Add(time.Duration(i) * time.Minute), float32(i), "first"},
+					Row{base.Add(time.Duration(i)*time.Minute + time.Second), float32(10 + i), None},
+				)); err != nil {
+					t.Fatalf("WriteRows #%d: %v", i, err)
+				}
+			}
+
+			// Six rows, and the tags from the batch that created the table rather than from whichever
+			// repeat happened to carry them: a later create that the server ignored must not rewrite a tag.
+			// Every second row omitted the phase, and on a table the session already has metadata for an
+			// omitted column still means "say nothing", not "write what the last row put there".
+			var n int
+			scan(t, c, "select ts, current, phase, location, group_id from "+db+".d1 order by ts",
+				func(i int, r *Rows) {
+					n++
+					if loc, err := r.Str(3); err != nil || loc != "Delhi" {
+						t.Errorf("row %d: location = %q (%v), want Delhi", i, loc, err)
+					}
+					if g, err := r.Int(4); err != nil || g != 7 {
+						t.Errorf("row %d: group_id = %d (%v), want 7", i, g, err)
+					}
+					if i%2 == 1 {
+						if !r.IsNull(2) {
+							ph, _ := r.Str(2)
+							t.Errorf("row %d: phase = %q, want NULL", i, ph)
+						}
+						return
+					}
+					if ph, err := r.Str(2); err != nil || ph != "first" {
+						t.Errorf("row %d: phase = %q (%v), want \"first\"", i, ph, err)
+					}
+				})
+			if n != 6 {
+				t.Errorf("d1 holds %d rows, want 6 (two per write)", n)
+			}
+
+			// A child created by SQL, written to by name with its super table still declared: the create
+			// entry is refused, and the rows have to land regardless.
+			mustExec(t, sql, fmt.Sprintf("create table %s.d2 using %s.meters tags ('Oslo', 9)", db, db))
+			if _, err := c.WriteRows(context.Background(), "", Batch{
+				Table: "d2", Stable: "meters", Tags: []any{"Oslo", int32(9)},
+				Rows: []Row{{base, 4.5, "second"}},
+			}); err != nil {
+				t.Fatalf("WriteRows into an existing child: %v", err)
+			}
+			scan(t, c, "select current, location from "+db+".d2", func(_ int, r *Rows) {
+				f, err := r.Double(0)
+				if err != nil || f != 4.5 {
+					t.Errorf("current = %v (%v), want 4.5", f, err)
+				}
+				if loc, err := r.Str(1); err != nil || loc != "Oslo" {
+					t.Errorf("location = %q (%v), want Oslo", loc, err)
+				}
+			})
+
+			// And the same through a prepared insert, which reaches the frame by the other door: the target
+			// is resolved per bind, so the second Exec is the one that has to find the table it just made.
+			st, err := c.PrepareInsert("insert into ? using meters tags (?, ?) (ts, current, phase)" +
+				" values (?, ?, ?)")
+			if err != nil {
+				t.Fatalf("PrepareInsert: %v", err)
+			}
+			defer st.Close()
+			ctx := context.Background()
+			for i := 1; i <= 2; i++ {
+				if err := st.Bind(Binding{
+					Table: "d3",
+					Tags:  []any{"Quito", int32(5)},
+					Rows: [][]any{
+						{base.Add(time.Duration(i) * time.Hour), 20 + float64(i), "stmt"},
+						{base.Add(time.Duration(i)*time.Hour + time.Second), 30 + float64(i), None},
+					},
+				}); err != nil {
+					t.Fatalf("Stmt2 bind #%d: %v", i, err)
+				}
+				if n, err := st.Exec(ctx); err != nil || n != 2 {
+					t.Fatalf("Stmt2 exec #%d = %d, %v", i, n, err)
+				}
+			}
+			rows := 0
+			scan(t, c, "select ts from "+db+".d3 order by ts", func(_ int, _ *Rows) { rows++ })
+			if rows != 4 {
+				t.Errorf("d3 holds %d rows, want 4 (two per exec)", rows)
+			}
+			scan(t, c, "select distinct location, group_id from "+db+".d3", func(_ int, r *Rows) {
+				if loc, err := r.Str(0); err != nil || loc != "Quito" {
+					t.Errorf("location = %q (%v), want Quito", loc, err)
+				}
+				if g, err := r.Int(1); err != nil || g != 5 {
+					t.Errorf("group_id = %d (%v), want 5", g, err)
+				}
+			})
 		})
 	}
 }

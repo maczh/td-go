@@ -97,7 +97,7 @@ func (cn *conn) wrap(err error) error {
 // Prepare returns a statement that re-sends the text on every execution.
 //
 // There is no server-side preparation behind it: binary_query carries a statement and no
-// parameters, and the native stmt2 handle is a later milestone. Executing it many times
+// parameters, and td's prepared insert handle is not wired into database/sql yet. Executing it many times
 // therefore costs one statement per call, which is what a caller of database/sql can
 // measure, rather than the round-trip saving a prepared statement usually implies.
 func (cn *conn) Prepare(query string) (sqlDriver.Stmt, error) {

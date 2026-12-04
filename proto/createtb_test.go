@@ -373,11 +373,10 @@ func TestDecodeCreateTbBatchRspRejects(t *testing.T) {
 		t.Errorf("500000000 responses: error = %v, want it to wrap %v", err, ErrBadCreateRsp)
 	}
 
-	// Truncated at every boundary, including inside an embedded metadata reply.
-	for _, cut := range []int{0, 1, 4, 5, 6, 10, 100, 150, 201} {
-		if cut >= len(full) {
-			continue
-		}
+	// Truncated at every length, including inside an embedded metadata reply. The sweep is exhaustive
+	// rather than sampled because a cut that shortens a varint can hand the decoder a different -- and
+	// self-consistent -- count, which is exactly the truncation a sampled loop walks past.
+	for cut := 0; cut < len(full); cut++ {
 		if _, err := DecodeCreateTbBatchRsp(full[:cut], true); err == nil {
 			t.Errorf("truncating to %d bytes decoded without error", cut)
 		}

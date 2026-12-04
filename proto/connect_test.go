@@ -93,11 +93,19 @@ func TestFieldsCutsStrings(t *testing.T) {
 		{"token", f.Token, MaxTokenLen},
 		{"saslToken", f.SASLToken, MaxTokenLen},
 		{"sVer", f.ServerVer, MaxVersionLen},
-		{"passwd", f.PassHash, MaxPasswdLen},
 	} {
 		if len(tt.got) != tt.max-1 {
 			t.Errorf("%s kept %d bytes, want %d", tt.name, len(tt.got), tt.max-1)
 		}
+	}
+	if f.PassHash != "" {
+		t.Error("SASL token must replace the legacy password hash")
+	}
+	legacy := req
+	legacy.SASLToken = ""
+	legacyFields, err := legacy.Fields()
+	if err != nil || len(legacyFields.PassHash) != MaxPasswdLen-1 {
+		t.Errorf("legacy password hash width: %d, %v", len(legacyFields.PassHash), err)
 	}
 	// The signature covers the cut values, which is what lets the server
 	// reproduce it from what it decoded.

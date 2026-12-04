@@ -225,7 +225,8 @@ func decodeSubmitTbData(d *wire.Decoder, budget *cellBudget) (*TableData, uint8,
 
 	if low&submitColumnData == 0 {
 		// The other arm of the union (tmsg.c:24207-24220) is a count followed by that many SRow
-		// records, which needs tDecodeRow. td-go gains both with stmt2, so until then the error names
+		// records, which needs tDecodeRow. Nothing in this driver writes that arm -- a prepared insert
+		// builds columnar data too -- so the error names
 		// the row count instead of returning nothing.
 		n := d.U64v()
 		if d.Err() != nil {

@@ -50,8 +50,8 @@ each derived td-go file says which upstream file it derives from.
 | td-go file | Upstream |
 |---|---|
 | `rawblock/rawblock.go` | `common/parser/block.go` (`BitmapLen`, `BitPos`, `BMIsNull`, `RawBlockGetDecimalInfo`, `rawGetBytes`, `rawConvertNchar`, the column walk in `ReadBlockWithTimeFormat`) |
-| `rawblock/*` (planned, M2) | `common/serializer/block.go` (the block encoder) |
-| `rawblock/*` (planned, M3) | `common/parser/raw.go` (`TMQRawDataParser`, the TMQ block schema) |
+| `td/rawblock.go` | Uses the existing block decoder and native submit encoder; no upstream block encoder copied |
+| `tmq/consumer.go` | TMQ retrieve-block framing cross-checked with `common/parser/raw.go`; native flow translated from `clientTmq*.c` |
 
 The rules `rawblock` encodes were additionally checked against the C encoder
 (`blockEncodeImpl` in `source/common/src/tdatablock.c`) and against blocks captured from
@@ -65,3 +65,15 @@ The rules `rawblock` encodes were additionally checked against the C encoder
 
 Test-only dependencies are recorded in `go.mod` and carry their own licenses in the
 module cache.
+
+## Additional native protocol translations
+
+`proto/tmq*.go` and `wire/legacy.go` follow TDengine `tmsg.h`, `tmsg.c`,
+`tcoding.h` and `clientTmq*.c`; `proto/ddl.go` follows the structured DDL encoders
+in `tmsg.c`; `proto/scram.go` follows the SASL envelopes in `tmsg.c` and the
+password/token flow in `clientImpl.c`. These translations are AGPL-3.0-or-later.
+The SCRAM calculation is implemented from RFC 5802 / RFC 7677 using Go's standard
+crypto library; its published exchange is used as a test vector. No libgsasl code
+is copied or linked. `github.com/gorilla/websocket` (BSD-2-Clause) provides the WS
+transport. The official driver-go dependency and libtaos remain isolated in the
+nested `bench/` module for compatibility tests and benchmarks.
