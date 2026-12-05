@@ -38,6 +38,24 @@ type Version struct {
 	Edition string
 }
 
+// NativeProtocol identifies the wire family a native session must use.
+type NativeProtocol uint8
+
+const (
+	// ProtocolLegacyRPC is TDengine 2.x's SRpcHead protocol.
+	ProtocolLegacyRPC NativeProtocol = iota + 1
+	// ProtocolNative3 is TDengine 3.x's STransMsgHead protocol.
+	ProtocolNative3
+)
+
+// NativeProtocol returns the protocol family selected by the server version.
+func (v Version) NativeProtocol() NativeProtocol {
+	if v.IsV2() {
+		return ProtocolLegacyRPC
+	}
+	return ProtocolNative3
+}
+
 // ParseVersion reads a version string. Only the first four dot-separated
 // fields are numbers and the rest are ignored, which is what the C loop does by
 // stopping at vpos == 4; that is how a trailing edition word such as
@@ -129,6 +147,18 @@ func (v Version) CompatVer() int32 { return v.Num }
 // on in STableMetaRsp (tmsg.c:12800 against tag tmsg.c:6349).
 func (v Version) AtLeast34() bool {
 	return v.Major > 3 || (v.Major == 3 && v.Minor >= 4)
+}
+
+// IsV2 reports a TDengine 2.x server. The 2.x native transport uses the
+// pre-3.4 framing family, so it shares SealMagicV2 with 3.0--3.3. Keeping the
+// predicate explicit prevents callers from treating every non-3.4 version as
+// interchangeable when a message later needs a 2.x layout branch.
+func (v Version) IsV2() bool { return v.Major == 2 }
+
+// AtLeast33 reports whether the server is from the 3.3 protocol family. It is
+// useful for feature gates whose wire shape changed after the 2.x client.
+func (v Version) AtLeast33() bool {
+	return v.Major > 3 || (v.Major == 3 && v.Minor >= 3)
 }
 
 // NewRSmaShape is the boundary the roll-up definition moved on: an SRSmaParam was two

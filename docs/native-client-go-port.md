@@ -1,5 +1,28 @@
 # Native SQL 到纯 Go 的移植计划
 
+### TDengine 2.x compatibility
+
+Version negotiation now recognises TDengine 2.x explicitly (`Version.IsV2` and
+`AtLeast33`). 2.x uses the legacy native frame seal and is accepted by the
+version parser/handshake capability layer. Full 2.x native DDL/DML/query
+coverage still requires porting the pre-3.x message layouts; the current
+end-to-end native SQL guarantee remains TDengine 3.3+.
+
+The packed 2.x `SRpcHead` is now available as `proto.LegacyRPCHeader`, with
+byte-level encode/decode tests. This is the first message-layer building block
+for the remaining 2.x CONNECT, QUERY/RETRIEVE and SUBMIT ports.
+The fixed-layout `SConnectMsg` payload is also available as
+`proto.LegacyConnectReq`, including network-order PID encoding and bounded
+fixed-string decoding.
+`proto.LegacyConn` now provides context-aware sequential TCP frame exchange
+for this old RPC protocol; a local fake-server test covers request/response
+lengths, message type pairing, and body transfer.
+The fixed `SRetrieveTableMsg` and `SRetrieveTableRsp` prefixes are available as
+`LegacyRetrieveReq`/`LegacyRetrieveRsp`, preserving raw result data for the
+next row/block decoder stage.
+The 2.x request/response IDs for CONNECT, QUERY, FETCH and SUBMIT are exposed
+as legacy message constants, and `LegacyConn.Do` now rejects mismatched
+response types before handing data to a decoder.
 ## 目标与约束
 
 用户最新要求覆盖本机 TDengine client 源码：参考

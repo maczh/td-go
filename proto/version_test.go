@@ -73,6 +73,31 @@ func TestVersionSegments(t *testing.T) {
 	}
 }
 
+func TestVersion2Capabilities(t *testing.T) {
+	v := MustParseVersion("2.6.0.0")
+	if !v.IsV2() {
+		t.Fatal("2.6.0.0 was not classified as TDengine 2.x")
+	}
+	if v.NativeProtocol() != ProtocolLegacyRPC {
+		t.Fatal("2.x did not select legacy RPC protocol")
+	}
+	if v.AtLeast33() {
+		t.Fatal("2.6.0.0 unexpectedly classified as 3.3+")
+	}
+	if got := v.Seal(); got != transport.SealMagicV2 {
+		t.Fatalf("2.x seal = %v, want legacy magic seal", got)
+	}
+	if err := v.CompareTo(MustParseVersion("2.6.0.0")); err != nil {
+		t.Fatalf("2.x versions should compare equal: %v", err)
+	}
+}
+
+func TestVersion3NativeProtocol(t *testing.T) {
+	if got := MustParseVersion("3.4.4.2.community").NativeProtocol(); got != ProtocolNative3 {
+		t.Fatalf("3.x protocol = %d, want native 3", got)
+	}
+}
+
 // TestSealTracksTransVer pins protocol gate 1 to the releases it was measured
 // on: TRANS_VER is 2 up to 3.3.x and 3 from 3.4.0.0.
 func TestSealTracksTransVer(t *testing.T) {
