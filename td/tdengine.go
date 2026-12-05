@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/maczh/td-go/internal/par"
 	"github.com/maczh/td-go/transport"
 	"github.com/maczh/td-go/wsx"
 )
@@ -298,6 +299,32 @@ func (c *Client) Exec(ctx context.Context, sql string) (int64, error) {
 	if c == nil || c.IsClosed() {
 		return 0, ErrClosed
 	}
+	if c.native != nil {
+		// run is the native form of this statement, or nil when no parser claims it. Nil has to be its own
+		// state rather than a nil error: a statement none of them recognises is ordinary SQL the adapter runs,
+		// and reading "no native attempt" as "the native attempt succeeded" swallows it into a silent no-op.
+		var run func(context.Context, string) (int64, error)
+		switch {
+		case par.IsInsertStatement(sql):
+			run = c.execNativeInsert
+		case par.IsDatabaseStatement(sql):
+			run = c.execNativeDatabaseDDL
+		case par.IsDropTableStatement(sql):
+			run = c.execNativeDropTables
+		}
+		if run != nil {
+			n, err := run(ctx, sql)
+			// A statement the native parser declines is still valid SQL: it uses an option this driver does not
+			// model. The parser reports that before touching the server, so replaying it through the adapter cannot
+			// repeat work. Anything else -- and a session with no adapter to fall back to -- is the caller's error.
+			if err == nil {
+				return n, nil
+			}
+			if !errors.Is(err, par.ErrOutsideNativeSubset) || c.ws == nil {
+				return n, err
+			}
+		}
+	}
 	if c.ws == nil {
 		return 0, ErrSQLRequiresAdapter
 	}
@@ -318,7 +345,7 @@ func (c *Client) Query(ctx context.Context, sql string) (*Rows, error) {
 		return nil, ErrClosed
 	}
 	if c.ws == nil {
-		return nil, ErrSQLRequiresAdapter
+		return c.queryNative(ctx, sql)
 	}
 	res, err := c.ws.Query(ctx, sql)
 	if err != nil {

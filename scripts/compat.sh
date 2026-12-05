@@ -24,6 +24,8 @@ for generation in 336 344; do
         -e TD344_WS_ADDR=127.0.0.1:6041 -e TD344_ADDR=127.0.0.1:6030 \
         "$container" /tmp/td-go-tmq.test -test.run "TestLiveNativeConsumer/$version" -test.v
     docker exec -e TD_COMPAT=1 -e LD_LIBRARY_PATH="$libs" -e TAOS_LOG_DIR=/tmp \
-        "$container" /tmp/td-go-compat.test -test.run 'Test(ThreeBackendCompatibility|TMQMatchesCGO)' -test.v
+        -e TD336_WS_ADDR=127.0.0.1:6041 -e TD336_ADDR=127.0.0.1:6030 \
+        -e TD344_WS_ADDR=127.0.0.1:6041 -e TD344_ADDR=127.0.0.1:6030 \
+        "$container" /tmp/td-go-compat.test -test.run 'Test(ThreeBackendCompatibility|TMQMatchesCGO|TMQJsonMetaMatchesCGO)' -test.v
     docker exec "$container" rm -f /tmp/td-go-native.test /tmp/td-go-tmq.test /tmp/td-go-compat.test
 done

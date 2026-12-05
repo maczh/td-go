@@ -1,11 +1,19 @@
 package par
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/maczh/td-go/errs"
 )
+
+// ErrOutsideNativeSubset reports a statement that is well-formed SQL but uses something this parser does not
+// model, as opposed to s.err's shape for malformed input, which mirrors the server's own syntax refusal. The
+// distinction is what lets td.Exec fall back to the adapter route for an option it has no message field for
+// while still reporting a parse failure for a statement no server would accept. A parser returns it before
+// any request leaves the client, so a fallback cannot repeat work.
+var ErrOutsideNativeSubset = errors.New("outside the native SQL subset")
 
 // FieldKind is what one value inside a TAGS(...) or VALUES(...) list spells. It is a shape, not a value:
 // the text is kept as written and td's valueEncoder turns it into the column's type, which is where the
@@ -282,6 +290,14 @@ func ParseInsert(sql string) (*Template, error) {
 		return nil, s.err("expected the end of the statement")
 	}
 	return t, nil
+}
+
+// IsInsertStatement reports whether the first significant token is INSERT. It uses the same C-compatible
+// scanner as ParseInsert, so leading comments and whitespace do not change dispatch.
+func IsInsertStatement(sql string) bool {
+	s := &scanner{src: []byte(sql)}
+	s.next()
+	return s.tok == tokInsert
 }
 
 // qualifiedName reads the half after a dot and returns database, name in that order. before is the name

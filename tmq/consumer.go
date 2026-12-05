@@ -49,7 +49,10 @@ type Config struct {
 }
 
 type partition struct {
-	topic  string
+	topic string
+	// db is the database the topic reads from, straight from the endpoint answer. A metadata record belongs to
+	// that database rather than to the topic's name, which is why the application sees it beside the topic.
+	db     string
 	vg     proto.SubVgEp
 	offset proto.OffsetVal
 	// rows counts the records delivered from this vgroup since the consumer took it over, which is what the
@@ -61,16 +64,40 @@ type partition struct {
 	ever int64
 }
 
+// Meta is one metadata record: the DDL-shaped request a vnode carries in place of rows, with the message type
+// that says how to read Content. processSimpleMeta renders four of them and a delete (clientRawBlockJson.c:1055
+// -1078); everything else reaches the application as a type and the bytes, which is all the wire offers.
+type Meta struct {
+	MsgType msgtype.Type
+	// Content is the encoded vnode request, borrowed from the frame the answer arrived in.
+	Content []byte
+}
+
 // Message owns its decoded blocks and the position to acknowledge.
 type Message struct {
 	Topic      string
+	DB         string
 	VGroup     int32
 	Epoch      int32
 	Offset     proto.OffsetVal
 	Blocks     []*rawblock.Block
 	Tables     []string
 	Precisions []types.Precision
-	owner      int64
+	// Metas holds a metadata answer: one record for MqPollMeta, the whole batch for MqPollBatchMeta. Such a
+	// message carries no rows and is still committable, because a metadata record advances the WAL position
+	// just as a block does (processMqRsp calls tmqUpdateVgInfo for it, clientTmq.c:1851-1853).
+	Metas []Meta
+	// CreateTables holds the auto-create-table requests a data answer carried beside its rows, which is what
+	// makes the answer MqPollDataMeta rather than MqPollData. Each element is an encoded vnode request.
+	CreateTables [][]byte
+	owner        int64
+	// resp records which of the four shapes the vnode's answer had, which is the only way JSONMeta can tell a
+	// metadata message from a data one: a message with rows and one with a DDL record look the same from
+	// their fields, since a data answer may carry create requests too.
+	resp proto.MqMsgType
+	// ver is the server version the consumer is talking to, which the create-stable decoder needs to pick
+	// the layout of the roll-up parameters that trail a schema.
+	ver proto.Version
 }
 
 // Consumer serializes position changes and owns one cancellable heartbeat loop.
@@ -245,7 +272,7 @@ func (c *Consumer) refresh(ctx context.Context) error {
 	var parts []partition
 	for _, t := range r.Topics {
 		for _, v := range t.Vgs {
-			p := partition{topic: t.Topic, vg: v, offset: proto.OffsetVal{Type: c.cfg.ResetOffset}, ever: -1}
+			p := partition{topic: t.Topic, db: t.DB, vg: v, offset: proto.OffsetVal{Type: c.cfg.ResetOffset}, ever: -1}
 			for _, old := range c.parts {
 				if old.topic == p.topic && old.vg.VgID == v.VgID {
 					// A retained partition keeps its whole read history: the position, the rows reported in
@@ -284,8 +311,9 @@ func (c *Consumer) vnode(ctx context.Context, p partition) (*transport.Conn, err
 	return conn, e
 }
 
-// Poll waits until a data message arrives or ctx ends. Calls are serialized;
-// heartbeat and Close remain able to run between bounded vnode polls.
+// Poll waits until a message arrives or ctx ends. Calls are serialized; heartbeat
+// and Close remain able to run between bounded vnode polls. A message carries rows, or
+// the metadata records a topic produced between them, or both.
 func (c *Consumer) Poll(ctx context.Context) (*Message, error) {
 	ctx, cancel := c.operationContext(ctx)
 	defer cancel()
@@ -370,32 +398,79 @@ func (c *Consumer) poll(ctx context.Context) (*Message, error) {
 	if code := errs.FromWire(uint32(h.Code)); code != 0 {
 		return nil, code
 	}
-	if h.Type != proto.MqPollData {
-		return nil, fmt.Errorf("tmq: unsupported response %s", h.Type)
-	}
-	r, e := proto.DecodeDataRsp(body[proto.MqRspHeadLen:])
+	m, e := c.message(p, h, body[proto.MqRspHeadLen:])
 	if e != nil {
 		return nil, e
 	}
-	m := &Message{Topic: p.topic, VGroup: p.vg.VgID, Epoch: c.epoch, Offset: r.RspOffset, owner: c.id}
-	for _, b := range r.Blocks {
-		block, prec, err := decodeBlock(b.Data)
-		if err != nil {
-			return nil, err
-		}
-		m.Blocks = append(m.Blocks, block)
-		m.Tables = append(m.Tables, b.TableName)
-		m.Precisions = append(m.Precisions, prec)
-	}
-	p.offset = r.RspOffset
+	p.offset = m.Offset
 	// The WAL range the answer covered is reported in the heartbeat even when it carried no rows: it is how
 	// the server side sees a consumer that is reading but finding nothing, as opposed to one that stopped.
 	p.ever = h.WalEndVer + 1
 	for _, block := range m.Blocks {
 		p.rows += int64(block.Rows())
 	}
-	if len(m.Blocks) == 0 {
+	if len(m.Blocks) == 0 && len(m.Metas) == 0 {
 		return nil, nil
+	}
+	return m, nil
+}
+
+// message turns one poll answer into what the application sees. A vnode picks among four shapes -- rows, rows
+// beside auto-create-table requests, one metadata record, a batch of them -- and all four carry the position to
+// resume from, so the offset travels with the message instead of being read off two different structs.
+//
+// A fetch-timeout answer is refused the way the C refuses it: nothing is delivered and the position is left
+// where it was (processMqRsp jumps to END with acceptDataRsp unset, clientTmq.c:1796-1801), so the next poll
+// re-reads the same place. td-go never sets min.poll.rows, so a vnode has no reason to answer that way.
+func (c *Consumer) message(p *partition, h proto.MqRspHead, body []byte) (*Message, error) {
+	m := &Message{Topic: p.topic, DB: p.db, VGroup: p.vg.VgID, Epoch: c.epoch, owner: c.id, resp: h.Type, ver: c.ver}
+	switch h.Type {
+	case proto.MqPollData, proto.MqPollDataMeta:
+		var (
+			r *proto.DataRsp
+			e error
+		)
+		if h.Type == proto.MqPollData {
+			r, e = proto.DecodeDataRsp(body)
+		} else {
+			r, e = proto.DecodeTaosxRsp(body)
+		}
+		if e != nil {
+			return nil, e
+		}
+		if r.HasTimeout && r.Timeout {
+			return nil, errs.TmqFetchTimeout
+		}
+		for _, b := range r.Blocks {
+			block, prec, err := decodeBlock(b.Data)
+			if err != nil {
+				return nil, err
+			}
+			m.Blocks = append(m.Blocks, block)
+			m.Tables = append(m.Tables, b.TableName)
+			m.Precisions = append(m.Precisions, prec)
+		}
+		m.Offset = r.RspOffset
+		m.CreateTables = r.CreateTables
+	case proto.MqPollMeta:
+		r, e := proto.DecodeMetaRsp(body)
+		if e != nil {
+			return nil, e
+		}
+		m.Offset = r.RspOffset
+		m.Metas = []Meta{{MsgType: msgtype.Type(r.ResMsgType), Content: r.Meta}}
+	case proto.MqPollBatchMeta:
+		r, e := proto.DecodeBatchMetaRsp(body)
+		if e != nil {
+			return nil, e
+		}
+		m.Offset = r.RspOffset
+		m.Metas = make([]Meta, 0, len(r.Metas))
+		for _, meta := range r.Metas {
+			m.Metas = append(m.Metas, Meta{MsgType: msgtype.Type(meta.ResMsgType), Content: meta.Meta})
+		}
+	default:
+		return nil, fmt.Errorf("tmq: unsupported response %s", h.Type)
 	}
 	return m, nil
 }

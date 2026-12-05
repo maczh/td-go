@@ -1,0 +1,125 @@
+# Native SQL 到纯 Go 的移植计划
+
+## 目标与约束
+
+用户最新要求覆盖本机 TDengine client 源码：参考
+`~/Work/go/src/github.com/taosdata/TDengine/source/client`，按原生逻辑实现 Go 版本，
+以 `CGO_ENABLED=0` 构建，SQL 通过 taosd native TCP 执行。实现不能在运行时加载
+`libtaos*.so`，也不能把 SQL 转发给 taosadapter。
+
+`source/client` 不是完整的 SQL 客户端实现。`taosQueryImpl` 进入 `doAsyncQuery` 后，依赖
+`source/libs/parser` 解析 SQL、翻译 DDL 和访问 catalog，再依赖
+`source/libs/planner` 生成物理执行计划和 `source/libs/scheduler` 分发 vnode 子查询。
+因此移植范围包含这些被调用模块中的必要部分；服务端仍负责执行计划，客户端负责生成并序列化计划。
+
+## native 查询的原生链路
+
+```text
+Client.Query / Exec
+  -> SQL scanner / parser
+  -> metadata catalog lookup and refresh
+  -> logical translation / physical plan
+  -> SSubQueryMsg or native MND/VND request
+  -> native transport, endpoint and vgroup routing
+  -> result metadata and raw-block fetch
+```
+
+源码入口与当前 td-go 对应关系：
+
+| 原生 C 逻辑 | Go 实现落点 | 状态 |
+|---|---|---|
+| `clientMain.c` / `clientSession.c` 连接和会话 | `transport/`、`proto/`、`td/native.go` | native CONNECT 与会话基础已实现 |
+| `clientHb.c` endpoint / 心跳维护 | `td/hb.go`、`proto/heartbeat.go` | 已实现基础路径 |
+| `clientRawBlockWrite.c` 提交行块 | `td/native.go`、`proto/submit.go` | `WriteRows` 已实现 |
+| `clientStmt2.c` 绑定写入 | `td/stmt2.go`、`internal/par/` | `Stmt2` 已实现 |
+| `clientImpl.c:taosQueryImpl/doAsyncQuery` | `td/native_sql_exec.go` 及后续 native query 模块 | 只接通普通 `INSERT ... VALUES` 到现有 native submit 路径 |
+| `parser.c:qParseSql` / `parTranslater.c` | `internal/sql/`（待建） | 尚未移植通用 SQL AST、DDL 翻译 |
+| `planner.c:qCreateQueryPlan` / `planPhysiCreater.c` | `internal/queryplan/`（待建） | 尚未移植 native SELECT 执行计划 |
+| `scheduler` 分发与取数 | `td/`、`transport/`、`rawblock/` | 已有底层路由/原始块基础，尚无计划子任务调度 |
+| `clientMsgHandler.c` 结果和错误处理 | `proto/`、`transport/`、`td/rows.go` | SQL 查询结果路径尚未接入 native query |
+
+## 当前推进状态
+
+- `Exec` 已将 literal `INSERT ... VALUES` 接入 Go parser、`Stmt2.plan` 和 native submit；含占位符时
+  明确要求使用 `PrepareInsert`/`Stmt2`。
+- `Exec` 已实现常见 `CREATE DATABASE` / `DROP DATABASE` 的 native mnode payload，识别 IF
+  EXISTS、IF NOT EXISTS、FORCE 和 VGROUPS。
+- `DROP TABLE [IF EXISTS] db.table[, ...]` 已转到已有 native DropTable 协议路径。
+- 有 native session 时 `Exec` 先按语句族分派（insert / database DDL / drop table），任一 parser 在触达
+  服务端之前判定语句超出可建模范围会返回 `par.ErrOutsideNativeSubset`，`Exec` 只在这种“未产生副作用”
+  的拒绝上把语句交给 adapter；没有 adapter 时该错误原样返回。三条 parser 都不认领的语句同样走 adapter，
+  不会被当作 native 成功而静默吞掉。
+- native session 已缓存 heartbeat 返回的 query-node endpoint 集合；`proto.SubQueryReq` 已按 C 的
+  `tSerializeSSubQueryMsg` 实现请求 envelope 编码，但暂未发送，因为客户端物理计划生成和 query/fetch
+  状态机尚未移植。
+- 已增加 `proto.DecodeQueryTableRsp`，按 `tDeserializeSQueryTableRsp` 读取执行状态、受影响行数、表版本及
+  可选扩展错误；另有普通 SQL `SResFetchReq` 编码器。响应解码和 fetch 编码仍未接入 qnode 调度与 Rows。
+- 新增 `internal/nodesmsg` 的 TLV primitive，按 `nodesMsgFuncs.c` 的 6 字节网络序 TLV header、
+  network-order scalar、嵌套 object 和 inline scalar/array 写入；当前仅是节点 serializer 的基础，
+  不含 scan/project AST。
+- 已实现 `QUERY_NODE_PHYSICAL_SUBPLAN` 外壳的 nodes TLV 编码，含 inline 子计划 ID、qnode endpoint
+  set、root node 和执行标志；仍未编码有效 table-scan root，不能发送查询。
+- 已实现 `SRetrieveTableRsp` 基本读取，按 packed C header 解析完成标志、精度、行数与块计数，并按每块
+  comp/raw 长度前缀拆分；压缩块用 TDengine 标记字节和 LZ4 解压。当前只做协议级 fixture 验证，尚未接入 live fetch。
+- 已实现 `QUERY_NODE_DATABLOCK_DESC` 与 `QUERY_NODE_SLOT_DESC`，包括输出列的数据类型、slot 和 row
+  metadata；这些 descriptors 仍未组装进 physical table-scan node。
+- 已增加 `QUERY_NODE_COLUMN`、SName 和 `QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN` 的 TLV 编码，scan
+  可携带列列表、表 UID/name、数据块输出描述、完整范围属性和 table scan 标志；目前尚未用服务端
+  生成的 C golden 或真实 qnode 解码验收，不能据此声称 SELECT 已执行。
+- 上述 INSERT 与 DDL 已在 TDengine 3.3.6.0 和 3.4.4.2 实服验收；INSERT 的值由 adapter SQL
+  读回核对。
+- `td.nativeFetchSource` 已接通 `SchFetch` 请求、多个结果块队列、完成状态和 `SchDropTask` 清理，
+  并处理 qnode 返回的扩展错误；3.4 fetch 递进 `blockIdx`，3.3 保持 legacy 帧格式。
+- `Query` 在只有 native route 时已接入有限 SELECT parser、单表扫描/投影计划、`SSubQueryMsg`、
+  fetch 与 drop-task。native result block 的 native TCP 列长度按 C `blockEncode` 网络序转换后，
+  3.3 旧版 scan `ColumnNode` 的 `dataBlockId/slotId` 与 legacy target 编码均按
+  `addDataBlockSlots` 对齐。3.3.6.0 与 3.4.4.2 各插入 10,000 行并逐行读回
+  `SELECT ts, sample`，跨 4096 行 fetch 批次验证通过；timestamp 范围条件已映射到 `TableScanAttrs`，ORDER BY ts 映射到 C planner 的 `scanSeq`，LIMIT 在 Rows 层截断并及时释放任务，两版实服均通过。该范围只覆盖当前 parser 支持的单表直接列扫描/投影、时间范围、排序和 LIMIT；
+  LIMIT、表达式、聚合、超级表跨 vgroup 合并等仍未实现或未验收。全量 SQL 与时序查询范围仍需
+  按阶段移植，不能据此称为完整 native SQL client。
+
+## TMQ 元数据 JSON 渲染（已移植）
+
+`tmq_get_json_meta` 属于 `source/client`，与 SQL 无关，因此单独记录在这里。落点：
+`internal/cjson`（cJSON 打印器，决定键序、数字格式、NaN 的写法）+ `internal/metajson`
+（逐类型渲染），公开入口 `tmq.Message.JSONMeta()`；对应 C 的 `clientRawBlockJson.c`（3.4）
+与 `clientRawBlockWrite.c`（3.3 的 `processAlterTable`）。三个入口分别是 `Meta`（单条记录）、
+`Batch`（批量 envelope，带 `tmq_meta_version`）与 `AutoCreate`（数据响应附带的自动建表请求）。
+
+验收：`bench` 模块的 `TestTMQJsonMetaMatchesCGO` 用同一条 9 语句 DDL 脚本让本驱动写入，
+再用 Go 消费者与 CGO 消费者分别读取同一批 WAL 记录，3.3.6.0 与 3.4.4.2 各 8 条元数据记录
+与 `tmq_get_json_meta` 字节一致。
+
+两代渲染差异已按版本门控，不是统一成一种：废弃的 `UPDATE_TAG_VAL`(4) 与
+`UPDATE_MULTI_TAG_VAL`(15) 在 3.3 平铺渲染且 `tableType` 为 `child`，在 3.4 的 switch 里没有
+case、只剩 envelope。解码器保留线上的 action 值不改写，所以 `alterType` 与 C 打印的一致。
+
+与 C 的有意分歧——C 在这些情况返回残缺对象或 NULL，本驱动返回 error，因为回放 DDL 的消费者
+无法把“被拒绝的记录”和“没有记录”区分开：
+
+1. `UPDATE_CHILD_TABLE_TAG_VAL`(20) 带 WHERE 时返回 `metajson.ErrNoWhere`。渲染它需要
+   `nodesMsgToNode` + `nodesNodeToSQL`，本驱动解码 poll 消息但不解码计划节点。
+2. DECIMAL/DECIMAL64 标签值，以及声明为 JSON 但 blob 未带 `TD_TAG_JSON` 标志的值，返回
+   `ErrBadValue`（对应 `dataConverToStr` 无分支与 `tTagIsJson` 失败）。
+3. 标签值与标签名表长度不匹配返回 `ErrBadTagList`；C 会让 `taosArrayGet` 取到 NULL 并打印空名。
+4. 未知 msgtype、或 create-table 批次首条既非 child 也非 normal：单条渲染返回
+   `ErrNothingToRender`，批量渲染则该条从 `metas` 中掉落（与 C 一致）。
+
+服务端 hazard（3.3.6.0）：`vnodePreProcessDropTbMsg` 解出 `SVDropTbBatchReq`、回填 uid 后
+**原地**重编码，且不更新 `pMsg->contLen`（vnodeSvr.c:548-552）。因此客户端请求只要少写
+`isVirtual`，落进 WAL 与 TMQ 元数据的记录就按差值被截断，消费者读到的是 scope 长度超出自身
+字节的畸形消息。`proto.EncodeDropTable` 因此始终写 `isVirtual`，3.4+ 再补 `txnId`；
+3.4.4.2 用 `vnodeRefillMsgBody` 修掉了服务端这一行为。`proto/ddl_test.go` 钉住帧长声明与
+scope 的一致性，`TestEncodeDropTableTail` 同时验证 3.3 形态在 `wire` 的严格 scope 检查下可解码。
+
+## 迭代验收
+
+1. **SQL dispatch 和 native INSERT（部分完成）**：扩充多表与更多 INSERT 语法；占位符仍通过 `PrepareInsert`/`Stmt2` 绑定。不得无提示退回 WS。
+2. **原生 DDL（部分完成）**：继续覆盖普通表/超表及子表创建、ALTER 等常见语句；通过两代实机执行。
+3. **native SELECT 首条闭环（部分完成）**：3.3.6.0 与 3.4.4.2 native-only 单表直接列扫描与投影
+   已端到端读回正确值；再补时间范围过滤、排序和 LIMIT，并对照 C planner golden 固化节点编码。
+4. **时序查询扩展（未完成）**：聚合、GROUP/PARTITION、INTERVAL/SESSION/EVENT WINDOW、fill、tag 过滤、超级表多 vnode 合并、错误重试和拓扑刷新逐类对照原生 C client。
+5. **兼容与发布**：同一 SQL 用纯 Go 与官方 native client 在两代服务端交叉读写；`CGO_ENABLED=0` 依赖检查通过；文档准确标明 SQL 能力覆盖面。
+
+每一阶段保持 `CGO_ENABLED=0`，并且不依赖 adapter。当前普通 INSERT 的首条闭环是增量进展，
+不代表 SELECT、通用 DDL 或完整 SQL 已完成。

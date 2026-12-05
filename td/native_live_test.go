@@ -490,6 +490,145 @@ func TestLiveNativeWriteRowsManyRows(t *testing.T) {
 	}
 }
 
+// TestLiveNativeTimeSeries10K exercises a full native ingestion path on each supported server. Database
+// creation uses SQL because the native API does not expose CREATE DATABASE; the supertable and all 10,000
+// points go over the native protocol. SELECT uses the adapter because this driver has no native SQL planner.
+func TestLiveNativeTimeSeries10K(t *testing.T) {
+	live.SkipUnless(t)
+	const n = 10_000
+	for _, ep := range live.Adapters {
+		t.Run(ep.Name, func(t *testing.T) {
+			c, _, db := liveNative(t, ep, "")
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			stable := Stable{
+				Name: "meters",
+				Columns: []DDLField{
+					{Name: "ts", Type: types.Timestamp, Bytes: 8},
+					{Name: "sample", Type: types.Int, Bytes: 4},
+					{Name: "reading", Type: types.Double, Bytes: 8},
+				},
+				Tags: []DDLField{{Name: "site", Type: types.Int, Bytes: 4}},
+			}
+			if err := c.CreateStable(ctx, db, stable); err != nil {
+				t.Fatalf("native CreateStable: %v", err)
+			}
+
+			// Exact minute boundaries make the expected one-minute window sizes deterministic.
+			base := time.Now().Add(-6 * time.Hour).Truncate(time.Minute)
+			series := [2][]Row{}
+			for i := 0; i < n; i++ {
+				series[i%2] = append(series[i%2], Row{
+					base.Add(time.Duration(i) * time.Second), int32(i), float64(i) / 4,
+				})
+			}
+			written, err := c.WriteRows(ctx, db,
+				Batch{Table: "meter_a", Stable: stable.Name, Tags: []any{int32(1)}, Rows: series[0]},
+				Batch{Table: "meter_b", Stable: stable.Name, Tags: []any{int32(2)}, Rows: series[1]},
+			)
+			if err != nil {
+				t.Fatalf("native WriteRows: %v", err)
+			}
+			if written != n {
+				t.Fatalf("native WriteRows = %d, want %d", written, n)
+			}
+
+			// Range predicate, descending timestamp order, and LIMIT.
+			start, end := base.Add(1234*time.Second), base.Add(1244*time.Second)
+			scan(t, c, fmt.Sprintf("select ts, sample from %s.meters where ts >= '%s' and ts < '%s' order by ts desc limit 5",
+				db, start.Format("2006-01-02 15:04:05.000"), end.Format("2006-01-02 15:04:05.000")),
+				func(i int, r *Rows) {
+					ts, err := r.Time(0)
+					if err != nil {
+						t.Fatalf("range row %d timestamp: %v", i, err)
+					}
+					wantIndex := 1243 - i
+					if want := base.Add(time.Duration(wantIndex) * time.Second); !ts.Equal(want) {
+						t.Errorf("range row %d timestamp = %s, want %s", i, ts, want)
+					}
+					if got, err := r.Int(1); err != nil || got != int64(wantIndex) {
+						t.Errorf("range row %d value = %d (%v), want %d", i, got, err, wantIndex)
+					}
+				})
+
+			// Aggregate functions across both child tables.
+			scan(t, c, "select count(*), first(ts), last(ts), min(sample), max(sample), avg(reading) from "+db+".meters",
+				func(_ int, r *Rows) {
+					if got, err := r.Int(0); err != nil || got != n {
+						t.Errorf("count(*) = %d (%v), want %d", got, err, n)
+					}
+					first, err := r.Time(1)
+					if err != nil || !first.Equal(base) {
+						t.Errorf("first(ts) = %s (%v), want %s", first, err, base)
+					}
+					last, err := r.Time(2)
+					wantLast := base.Add((n - 1) * time.Second)
+					if err != nil || !last.Equal(wantLast) {
+						t.Errorf("last(ts) = %s (%v), want %s", last, err, wantLast)
+					}
+					if got, err := r.Int(3); err != nil || got != 0 {
+						t.Errorf("min(sample) = %d (%v), want 0", got, err)
+					}
+					if got, err := r.Int(4); err != nil || got != n-1 {
+						t.Errorf("max(sample) = %d (%v), want %d", got, err, n-1)
+					}
+					if got, err := r.Double(5); err != nil || math.Abs(got-float64(n-1)/8) > 1e-9 {
+						t.Errorf("avg(reading) = %v (%v), want %v", got, err, float64(n-1)/8)
+					}
+				})
+
+			// One aggregate row per child table.
+			counts := map[string]int64{}
+			scan(t, c, "select tbname, count(*) from "+db+".meters partition by tbname", func(_ int, r *Rows) {
+				name, err := r.Str(0)
+				if err != nil {
+					t.Fatalf("partition tbname: %v", err)
+				}
+				count, err := r.Int(1)
+				if err != nil {
+					t.Fatalf("partition count: %v", err)
+				}
+				counts[name] = count
+			})
+			for name, want := range map[string]int64{"meter_a": n / 2, "meter_b": n / 2} {
+				if counts[name] != want {
+					t.Errorf("partition %s count = %d, want %d (all counts: %v)", name, counts[name], want, counts)
+				}
+			}
+
+			// One-minute tumbling windows account for all points: 166 full windows and one 40-row window.
+			windowRows, windowTotal := 0, int64(0)
+			windowSQL := fmt.Sprintf("select _wstart, count(*) from %s.meters where ts >= '%s' and ts < '%s' interval(1m)",
+				db, base.Format("2006-01-02 15:04:05.000"), base.Add(n*time.Second).Format("2006-01-02 15:04:05.000"))
+			scan(t, c, windowSQL, func(i int, r *Rows) {
+				windowStart, err := r.Time(0)
+				if err != nil {
+					t.Fatalf("window %d start: %v", i, err)
+				}
+				if want := base.Add(time.Duration(i) * time.Minute); !windowStart.Equal(want) {
+					t.Errorf("window %d starts %s, want %s", i, windowStart, want)
+				}
+				count, err := r.Int(1)
+				if err != nil {
+					t.Fatalf("window %d count: %v", i, err)
+				}
+				wantCount := int64(60)
+				if i == 166 {
+					wantCount = 40
+				}
+				if count != wantCount {
+					t.Errorf("window %d count = %d, want %d", i, count, wantCount)
+				}
+				windowRows++
+				windowTotal += count
+			})
+			if windowRows != 167 || windowTotal != n {
+				t.Errorf("window result has %d windows / %d rows, want 167 / %d", windowRows, windowTotal, n)
+			}
+		})
+	}
+}
+
 // TestLiveNativeWriteRowsReportsAMissingTable checks that a mistake at the write boundary reaches the caller
 // as the server's refusal rather than as a silent zero, against a real mnode with its own opinion about which
 // tables exist.
@@ -505,6 +644,53 @@ func TestLiveNativeWriteRowsReportsAMissingTable(t *testing.T) {
 				t.Fatal("a write to a table that does not exist succeeded")
 			}
 			t.Logf("%s: refused as %v", ep.Name, err)
+		})
+	}
+}
+
+// TestLiveNativeExecReachesTheAdapterForNativeSilentSQL covers the two statements that leave the native branch of
+// Exec without an answer of its own: one no parser recognises, and one a parser declines because it carries an
+// option this driver has no field for. Both must reach taosadapter. The assertion is the read-back rather than the
+// error because the failure this guards against reported success for a statement the server never saw, which every
+// error-checking test in this suite would have missed -- including the ones that then wrote to the missing table,
+// whose real complaint arrived later, as TABLE_NOT_EXIST from a vnode.
+func TestLiveNativeExecReachesTheAdapterForNativeSilentSQL(t *testing.T) {
+	live.SkipUnless(t)
+	for _, ep := range live.Adapters {
+		t.Run(ep.Name, func(t *testing.T) {
+			c, sql, db := liveNative(t, ep, "")
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			// A statement outside the native parsers entirely.
+			if _, err := c.Exec(ctx, "create stable "+db+".regress (ts timestamp, v int) tags (loc nchar(16))"); err != nil {
+				t.Fatalf("create stable on a session with a native route: %v", err)
+			}
+			// A statement a parser declines before touching the server: valid SQL, unknown option.
+			alt := live.DBName("declined")
+			t.Cleanup(func() {
+				if _, err := sql.Exec(context.Background(), "drop database if exists "+alt); err != nil {
+					t.Errorf("drop %s: %v", alt, err)
+				}
+			})
+			if _, err := c.Exec(ctx, "create database "+alt+" wal_retention_period 3600"); err != nil {
+				t.Fatalf("create database with an option the native parser does not model: %v", err)
+			}
+
+			for _, q := range []struct{ sql, want string }{
+				{sql: "select count(*) from information_schema.ins_stables where db_name = '" + db + "' and stable_name = 'regress'", want: "regress"},
+				{sql: "select count(*) from information_schema.ins_databases where name = '" + alt + "'", want: alt},
+			} {
+				scan(t, c, q.sql, func(_ int, r *Rows) {
+					n, err := r.Int(0)
+					if err != nil {
+						t.Fatalf("counting %s: %v", q.want, err)
+					}
+					if n != 1 {
+						t.Errorf("%s was not created: %q answered %d", q.want, live.FirstLine(q.sql), n)
+					}
+				})
+			}
 		})
 	}
 }

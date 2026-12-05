@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -149,5 +150,54 @@ func TestBatchMetaElementHeadIsZeroed(t *testing.T) {
 		if h != (MqRspHead{}) {
 			t.Errorf("element %d carries %+v, want the zeroed head the server callocs", i, h)
 		}
+	}
+}
+
+// TestBatchMetaElementOffsetIsZeroed is what a live 3.3.6.0 taught: tqBuildBatchMeta builds each element from
+// `SMqMetaRsp tmpMetaRsp = {0}` and assigns only resMsgType, metaRspLen and metaRsp (tqScan.c:2762-2766), so
+// the offset an element carries has type 0 -- a value no position has, present only because the struct was
+// calloc'd. Judging it refused every batched answer the server actually sent, since the position of a batch
+// lives on the batch. The standalone answer keeps the check, because there tqScan does fill the offset in.
+func TestBatchMetaElementOffsetIsZeroed(t *testing.T) {
+	// The element as tqBuildBatchMeta leaves it: the offset byte of a zeroed struct, then the two fields it
+	// does set. Building the bytes rather than calling Encode keeps the calloc's version nibble out of it.
+	body := wire.NewEncoder()
+	body.I8(0)
+	body.I16(0x0153)
+	body.Binary([]byte{0x01, 0x02})
+
+	e := wire.NewEncoder()
+	LogOffsetAt(9).encode(e)
+	e.I32(1)
+	e.Binary(append(make([]byte, MqRspHeadLen), body.Bytes()...))
+
+	got, err := DecodeBatchMetaRsp(e.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeBatchMetaRsp of the shape the server sends: %v", err)
+	}
+	if len(got.Metas) != 1 {
+		t.Fatalf("%d elements, want 1", len(got.Metas))
+	}
+	if got.Metas[0].RspOffset.Type.Valid() {
+		t.Errorf("element offset %+v, want the zero position the server leaves behind", got.Metas[0].RspOffset)
+	}
+	if got.RspOffset.Version != 9 || got.Metas[0].ResMsgType != 0x0153 {
+		t.Errorf("batch %+v element %+v", got.RspOffset, got.Metas[0])
+	}
+	// Re-encoding is value-exact rather than byte-exact: this driver's encoder stamps TQOffsetEncVer into the
+	// nibble the calloc'd server frame leaves empty, so Ver is the one field that does not survive.
+	again, err := DecodeBatchMetaRsp(got.Encode())
+	if err != nil {
+		t.Fatalf("re-decoding what the encoder wrote: %v", err)
+	}
+	if again.RspOffset.Type != got.RspOffset.Type || again.RspOffset.Version != got.RspOffset.Version {
+		t.Errorf("batch position %+v, want %+v", again.RspOffset, got.RspOffset)
+	}
+	if a, m := again.Metas[0], got.Metas[0]; a.ResMsgType != m.ResMsgType || a.RspOffset.Type != m.RspOffset.Type ||
+		!reflect.DeepEqual(a.Meta, m.Meta) {
+		t.Errorf("element %+v, want %+v", a, m)
+	}
+	if _, err := DecodeMetaRsp(body.Bytes()); !errors.Is(err, ErrBadTMQRsp) {
+		t.Errorf("DecodeMetaRsp of the same bytes: %v, want the offset refused", err)
 	}
 }

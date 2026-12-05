@@ -227,6 +227,10 @@ func (h *hbLoop) apply(rsp *proto.HbBatchRsp) {
 	// connection it had freed, and the new id is the only one the next report will be recognised by
 	// (mndProfile.c:987-1002, clientHb.c:737).
 	n.connID = q.ConnID
+	// Query-node endpoints are what libtaos feeds into its scheduler when it creates the
+	// physical-plan job. Keep the mnode's latest copy under the native-session lock so the
+	// native SQL path can choose a qnode without going through the adapter.
+	n.qnodes = append(n.qnodes[:0], q.Qnodes...)
 	if q.TotalDnodes > 1 && !q.EpSet.Equal(n.mgmt) {
 		// A single-dnode cluster has nothing to move to, which is why the C only follows the answer when it
 		// claims more than one dnode (clientHb.c:731).

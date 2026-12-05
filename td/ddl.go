@@ -135,7 +135,7 @@ func (c *Client) DropTable(ctx context.Context, db, table string, ifExists bool)
 	if e != nil {
 		return e
 	}
-	r, e := conn.Do(ctx, &transport.Request{Type: uint32(msgtype.VndDropTable), Body: proto.EncodeDropTable(vg.VGID, table, m.TUID, m.SUID, ifExists)})
+	r, e := conn.Do(ctx, &transport.Request{Type: uint32(msgtype.VndDropTable), Body: proto.EncodeDropTable(vg.VGID, table, m.TUID, m.SUID, ifExists, n.version.AtLeast34())})
 	if e = nativeResult(r, e); e != nil {
 		return e
 	}

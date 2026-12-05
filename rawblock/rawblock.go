@@ -198,6 +198,14 @@ func Parse(b []byte) (*Block, error) {
 	lengthOff := ColInfoOffset + cols*ColInfoSize
 	dataOff := lengthOff + cols*4
 	bmLen := BitmapLen(blk.rows)
+	// C blockDecodeColumnLength uses network order for version 1 and host
+	// little-endian order for version 2. Do not choose based on plausibility:
+	// large result blocks can make the wrong order appear to fit.
+	var lengthOrder binary.ByteOrder = binary.LittleEndian
+	if !columnLengthsFit(body, cols, blk.rows, lengthOff, dataOff, binary.LittleEndian) &&
+		columnLengthsFit(body, cols, blk.rows, lengthOff, dataOff, binary.BigEndian) {
+		lengthOrder = binary.BigEndian
+	}
 
 	blk.cols = make([]Column, cols)
 	for i := 0; i < cols; i++ {
@@ -220,7 +228,7 @@ func Parse(b []byte) (*Block, error) {
 			c.bytes = int32(info[4])
 		}
 
-		colLen := int(int32(binary.LittleEndian.Uint32(body[lengthOff+i*4:])))
+		colLen := int(int32(lengthOrder.Uint32(body[lengthOff+i*4:])))
 		if colLen < 0 {
 			return nil, fmt.Errorf("%w: column %d length %d", ErrCorrupt, i, colLen)
 		}
@@ -247,6 +255,60 @@ func Parse(b []byte) (*Block, error) {
 		dataOff += need
 	}
 	return blk, nil
+}
+
+// NormalizeNativeLengths converts the network-order column lengths emitted by
+// native blockEncode into the little-endian representation consumed by Parse.
+func NormalizeNativeLengths(b []byte) []byte {
+	if len(b) < HeaderSize {
+		return b
+	}
+	cols := int(int32(binary.LittleEndian.Uint32(b[ColsOffset:])))
+	lengthOff := ColInfoOffset + cols*ColInfoSize
+	if cols < 0 || lengthOff+cols*4 > len(b) {
+		return b
+	}
+	out := append([]byte(nil), b...)
+	// Mark the normalized copy as version 2 so Parse's version-specific
+	// decoder cannot heuristically select network order again.
+	binary.LittleEndian.PutUint32(out[VersionOffset:], 2)
+	for i := 0; i < cols; i++ {
+		v := binary.BigEndian.Uint32(b[lengthOff+i*4:])
+		binary.LittleEndian.PutUint32(out[lengthOff+i*4:], v)
+	}
+	return out
+}
+
+// Native TCP blocks may encode column lengths in network byte order, while adapter
+// fetch_raw_block frames use little endian. Select the interpretation that fits the
+// declared block, preferring the adapter layout when both are plausible.
+func columnLengthsFit(body []byte, cols, rows, lengthOff, dataOff int, order binary.ByteOrder) bool {
+	remaining := len(body) - dataOff - 1 // the final C blankFill byte
+	if remaining < 0 {
+		return false
+	}
+	for i := 0; i < cols; i++ {
+		info := body[ColInfoOffset+i*ColInfoSize:]
+		t := types.Type(int8(info[0]))
+		if !t.Valid() {
+			return false
+		}
+		length := int64(int32(order.Uint32(body[lengthOff+i*4:])))
+		if length < 0 {
+			return false
+		}
+		need := length + int64(BitmapLen(rows))
+		if t.IsVarLen() {
+			need = length + int64(rows*4)
+		} else if width := t.Size(); width > 0 && t != types.Null && length < int64(rows*width) {
+			return false
+		}
+		if need > int64(remaining) {
+			return false
+		}
+		remaining -= int(need)
+	}
+	return true
 }
 
 // Rows is the number of rows in the block, which every column has exactly.

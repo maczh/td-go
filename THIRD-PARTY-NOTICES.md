@@ -57,6 +57,28 @@ The rules `rawblock` encodes were additionally checked against the C encoder
 (`blockEncodeImpl` in `source/common/src/tdatablock.c`) and against blocks captured from
 3.3.6.0 and 3.4.4.2 servers, which `rawblock/testdata` holds.
 
+## DaveGamble/cJSON — MIT
+
+Copyright (c) 2009-2017 Dave Gamble and cJSON contributors
+
+Source: https://github.com/DaveGamble/cJSON at v1.7.18, the version TDengine pins
+(`conanfile.txt` requires `cjson/1.7.18`). `internal/cjson` is a behavioural port of
+the printing subset `clientRawBlockJson.c` uses, written from that source rather than
+translated line by line, because the goal is byte-identical output rather than shared
+structure: member order, the escape table, and the three spellings a number can take.
+
+`internal/cjson/testdata/cjson.golden` records that claim. Each line pairs an input
+with what `cJSON_PrintUnformatted` returned for it, from a binary built against
+upstream cJSON 1.7.18 and glibc's `printf`/`strtod`; the corpus is 47k doubles, 1.2k
+byte strings, and 413 documents, of which a sample is committed. Regenerate it with
+that harness when the renderer needs a shape the sample does not cover.
+
+| td-go file | Upstream |
+|---|---|
+| `internal/cjson/value.go` | `cJSON.c` (`cJSON_Create*`, `cJSON_Add*ToObject`, `cJSON_AddItemTo*`) |
+| `internal/cjson/number.go` | `cJSON.c` (`print_number`, `print_string_ptr`, `compare_double`, the `valueint` clamp) |
+| `internal/cjson/print.go` | `cJSON.c` (`cJSON_PrintUnformatted`, `print_object`, `print_array`) |
+
 ## Go module dependencies
 
 | module | license | used by |

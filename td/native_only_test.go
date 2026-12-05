@@ -16,6 +16,11 @@ func TestOpenNativeWithoutAdapter(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
+	var gotDDL bool
+	s.SetHandler(msgtype.MndCreateDb, func(req *faked.Request) faked.Response {
+		gotDDL = req.Type == uint32(msgtype.MndCreateDb)
+		return faked.OK(nil)
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	c, e := Open(ctx, Config{Native: []string{s.Addr()}, NativeVersion: s.Version().Text, User: faked.DefaultUser, Password: faked.DefaultPassword})
@@ -25,11 +30,14 @@ func TestOpenNativeWithoutAdapter(t *testing.T) {
 	if c.IsClosed() || c.ServerVersion() != s.Version().Text {
 		t.Fatal("native session is unusable")
 	}
-	if _, e = c.Query(ctx, "select 1"); !errors.Is(e, ErrSQLRequiresAdapter) {
+	if _, e = c.Query(ctx, "select 1"); e == nil || errors.Is(e, ErrSQLRequiresAdapter) {
 		t.Fatal(e)
 	}
-	if _, e = c.Exec(ctx, "create database d"); !errors.Is(e, ErrSQLRequiresAdapter) {
+	if _, e = c.Exec(ctx, "create database d"); e != nil {
 		t.Fatal(e)
+	}
+	if !gotDDL {
+		t.Fatal("CREATE DATABASE did not use the native mnode request")
 	}
 	c.Close()
 	if !c.IsClosed() {

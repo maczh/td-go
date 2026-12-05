@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
+	"sort"
 	"testing"
 
 	"github.com/maczh/td-go/types"
@@ -295,6 +297,140 @@ func TestEncodeTagsRejects(t *testing.T) {
 			}
 			if got != nil {
 				t.Errorf("a rejected tag set returned %d bytes", len(got))
+			}
+		})
+	}
+}
+
+// TestDecodeTags walks the same goldens the encoder is pinned to, so a blob written by the Python
+// transcription of tTagNew has to read back as the entries it was built from. The order is the blob's
+// own (sorted by cid or key), not the caller's.
+func TestDecodeTags(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+		want []TagVal
+	}{
+		{
+			"timestamp_varchar", goldTagsTimestampVarChar,
+			[]TagVal{
+				{CID: 1, Type: types.Timestamp, Val: i64(1700000000000)},
+				{CID: 2, Type: types.VarChar, Val: []byte("hey")},
+			},
+		},
+		{
+			"large_offsets", goldTagsLarge,
+			[]TagVal{
+				{CID: 1, Type: types.VarChar, Val: bytes.Repeat([]byte("z"), 100)},
+				{CID: 2, Type: types.VarChar, Val: bytes.Repeat([]byte("y"), 60)},
+			},
+		},
+		{
+			"child_table_tags", goldTagsChild,
+			[]TagVal{
+				{CID: 4, Type: types.VarChar, Val: []byte("sf")},
+				{CID: 5, Type: types.BigInt, Val: i64(42)},
+			},
+		},
+		{
+			// The NULL entry's two descriptor bytes are consumed, which is what keeps the Int behind it
+			// readable at all.
+			"null_width", goldTagsNull,
+			[]TagVal{
+				{CID: 1, Type: types.Timestamp, Val: i64(1700000000000)},
+				{CID: 2, Type: types.Null, Val: make([]byte, nullTagBytes)},
+				{CID: 3, Type: types.Int, Val: []byte{0xf9, 0xff, 0xff, 0xff}},
+			},
+		},
+		{
+			"json_keys", goldTagsJSON,
+			[]TagVal{
+				{Key: "alpha", Type: types.BigInt, Val: i64(7)},
+				{Key: "beta", Type: types.VarChar, Val: []byte("x")},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DecodeTags(mustHex(t, tt.hex))
+			if err != nil {
+				t.Fatalf("DecodeTags: %v", err)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("decoded %d tags, want %d: %+v", len(got), len(tt.want), got)
+			}
+			for i := range got {
+				if got[i].CID != tt.want[i].CID || got[i].Key != tt.want[i].Key ||
+					got[i].Type != tt.want[i].Type || !bytes.Equal(got[i].Val, tt.want[i].Val) {
+					t.Errorf("tag %d = %+v, want %+v", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeTagsRoundTrip feeds the decoder what the encoder produced, including the cases the goldens
+// do not cover: an embedded NUL in a VARBINARY, and the empty blob a table with no tags carries.
+func TestDecodeTagsRoundTrip(t *testing.T) {
+	for _, vals := range [][]TagVal{
+		{{CID: 1, Type: types.VarBinary, Val: []byte{0x00, 'a', 0xff, 0x00, 'b'}}},
+		{{CID: 9, Type: types.Bool, Val: []byte{1}}, {CID: 3, Type: types.NChar, Val: []byte{0x3d, 0x4e, 0x00, 0x00}}},
+		{{Key: "k", Type: types.Double, Val: i64(int64(math.Float64bits(1.5)))}},
+	} {
+		blob, err := EncodeTags(vals)
+		if err == nil && vals[0].Key != "" {
+			// A keyed entry only survives the plain form as cid 0, so the JSON form is the one that
+			// has to be written here.
+			blob, err = EncodeJSONTags(vals)
+		}
+		if err != nil {
+			t.Fatalf("encode %+v: %v", vals, err)
+		}
+		got, err := DecodeTags(blob)
+		if err != nil {
+			t.Fatalf("decode %+v: %v", vals, err)
+		}
+		if len(got) != len(vals) {
+			t.Fatalf("got %d entries, want %d", len(got), len(vals))
+		}
+		// Sorted order is expected back, which is what the C reader relies on too.
+		sorted := append([]TagVal(nil), vals...)
+		sort.SliceStable(sorted, func(a, b int) bool {
+			if sorted[a].Key != "" || sorted[b].Key != "" {
+				return sorted[a].Key < sorted[b].Key
+			}
+			return sorted[a].CID < sorted[b].CID
+		})
+		for i := range got {
+			if got[i].Type != sorted[i].Type || !bytes.Equal(got[i].Val, sorted[i].Val) ||
+				got[i].CID != sorted[i].CID || got[i].Key != sorted[i].Key {
+				t.Errorf("entry %d = %+v, want %+v", i, got[i], sorted[i])
+			}
+		}
+	}
+}
+
+// TestDecodeTagsRejects covers the bounds tTagGetBody and tTagGetEntry enforce (tdataformat.c:3361-3377)
+// against a blob that was persisted rather than validated on the way in.
+func TestDecodeTagsRejects(t *testing.T) {
+	tests := []struct {
+		name string
+		hex  string
+	}{
+		{"short_header", "001b000200"},
+		{"zero_len", "000000020001000000"},
+		{"len_past_blob", "00ff00020001000000000a"},
+		{"too_many_tags", "000a00640001000000"},
+		{"negative_offset", "001b00020001000000ff0a02090068e5cf8b010000040803686579"},
+		{"offset_past_values", "001b000200010000001e0a02090068e5cf8b010000040803686579"},
+		{"truncated_entry", "001b00020001000000000a02090068e5cf8b01"},
+		{"bad_type", "001b00020001000000000a027f0068e5cf8b010000040803686579"},
+		{"json_key_unterminated", "400d000100010000000005616263"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := DecodeTags(mustHex(t, tt.hex)); !errors.Is(err, ErrBadTag) {
+				t.Fatalf("DecodeTags() error = %v, want ErrBadTag", err)
 			}
 		})
 	}

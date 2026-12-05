@@ -109,7 +109,17 @@ func EncodeDropStable(name string, ignore bool) []byte {
 	e.End()
 	return e.Bytes()
 }
-func EncodeDropTable(vg int32, name string, uid, suid int64, ignore bool) []byte {
+
+// EncodeDropTable frames the one-request SVDropTbBatchReq that a single-table drop sends straight to the
+// vnode that owns the table.
+//
+// Both trailing fields have to be written even though the vnode ignores them: 3.3.6.0's
+// vnodePreProcessDropTbMsg decodes the request, fills the uid from the local meta, and re-encodes the batch
+// over the original body without touching contLen (vnodeSvr.c:548-552), so a request that is short of the
+// bytes the encoder writes leaves the WAL record -- and therefore the TMQ metadata record a consumer reads --
+// truncated by exactly the difference. 3.4.4.2 repaired that with a scratch buffer and vnodeRefillMsgBody,
+// which is why the tail is what the generation's own encoder ends with rather than always.
+func EncodeDropTable(vg int32, name string, uid, suid int64, ignore, withTxn bool) []byte {
 	e := wire.NewEncoder()
 	e.Start()
 	e.I32v(1)
@@ -118,6 +128,11 @@ func EncodeDropTable(vg int32, name string, uid, suid int64, ignore bool) []byte
 	e.U64(uint64(suid))
 	e.I64(uid)
 	e.I8(boolByte(ignore))
+	// isVirtual: the mnode leaves it zero on the drop path, and no consumer of this record is a vnode.
+	e.I8(0)
+	if withTxn {
+		e.I64(0) // txnId, which only a transaction written by the mnode carries
+	}
 	e.End()
 	e.End()
 	return msgHeadFrame(e.Bytes(), vg)

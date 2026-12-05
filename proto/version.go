@@ -131,6 +131,14 @@ func (v Version) AtLeast34() bool {
 	return v.Major > 3 || (v.Major == 3 && v.Minor >= 4)
 }
 
+// NewRSmaShape is the boundary the roll-up definition moved on: an SRSmaParam was two
+// (maxdelay, watermark, qmsg) triples up to 3.3.7.9 and became a name, a uid, an interval and a function
+// list in 3.3.8.0 (compare tDecodeSRSmaParam at that tag with tmsg.c:20904). The change is inside the 3.3
+// line, so AtLeast34 cannot stand in for it, and nothing in the message says which shape was written.
+func (v Version) NewRSmaShape() bool {
+	return v.Major > 3 || (v.Major == 3 && (v.Minor > 3 || (v.Minor == 3 && v.Patch >= 8)))
+}
+
 // Seal is protocol gate 1: TRANS_VER became 3 in 3.4.0.0, which is also when
 // magicNum turned into a CRC32C of the frame. Everything up to 3.3.x is framed
 // with version 2 and the constant magic number.

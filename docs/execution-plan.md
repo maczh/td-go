@@ -1,6 +1,11 @@
 # td-go：纯 Go 重写 TDengine Go 驱动（零 CGO）
 
 > 本文件保留 Qoder 执行计划。2026-12-05 的后续交付与验收见 [milestone-status.md](milestone-status.md)。
+>
+> **方向更新**：用户随后明确要求将 TDengine native C client 的 SQL 执行逻辑转换为 Go，
+> 在 `CGO_ENABLED=0` 下直接通过 native TCP 支持 SQL 查询、DDL、DML。此要求覆盖下文
+> 「SQL 走 taosadapter」的原决策；最新移植边界和分阶段验收见
+> [native-client-go-port.md](native-client-go-port.md)。目标是不链接 `.so`、不转发 adapter。
 
 ## Context
 
@@ -149,7 +154,7 @@ gen/ testdata/golden/ testdata/pcap/ compat/
 | M2 (2w) | 原生写入：**M2a 已交付**（`tEncodeColDataVersion0/1`/`tEncodeSSubmitTbData`/`tEncodeSubmitReq`，**发 version 1**）；**M2b 已交付**（`STableMetaRsp` 解码 + `STag`/`SVCreateTbReq`/`SVCreateTbBatchReq` 编码 + submit 的自动建表槽位，两代报文对拍）；**M2c schemaless 已交付，但走 WS `insert`（原生等价于移植 4030 行 SML 解析器，见上）**；**M2d 已交付**（vgroup→dnode 路由 + `td` 层写入接线 + 两代真机端到端 + 自研窄插入语法与 `td.PrepareInsert`/`Stmt2`）；剩余为 `write_raw_block`，以及 `tEncodeRow` 的 `SRow` 行格式（仅在暴露 stbInterlaceMode/bindRowFormat 时才需要）与 M2e 吞吐基准：**M2e 已交付**（`bench/` 为嵌套模块，同机对比 CGO 驱动，门槛 `-min-ratio 0.8`；实测中位数 5 轮：默认 100×1000 为 116.5%、500×1000 为 106.7%、200×3000 为 102.7%）。为达标改了三处：`Stmt2.schema` 不再预探（缺失子表直接按超表建帧，省掉一次 mnode 往返，实测 45ms）；`frameScratch` 让 Cell 数组、ticks 与 arena 在会话内复用；`SubmitReq.AppendEncode` 复用报文缓冲。一次 3000 行提交的分配从 843KB/35 次降到 568B/4 次。两处测量口径同样是结论的一部分：数据集按轮现建即弃（否则 GC 在标记测试自己），且每轮内各路由的先后顺序轮换（固定顺序会把"排在第四"的路由从 231 万行/秒压到 170 万，而总是排第一的基线因此虚高 35%） | 同机器批量写吞吐 ≥ CGO 驱动的 80%（`bench/` 口径） |
 | M3 (1.5w) | 原生 TMQ：ask_ep/subscribe/hb/poll/commit/seek、`SMqRspHead`+`[i8 100][i32 offsetLen]` 拆帧、裸块解码、epoch 变化触发 rebalance | 与 CGO `af/tmq` 对同一 topic 消费结果一致 |
 | M4 (1w) | 原生结构化 DDL 构造器（`CreateStable`/`CreateTagIndex`/`DropTable`） | 建库表→写入→WS 侧 SELECT 验证数据落地 |
-| M5 (1.5w) | SASL/SCRAM-SHA-256、传输层 LZ4 压缩、模糊测试 30min、文档与 `THIRD-PARTY-NOTICES.md`、tag v0.1.0 | 三后端（native / ws / cgo）兼容性套件全绿 |
+| M5 (1.5w) | SASL/SCRAM-SHA-256、传输层 LZ4 压缩、模糊测试 30min、文档与 `THIRD-PARTY-NOTICES.md`、tag v0.1.0 | 原工程项及三后端兼容性验证已完成；未执行外部 tag/push。native SQL 已实现 CREATE/DROP DATABASE、DROP TABLE、literal INSERT VALUES；有限简单 SELECT 已在 3.3.6.0/3.4.4.2 native-only 实服各插入并逐行读取 10,000 行，验证跨 4096 行 fetch 批次及时间范围、排序、LIMIT。新增 adapter 时序查询矩阵覆盖聚合、窗口/分区及常用时序函数，两版本实服通过；native 聚合、多表/超级表查询及广泛 SQL grammar 仍未完成，详见 [milestone-status.md](milestone-status.md) 与 [native-client-go-port.md](native-client-go-port.md) |
 
 ## 验证方式
 

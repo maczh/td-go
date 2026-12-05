@@ -310,12 +310,16 @@ func TestHeartbeatAdoptsAnswer(t *testing.T) {
 			e := startHb(t, fc, 20*time.Millisecond, wideDB)
 			e.dialAndReport()
 			before := e.state().mgmt
+			queryNodes := []proto.HbQnodeLoad{{NodeID: 17, EpSet: moved, Load: 23}}
 
-			e.s.SetHb(faked.HbPolicy{ConnID: 4242, EpSet: &moved, Dnodes: 3})
+			e.s.SetHb(faked.HbPolicy{ConnID: 4242, EpSet: &moved, Dnodes: 3, QueryNodes: queryNodes})
 			e.waitBatches(2)
 			e.until(2*time.Second, "an adopted answer", func() bool {
 				s := e.state()
-				return s.connID == 4242 && s.mgmt.Equal(moved)
+				e.n.mu.Lock()
+				defer e.n.mu.Unlock()
+				return s.connID == 4242 && s.mgmt.Equal(moved) && len(e.n.qnodes) == 1 &&
+					e.n.qnodes[0].NodeID == 17 && e.n.qnodes[0].Load == 23 && e.n.qnodes[0].EpSet.Equal(moved)
 			})
 
 			// The next report carries the id the server answered with, which is the only way a connection

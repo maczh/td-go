@@ -249,3 +249,32 @@ func (d *Decoder) CStr() string {
 	s, _ := d.CStrPresent()
 	return s
 }
+
+// CStrTo reads a string into a destination of the given capacity, as tDecodeCStrToN does
+// (tencode.h:514). It is not the same read as CStr: the last payload byte is dropped as the
+// terminator whether or not it is one, so a field whose payload is "abc" without a NUL decodes to
+// "ab" here and to "abc" there.
+//
+// A value longer than the destination is still accepted when a NUL falls inside it, because a
+// fixed char array is historically encoded with its whole capacity plus one byte, and the copy
+// stops at the terminator rather than at the declared length. A long value with no terminator in
+// reach is the case the C rejects, so it latches an error here too.
+func (d *Decoder) CStrTo(capacity int) string {
+	b := d.Binary()
+	if d.err != nil {
+		return ""
+	}
+	n := len(b)
+	if n > 0 {
+		n--
+	}
+	if n+1 <= capacity {
+		return string(b[:n])
+	}
+	i := bytes.IndexByte(b[:capacity], 0)
+	if i < 0 {
+		d.err = ErrMalformed
+		return ""
+	}
+	return string(b[:i])
+}

@@ -27,7 +27,7 @@ Milestones are tracked in [the execution plan](docs/execution-plan.md) and
 | `internal/par` | done, grammar cross-checked live | the narrow insert grammar: the C scanner's token table (generated into `tokens_gen.go`), a tokenizer, and an `INSERT ... VALUES` template parser that keeps every literal as spelled |
 | `td` | read and native write done, verified live | the client API: `Open`, `Pool`, `Query`, `Exec`, `Use`, `WriteRows` (native `VND_SUBMIT`, with auto-create), `PrepareInsert`/`Stmt2`, `WriteRawBlock`, structured DDL, `WriteSchemaless`, and typed getters that read the block rather than text. The native writes measure at 103-126% of the CGO driver on one machine, and `bench/` is how that is measured. `Config.NativeHeartbeat` makes a native session report itself to the mnode, which is what lets `KILL CONNECTION` and an endpoint move reach a client that is sitting idle. |
 | `driver` | done, verified live | `database/sql`: `sql.Open("tdengine", dsn)`, argument interpolation, the four `Rows` metadata interfaces, pool health checks |
-| `tmq` | native data consumer, verified on both generations | subscribe, poll, explicit commit, seek, heartbeat and epoch-based reassignment |
+| `tmq` | native consumer, verified on both generations and against `af/tmq` | subscribe, poll, explicit commit, seek, heartbeat and epoch-based reassignment, data and metadata answers |
 
 `proto.Dial` completes a real native handshake today, and `wsx.Dial` completes a real
 adapter session and reads rows back as columnar blocks — the parts of the protocol that
@@ -561,7 +561,7 @@ internal/par/  the insert grammar: generated scanner tokens, tokenizer, template
 td/          client API and pool: read path, native writes and prepared inserts
 driver/      database/sql on top of td/
 internal/live/  what the TD_LIVE suites agree on
-tmq/         native consumer                               (planned)
+tmq/         native consumer
 rawblock/    block decoding, from driver-go (MIT)
 wsx/         taosadapter WebSocket transport
 internal/faked/  in-process taosd stand-in
@@ -607,12 +607,21 @@ return consumer.Commit(ctx, message)
 
 This API consumes data topics (`CREATE TOPIC ... AS SELECT ...`). A message
 contains owned raw blocks, table names, timestamp precisions and its acknowledgement
-offset. There is no automatic commit. Heartbeats refresh the partition assignment;
-commits from an earlier epoch return `tmq.ErrAssignment`. `Seek` changes the next
-poll position without persisting it, matching `tmq_offset_seek`. Closing unsubscribes
-and stops the heartbeat. Metadata/snapshot replication and raw-data delivery are
-not exposed by this consumer API. A transport or heartbeat failure is returned;
-applications should reopen and resubscribe to resume from committed positions.
+offset. A topic whose schema changed answers a poll with metadata instead of rows, and
+that message carries `Metas` -- each record is a vnode request plus the `msgtype` that
+says how to read it -- so a consumer reads through the DDL to the rows behind it.
+`JSONMeta` renders those records as the string `tmq_get_json_meta` returns, including the
+`tmq_meta_version` envelope a batched answer carries, so replaying the DDL does not need the
+`proto` decoders by hand. A record this renderer cannot render comes back as an error naming
+the reason; the C leaves the string NULL or prints the record partly instead.
+`CreateTables` holds the auto-create-table requests a data answer can carry beside its
+rows. There is no automatic commit, and a metadata position is as committable as a data
+one. Heartbeats refresh the partition assignment; commits from an earlier epoch return
+`tmq.ErrAssignment`. `Seek` changes the next poll position without persisting it,
+matching `tmq_offset_seek`. Closing unsubscribes and stops the heartbeat. Snapshot
+replication and raw-data delivery are not exposed by this consumer API. A transport or
+heartbeat failure is returned; applications should reopen and resubscribe to resume from
+committed positions.
 
 ## Authentication, compression and release checks
 

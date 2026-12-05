@@ -1,6 +1,6 @@
 GO ?= go
 
-.PHONY: all build test race live live-native vet fmt lint no-cgo fuzz bench tidy gen golden \
+.PHONY: all build test race live live-native vet fmt lint no-cgo fuzz bench compat tidy gen golden \
         up down servers container-check bench-lib bench-cgo bench-run bench-server bench-server-down
 
 all: no-cgo fmt vet test
@@ -26,11 +26,18 @@ fmt:
 no-cgo:
 	@./scripts/check-no-cgo.sh
 
+# The gate the release record cites, so it needs a body rather than only the .PHONY name. The version is
+# pinned because a new linter release reports issues the documented run did not.
+lint:
+	@command -v golangci-lint >/dev/null 2>&1 || { echo "golangci-lint v2.7.2 is required for make lint" >&2; exit 1; }
+	golangci-lint run
+
 # Each fuzz target is worth minutes, not seconds: the frame and codec decoders
 # face bytes straight off a socket.
 fuzz:
 	CGO_ENABLED=0 $(GO) test -run=xxx -fuzz=FuzzDecodeFrame -fuzztime=60s ./transport/
 	CGO_ENABLED=0 $(GO) test -run=xxx -fuzz=FuzzDecoder -fuzztime=60s ./wire/
+	CGO_ENABLED=0 $(GO) test -run=xxx -fuzz=FuzzPrint -fuzztime=60s ./internal/cjson/
 
 bench:
 	$(GO) test -run=xxx -bench=. -benchmem ./...

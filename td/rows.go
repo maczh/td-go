@@ -51,6 +51,9 @@ type Rows struct {
 	precision types.Precision
 	affected  int64
 	isUpdate  bool
+	limit     int64
+	limitSet  bool
+	emitted   int64
 
 	// blk is the block under the cursor and row the row within it. The two are set together,
 	// so blk == nil is the only honest signal that there is nothing to read.
@@ -120,9 +123,14 @@ func (r *Rows) Next(ctx context.Context) bool {
 	if r.err != nil {
 		return false
 	}
+	if r.limitSet && r.emitted >= r.limit {
+		_ = r.Close()
+		return false
+	}
 	for {
 		if r.blk != nil && r.row+1 < r.blk.Rows() {
 			r.row++
+			r.emitted++
 			return true
 		}
 		b, done, err := r.src.NextBlock(ctx)
@@ -154,6 +162,7 @@ func (r *Rows) Next(ctx context.Context) bool {
 		}
 		r.blk = blk
 		r.row = 0
+		r.emitted++
 		return true
 	}
 }

@@ -214,3 +214,103 @@ func tagEntry(v TagVal, isJSON bool) ([]byte, error) {
 	}
 	return e.Bytes(), nil
 }
+
+// DecodeTags reads a blob back into its entries, translating tTagToValArray and the two bounded
+// readers behind it (tdataformat.c:3358-3378 and :3034-3073). It is the reader a metadata record
+// needs: a topic carries the tag blob of the table a write auto-created, and the only way to name
+// its values is to walk idx[] the way the server does.
+//
+// Entries come back in blob order, which is sorted (encodeTags sorts before writing because tTagGet
+// binary-searches), with Key filled for a JSON blob and CID for the plain one. Val is the stored
+// bytes: the value area for a variable-width type, tDataTypes[type].bytes for a fixed one.
+//
+// One deliberate departure from the C reader: it reuses a single STagVal across the loop
+// (tdataformat.c:3360), so a 1-byte TINYINT read after an 8-byte BIGINT keeps the older value's high
+// bytes. Each entry here starts zeroed, which is what the copied-into-int64 layout is meant to mean.
+func DecodeTags(blob []byte) ([]TagVal, error) {
+	if len(blob) < tagHeaderLen {
+		return nil, fmt.Errorf("%w: a tag blob is %d bytes, the header alone is %d", ErrBadTag, len(blob), tagHeaderLen)
+	}
+	flags := blob[0]
+	total := int(binary.LittleEndian.Uint16(blob[1:3]))
+	nTag := int(binary.LittleEndian.Uint16(blob[3:5]))
+	if total < tagHeaderLen || total > len(blob) {
+		return nil, fmt.Errorf("%w: length %d for %d bytes", ErrBadTag, total, len(blob))
+	}
+	isJSON := flags&tagJSON != 0
+	large := flags&tagLarge != 0
+	width := 1
+	if large {
+		width = 2
+	}
+	// The index table has to fit between the header and the blob's own end before any entry is read
+	// (tdataformat.c:3361-3365), which is the check that separates a truncated blob from a forged one.
+	idxStart, idxEnd := tagHeaderLen, tagHeaderLen+width*nTag
+	body := idxEnd
+	if body > total {
+		return nil, fmt.Errorf("%w: %d tags need %d index bytes, the blob holds %d", ErrBadTag, nTag, width*nTag, total-idxStart)
+	}
+	values := total - body
+	out := make([]TagVal, 0, nTag)
+	for i := 0; i < nTag; i++ {
+		at := body + tagOffset(blob, idxStart, i, large)
+		if at < body || at >= total {
+			return nil, fmt.Errorf("%w: tag %d starts at %d, past the %d value bytes", ErrBadTag, i, at-body, values)
+		}
+		v, err := decodeTagVal(blob[at:total], isJSON)
+		if err != nil {
+			return nil, fmt.Errorf("%w: tag %d: %w", ErrBadTag, i, err)
+		}
+		out = append(out, *v)
+	}
+	return out, nil
+}
+
+// tagOffset reads one idx[] entry: a signed int8, or a signed int16 once the values outgrow what an
+// int8 can address (tTagIndexOffset, tdataformat.c:3093-3101).
+func tagOffset(blob []byte, idxStart, i int, large bool) int {
+	if !large {
+		return int(int8(blob[idxStart+i]))
+	}
+	return int(int16(binary.LittleEndian.Uint16(blob[idxStart+i*2:])))
+}
+
+func decodeTagVal(b []byte, isJSON bool) (*TagVal, error) {
+	d := wire.NewDecoder(b)
+	v := &TagVal{}
+	if isJSON {
+		// tPutCStr wrote strlen+1, so the stored length includes the NUL the reader checks for
+		// (tTagGetKeyBounded, tdataformat.c:3040-3046).
+		key, ok := d.CStrPresent()
+		if !ok {
+			return nil, ErrBadTag
+		}
+		v.Key = key
+	} else {
+		v.CID = d.I16v()
+	}
+	raw := d.I8()
+	if d.Err() != nil {
+		return nil, ErrBadTag
+	}
+	v.Type = types.Type(raw)
+	if !v.Type.Valid() {
+		return nil, fmt.Errorf("%w: type %d", ErrBadTag, raw)
+	}
+	if v.Type.IsVarLen() {
+		val := d.Binary()
+		if d.Err() != nil {
+			return nil, ErrBadTag
+		}
+		v.Val = val
+		return v, nil
+	}
+	// A fixed value occupies tDataTypes[type].bytes, which is two for the NULL type and never more
+	// than the eight bytes an STagVal carries (tTagGetTypeValBounded, tdataformat.c:3069-3072).
+	n := tagFixedBytes(v.Type)
+	if n > 8 || d.Remaining() < n {
+		return nil, fmt.Errorf("%w: %s needs %d bytes, %d remain", ErrBadTag, v.Type, n, d.Remaining())
+	}
+	v.Val = d.Raw(n)
+	return v, nil
+}

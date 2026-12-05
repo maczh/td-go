@@ -27,17 +27,31 @@ type MetaRsp struct {
 }
 
 // DecodeMetaRsp reads the body of a metadata answer -- the bytes behind an SMqRspHead whose type is
-// MqPollMeta, or behind the head of one element of a batch.
+// MqPollMeta.
+//
+// A standalone answer is the one place the offset is the server's own: tqScan answers with
+// tqOffsetResetToLog over the fetch version (tqScan.c:2931, 2999), so a type that has no encoding here means
+// the frame was misframed or the server changed. Inside a batch that reasoning does not hold, which is why the
+// walk calls decodeMeta instead -- see DecodeBatchMetaRsp.
 func DecodeMetaRsp(body []byte) (*MetaRsp, error) {
+	rsp, err := decodeMeta(body)
+	if err != nil {
+		return nil, err
+	}
+	if !rsp.RspOffset.Type.Valid() {
+		return nil, fmt.Errorf("%w: offset type %d", ErrBadTMQRsp, rsp.RspOffset.Type)
+	}
+	return rsp, nil
+}
+
+// decodeMeta reads the three fields and nothing else, leaving the offset's meaning to the caller.
+func decodeMeta(body []byte) (*MetaRsp, error) {
 	d := wire.NewDecoder(body)
 	rsp := &MetaRsp{RspOffset: decodeOffsetVal(d)}
 	rsp.ResMsgType = d.I16()
 	rsp.Meta = d.Binary()
 	if err := d.Err(); err != nil {
 		return nil, fmt.Errorf("proto: tmq meta: %w", err)
-	}
-	if !rsp.RspOffset.Type.Valid() {
-		return nil, fmt.Errorf("%w: offset type %d", ErrBadTMQRsp, rsp.RspOffset.Type)
 	}
 	return rsp, nil
 }
@@ -60,7 +74,10 @@ func (r *MetaRsp) Encode() []byte {
 // processBatchMetaToJson does afterwards (clientRawBlockJson.c:1101), and it is what this port does here:
 // each element is a 33-byte SMqRspHead followed by a SMqMetaRsp body, and the head of an element is all
 // zeros -- tqBuildBatchMeta callocs it and never fills it in (tqScan.c:2778-2784) -- so nothing may be read
-// from it.
+// from it. The body's offset is zeros for the same reason: tqBuildBatchMeta builds its element from
+// `SMqMetaRsp tmpMetaRsp = {0}` and sets only resMsgType, metaRspLen and metaRsp (tqScan.c:2762-2766), which
+// leaves rspOffset.type at the value no offset has. The batch's own RspOffset is the position, and a consumer
+// that commits one commits them as one.
 type BatchMetaRsp struct {
 	// RspOffset is the position after the whole batch, not after any one element: a consumer that applies
 	// them in order commits this value once.
@@ -97,7 +114,7 @@ func DecodeBatchMetaRsp(body []byte) (*BatchMetaRsp, error) {
 			return nil, fmt.Errorf("%w: meta %d is %d bytes, the head alone is %d",
 				ErrBadTMQRsp, i, len(elem), MqRspHeadLen)
 		}
-		m, err := DecodeMetaRsp(elem[MqRspHeadLen:])
+		m, err := decodeMeta(elem[MqRspHeadLen:])
 		if err != nil {
 			return nil, fmt.Errorf("proto: tmq batch meta %d: %w", i, err)
 		}

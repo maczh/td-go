@@ -73,6 +73,7 @@ type nativeSession struct {
 	mnode   *transport.Conn
 	acctID  int32
 	mgmt    transport.EpSet
+	qnodes  []proto.HbQnodeLoad
 	layouts map[string]*proto.UseDbRsp
 	metas   map[string]*proto.TableMeta
 	// submit is the block submits are encoded into, and scratch is what they are built from. Both belong to

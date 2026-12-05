@@ -22,7 +22,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TARGETS = ['proto/createtb_test.go', 'proto/tag_test.go', 'proto/tablemeta_test.go',
                    'proto/submit_test.go', 'proto/submit_decode_test.go', 'proto/usedb_test.go',
                    'proto/route_test.go', 'proto/heartbeat_test.go', 'proto/tmq_test.go',
-                   'proto/tmqsub_test.go', 'proto/tmqmeta_test.go', 'proto/tmqpoll_test.go']
+                   'proto/tmqsub_test.go', 'proto/tmqmeta_test.go', 'proto/tmqpoll_test.go',
+                   'proto/tmqoffset_test.go']
 
 # A constant as the generators emit it: quoted hex pieces, one per line, joined by a trailing `+`,
 # optionally ending in a byte-count comment. Allowing exactly one newline between pieces is what keeps
