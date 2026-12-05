@@ -108,6 +108,30 @@ func TestVersionFromConn(t *testing.T) {
 	}
 }
 
+func TestBinaryQueryAvailable(t *testing.T) {
+	if (&Client{cfg: Config{Path: "/rest/ws"}}).BinaryQueryAvailable() {
+		t.Fatal("2.6 /rest/ws reported binary query support")
+	}
+	if (&Client{cfg: Config{Path: "/ws"}}).BinaryQueryAvailable() == false {
+		t.Fatal("3.x /ws did not report binary query support")
+	}
+}
+
+func TestFieldsOfRejectsNegativeCount(t *testing.T) {
+	if _, err := fieldsOf(queryResp{FieldsCount: -1}); err == nil {
+		t.Fatal("negative fields_count accepted")
+	}
+}
+
+func TestTDengine2VersionFromConn(t *testing.T) {
+	f := newFake(t)
+	f.set(func(s *fakeState) { s.version = "2.6.0.0" })
+	c := dial(t, f)
+	if got := c.ServerVersion(); got != "2.6.0.0" {
+		t.Fatalf("ServerVersion = %q, want 2.6.0.0", got)
+	}
+}
+
 // TestVersionFallback is the 3.3 shape: conn says nothing, so the version action is
 // the only way to learn what is on the other end.
 func TestVersionFallback(t *testing.T) {
@@ -746,6 +770,11 @@ func TestDecodeBinaryRespCorrupt(t *testing.T) {
 		{"no room for the tail", mutate(t, func(b []byte) {
 			binary.LittleEndian.PutUint32(b[respMsgLen:], uint32(len(b)-respMsgStart))
 		}), ErrShortBinaryFrame, true},
+		{"incomplete block tail", func() []byte {
+			b := base()
+			tail := respMsgStart + len("note")
+			return b[:tail+respMinTail]
+		}(), ErrShortBinaryFrame, true},
 		{"block longer than frame", mutate(t, func(b []byte) {
 			tail := respMsgStart + len("note")
 			binary.LittleEndian.PutUint32(b[tail+9:], 1<<20)

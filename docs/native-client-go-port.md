@@ -1,5 +1,11 @@
 # Native SQL 到纯 Go 的移植计划
 
+## TDengine 2.x REST
+
+TDengine 2.x 的 HTTP SQL 入口已由 `rest.Client` 支持：使用 `POST /rest/sql`、Basic
+Auth 和 `context.Context`，并解析 `code/desc/column_meta/data/rows` 响应。该路径不依赖
+CGO，也不复用 3.x native frame；适用于需要 REST SQL 的 2.x 部署。
+
 ### TDengine 2.x compatibility
 
 Version negotiation now recognises TDengine 2.x explicitly (`Version.IsV2` and

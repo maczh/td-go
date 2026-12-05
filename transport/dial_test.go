@@ -99,6 +99,19 @@ func TestEndpointsAddAndRemove(t *testing.T) {
 	}
 }
 
+func TestEndpointsCurrentAfterRemovingLast(t *testing.T) {
+	e, err := NewEndpoints("only:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !e.Remove("only:1") {
+		t.Fatal("Remove returned false")
+	}
+	if got := e.Current(); got != "" {
+		t.Fatalf("Current = %q, want empty", got)
+	}
+}
+
 func TestEndpointsFromEpSetLeadsWithInUse(t *testing.T) {
 	es := EpSet{InUse: 2, Eps: []Ep{{"h1", 6030}, {"h2", 6030}, {"h3", 6030}}}
 	e := EndpointsFromEpSet(es)

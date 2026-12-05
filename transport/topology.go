@@ -77,6 +77,9 @@ func (e *Endpoints) Order() []string {
 func (e *Endpoints) Current() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if len(e.eps) == 0 {
+		return ""
+	}
 	return e.eps[e.good]
 }
 

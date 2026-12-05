@@ -15,6 +15,7 @@ import (
 const (
 	actionConnect     = "conn"
 	actionBinaryQuery = "binary_query"
+	actionQuery       = "query"
 	actionFetchBlock  = "fetch_raw_block"
 	actionFreeResult  = "free_result"
 	actionVersion     = "version"

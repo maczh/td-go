@@ -176,6 +176,9 @@ func decodeBinaryResp(b []byte, wantType uint64) (*binaryResp, error) {
 	if r.Completed {
 		return r, nil
 	}
+	if len(b) < tail+respFixedTail {
+		return r, fmt.Errorf("%w: %d bytes, need %d for the block length", ErrShortBinaryFrame, len(b), tail+respFixedTail)
+	}
 
 	blen := int64(binary.LittleEndian.Uint32(b[tail+9:]))
 	blockStart := tail + respFixedTail
