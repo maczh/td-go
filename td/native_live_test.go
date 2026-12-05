@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/internal/live"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // The native write path against real servers. native_test.go holds the wiring still against a fake that

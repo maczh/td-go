@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/types"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 const goldTmqPoll336 = "0000005000000003440000001472656164696e67733a312e7374625f72656164" +

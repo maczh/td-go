@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/internal/par"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/internal/par"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // The prepared path against the same fake taosd as the write tests, reading back the submit bytes rather

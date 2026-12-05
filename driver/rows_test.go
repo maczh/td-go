@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/td"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/td"
+	"github.com/maczh/td-go/v2/types"
 
 	sqlDriver "database/sql/driver"
 )

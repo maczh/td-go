@@ -9,8 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wsx"
 )
 
 // Pool turns one Config into many sessions, and remembers what the last one learned.

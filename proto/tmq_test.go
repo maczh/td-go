@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/types"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // The TMQ goldens in this file and in tmqsub_test.go, tmqmeta_test.go and tmqpoll_test.go come from

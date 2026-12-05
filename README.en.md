@@ -1,4 +1,8 @@
-# td-go
+# td-go/v2
+
+This branch targets TDengine 2.6.x only. Its public API remains compatible with the
+former v3 line while transport implementations are selected for 2.6 REST/WebSocket
+and legacy RPC.
 
 td-go is a pure-Go, CGO-free TDengine client. It does not load `libtaos.so`.
 
@@ -8,8 +12,6 @@ td-go is a pure-Go, CGO-free TDengine client. It does not load `libtaos.so`.
 |---|---|---|
 | 2.6.x | REST `/rest/sql` | Full SQL, DDL, DML and time-series queries |
 | 2.6.x | WebSocket `/rest/ws` | Text SQL actions, DDL and DML |
-| 3.3.x | WebSocket `/ws` | Full SQL, DDL, DML and time-series queries |
-| 3.3.x / 3.4.x | Native TCP | Structured writes, DDL and limited single-table queries |
 
 ## Quick start
 

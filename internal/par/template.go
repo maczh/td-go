@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v2/errs"
 )
 
 // ErrOutsideNativeSubset reports a statement that is well-formed SQL but uses something this parser does not

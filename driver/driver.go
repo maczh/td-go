@@ -12,7 +12,7 @@
 //	import (
 //		"database/sql"
 //
-//		_ "github.com/maczh/td-go/driver"
+//		_ "github.com/maczh/td-go/v2/driver"
 //	)
 //
 //	db, err := sql.Open("tdengine", "root:taosdata@ws(127.0.0.1:6041)/weather")
@@ -47,7 +47,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v2/td"
 
 	sqlDriver "database/sql/driver"
 )
@@ -111,15 +111,25 @@ func NewConnector(dsn string) (*Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	pool, err := td.NewPool(cfg.td())
-	if err != nil {
-		return nil, err
+	var pool *td.Pool
+	if !cfg.Native {
+		pool, err = td.NewPool(cfg.td())
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &Connector{dsn: dsn, cfg: cfg, pool: pool}, nil
 }
 
 // Connect opens a session against the adapter, failing over across the DSN's endpoints.
 func (c *Connector) Connect(ctx context.Context) (sqlDriver.Conn, error) {
+	if c.cfg.Native {
+		cli, err := td.Open(ctx, c.cfg.td())
+		if err != nil {
+			return nil, err
+		}
+		return &conn{c: cli, interpolate: c.cfg.InterpolateParams}, nil
+	}
 	cli, err := c.pool.Dial(ctx)
 	if err != nil {
 		return nil, err
@@ -132,10 +142,20 @@ func (c *Connector) Driver() sqlDriver.Driver { return Driver{} }
 
 // Endpoints is the failover list in the order the next Connect will try it, which is what a
 // health check reports: the configured order says what was asked for, this says what is working.
-func (c *Connector) Endpoints() []string { return c.pool.Endpoints() }
+func (c *Connector) Endpoints() []string {
+	if c.pool == nil {
+		return append([]string(nil), c.cfg.Endpoints...)
+	}
+	return c.pool.Endpoints()
+}
 
 // Stats reports what the endpoint list has done, for a metric or a log line.
-func (c *Connector) Stats() td.PoolStats { return c.pool.Stats() }
+func (c *Connector) Stats() td.PoolStats {
+	if c.pool == nil {
+		return td.PoolStats{Endpoints: c.Endpoints(), Current: c.cfg.Endpoints[0]}
+	}
+	return c.pool.Stats()
+}
 
 // String names the endpoints without the password, which is the only safe part of a DSN
 // in a log.

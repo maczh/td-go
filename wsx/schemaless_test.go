@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // TestWriteSchemalessFrameIsWhatTheAdapterParses pins the request shape, since the field

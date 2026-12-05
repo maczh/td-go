@@ -19,8 +19,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 const (

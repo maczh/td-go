@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/internal/faked"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/internal/faked"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // The native write path against a fake taosd: USE DB for the layout, TABLE META for the identity, then a

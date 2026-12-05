@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v2/internal/live"
+	"github.com/maczh/td-go/v2/wsx"
 )
 
 // These tests put database/sql on top of the real read path: a DSN parsed, a session opened

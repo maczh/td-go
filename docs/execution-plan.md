@@ -9,7 +9,7 @@
 
 ## Context
 
-目标：在空仓库 `/home/macro/Work/go/src/github.com/maczh/td-go`（module `github.com/maczh/td-go`）实现一个**完全不含 CGO** 的 TDengine 客户端，替代官方 `github.com/taosdata/driver-go` v3.9.0 中 `wrapper/` + `taosSql/` + `af/` 对 `libtaos.so` 的依赖。
+目标：在空仓库 `/home/macro/Work/go/src/github.com/maczh/td-go/v2`（module `github.com/maczh/td-go/v2`）实现一个**完全不含 CGO** 的 TDengine 客户端，替代官方 `github.com/taosdata/driver-go` v3.9.0 中 `wrapper/` + `taosSql/` + `af/` 对 `libtaos.so` 的依赖。
 
 调研（基于本地 TDengine 源码 `ver-3.4.4.2-21` + `git show ver-3.3.6.0`）得出一个决定项目形态的硬约束：
 

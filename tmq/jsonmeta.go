@@ -4,8 +4,8 @@
 package tmq
 
 import (
-	"github.com/maczh/td-go/internal/metajson"
-	"github.com/maczh/td-go/proto"
+	"github.com/maczh/td-go/v2/internal/metajson"
+	"github.com/maczh/td-go/v2/proto"
 )
 
 // JSONMeta renders this message's metadata as the JSON string TDengine's own tmq_get_json_meta returns,

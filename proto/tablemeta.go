@@ -19,8 +19,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/types"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // The two bounds 3.4's decoder enforces before it allocates the schema array (tmsg.c:13137, from

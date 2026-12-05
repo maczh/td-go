@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/internal/live"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // stmt2 against real servers. The fake in stmt2_test.go can say that a template produced a frame with a

@@ -20,8 +20,8 @@ package proto
 import (
 	"fmt"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // The char arrays the server copies these names into (tdef.h:274-341). Each one bounds what the wire may

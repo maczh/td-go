@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 const (

@@ -19,7 +19,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v2/td"
 )
 
 var (

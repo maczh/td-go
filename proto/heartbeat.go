@@ -24,8 +24,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // The HEARTBEAT_KEY_* ids of an info entry (tmsg.h:165-174). 3.3.6.0 stops at TSMA (ver-3.3.6.0's

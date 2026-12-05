@@ -7,7 +7,7 @@
 
 package proto
 
-import "github.com/maczh/td-go/wire"
+import "github.com/maczh/td-go/v2/wire"
 
 // CreateDatabaseReq is the native mnode request generated from CREATE DATABASE.
 type CreateDatabaseReq struct {

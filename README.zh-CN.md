@@ -8,8 +8,6 @@ td-go 是纯 Go、免 CGO 的 TDengine 客户端，不加载 `libtaos.so`。
 |---|---|---|
 | 2.6.x | REST `/rest/sql` | 完整 SQL、DDL、DML、时序查询 |
 | 2.6.x | WebSocket `/rest/ws` | 文本 SQL action、DDL、DML |
-| 3.3.x | WebSocket `/ws` | 完整 SQL、DDL、DML、时序查询 |
-| 3.3.x / 3.4.x | native TCP | 结构化写入、DDL、有限单表查询 |
 
 ## 快速开始
 

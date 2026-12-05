@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/internal/live"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // TestLiveSchemalessWrite is the measurement that decides what the write route is for: the server

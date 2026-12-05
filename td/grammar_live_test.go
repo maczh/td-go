@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/internal/par"
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/internal/live"
+	"github.com/maczh/td-go/v2/internal/par"
+	"github.com/maczh/td-go/v2/wsx"
 )
 
 // TestLiveInsertGrammarAgrees compares internal/par's insert grammar with what the servers accept, one

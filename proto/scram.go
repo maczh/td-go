@@ -14,10 +14,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 var ErrSCRAM = errors.New("proto: SCRAM authentication failed")

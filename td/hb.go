@@ -8,10 +8,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // DefaultNativeHeartbeat is the interval the driver recommends for Config.NativeHeartbeat. Setting the

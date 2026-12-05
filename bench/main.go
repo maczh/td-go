@@ -31,7 +31,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v2/td"
 )
 
 // maxSQL is what a text insert can carry: taosd refuses a statement longer than 1 MB, which is why

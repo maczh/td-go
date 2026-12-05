@@ -9,9 +9,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/internal/cjson"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/internal/cjson"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // ErrBadTagList reports a tag value the renderer cannot name or print. The C answers the same cases by

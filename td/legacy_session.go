@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/maczh/td-go/proto"
+	"github.com/maczh/td-go/v2/proto"
 )
 
 // legacySession is the TDengine 2.x native route. It is deliberately separate

@@ -6,8 +6,6 @@ on the server generation:
 | TDengine | Recommended path | SQL / DDL / DML | Time-series queries |
 |---|---|---|---|
 | 2.6.x | `wsx` `/rest/ws` or `rest` `/rest/sql` | REST supports the complete SQL path; `/rest/ws` supports text SQL actions | REST supports the complete query path |
-| 3.3.x | `td.Open` with adapter `/ws` | WebSocket SQL; native structured writes and limited SQL | Full WebSocket queries; basic single-table native queries |
-| 3.4.x | `td.Open` with adapter `/ws` | WebSocket SQL; native structured writes and limited SQL | Full WebSocket queries; basic single-table native queries |
 
 All paths build with `CGO_ENABLED=0` and do not load `libtaos.so`.
 

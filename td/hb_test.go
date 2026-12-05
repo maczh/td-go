@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/internal/faked"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/internal/faked"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // The heartbeat loop against a fake taosd. The codecs are pinned by proto's golden tests; what is pinned

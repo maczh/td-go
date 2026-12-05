@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // ErrBadVersion reports a version string that taosVersionStrToInt would reject:

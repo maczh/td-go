@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // The blocks in testdata were captured from running servers, which is the only honest way to

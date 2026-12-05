@@ -25,9 +25,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/td"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wsx"
 )
 
 func env(k, d string) string {
@@ -80,7 +80,7 @@ func main() {
 	}
 
 	fmt.Println("========== native: driver 2.x legacy stack (proto.DialLegacy) ==========")
-	lc, err := proto.DialLegacy(ctx, nat26, "root")
+	lc, err := proto.DialLegacyAuth(ctx, nat26, "root", "taosdata")
 	if err != nil {
 		fmt.Printf("legacy dial %s FAILED: %v\n", nat26, err)
 	} else {
@@ -97,7 +97,7 @@ func main() {
 		if err2 != nil {
 			fmt.Printf("legacy CONNECT %s FAILED: %v\n", nat26, err2)
 		} else {
-			fmt.Printf("legacy CONNECT rsp header: msgType=%d msgLen=%d code=%d\n", h.MsgType, h.MsgLen, h.Code)
+			fmt.Printf("legacy CONNECT rsp header: msgType=%d msgLen=%d code=%d spi=%d ver=%d tran=%d\n", h.MsgType, h.MsgLen, h.Code, h.SPI, h.MsgVer, h.TranID)
 			r, derr := proto.DecodeLegacyConnectRsp(body)
 			if derr != nil {
 				fmt.Printf("legacy CONNECT rsp decode FAILED: %v (body %d bytes)\n", derr, len(body))
@@ -110,7 +110,7 @@ func main() {
 	}
 
 	fmt.Println("========== ws: driver adapter session ==========")
-	c, err := td.Open(ctx, td.Config{Endpoints: []string{ws26}, User: "root", Password: "taosdata"})
+	c, err := wsx.Dial(ctx, wsx.Config{Addr: ws26, Path: "/rest/ws", User: "root", Password: "taosdata"})
 	if err != nil {
 		fmt.Printf("WS session -> %s FAILED as expected: %v\n", ws26, err)
 	} else {

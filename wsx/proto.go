@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v2/errs"
 )
 
 // The actions td-go speaks. taosadapter implements more (stmt2, TMQ); the

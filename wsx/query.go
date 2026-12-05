@@ -8,7 +8,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // Field is one result column as the adapter described it.

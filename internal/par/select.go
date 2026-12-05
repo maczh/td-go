@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v2/errs"
 )
 
 // SelectStatement is the first native read-plan shape: a projection of stored

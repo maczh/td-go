@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v2/errs"
 )
 
 // Lengths of the fixed char arrays in SConnectReq (include/util/tdef.h). The C

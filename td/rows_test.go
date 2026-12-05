@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/rawblock"
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/rawblock"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // These tests drive the row walker with blocks a real server produced, which rawblock/testdata

@@ -3,12 +3,11 @@
 README：中文 [`README.zh-CN.md`](README.zh-CN.md) · English [`README.en.md`](README.en.md)。
 
 API 文档：中文 [`docs/api.md`](docs/api.md) · English [`docs/api.en.md`](docs/api.en.md)。
-两份文档按 TDengine 2.6、3.3、3.4 和 REST/WebSocket/native 三类连接方式，提供从连接、
-DDL、DML 到时序查询的可运行示例。
+当前 v2 分支面向 TDengine 2.6.x，提供 REST/WebSocket/legacy 协议的连接、DDL、DML
+和时序查询示例；对外 API 保持与原 v3 线路一致。
 
-A pure-Go TDengine client. No CGO, no `libtaos.so`: TDengine 3.x native TCP and
-TDengine 2.x legacy RPC are spoken directly by Go; SQL can also use taosadapter's
-WebSocket or the 2.x-compatible REST `/rest/sql` endpoint.
+A pure-Go TDengine 2.6.x client. No CGO, no `libtaos.so`: legacy RPC, taosadapter
+WebSocket and REST `/rest/sql` are spoken directly by Go.
 
 This module is a translation of TDengine's client-side protocol code
 (`source/libs/transport`, `source/util/src/tencode.c`, parts of
@@ -188,7 +187,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/maczh/td-go/proto"
+	"github.com/maczh/td-go/v2/proto"
 )
 
 func main() {
@@ -226,7 +225,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v2/td"
 )
 
 func main() {
@@ -385,13 +384,22 @@ outside an isolated compose network does not, and fails at the write rather than
 The same session behind `database/sql`:
 
 ```go
-import _ "github.com/maczh/td-go/driver"
+import _ "github.com/maczh/td-go/v2/driver"
 
 db, err := sql.Open("tdengine", "root:taosdata@ws(127.0.0.1:6041)/weather")
 if err != nil {
 	log.Fatal(err)
 }
 defer db.Close()
+
+For a direct CGO-free native TCP session, use taosd port 6030 and provide the server version:
+
+```go
+db, err := sql.Open("tdengine", "root:taosdata@tcp(127.0.0.1:6030)/weather?serverVersion=3.4.4.2")
+```
+
+Native SQL is limited to the subset implemented by `td`; use `ws(...)` when adapter fallback is
+needed for unsupported SQL.
 
 rows, err := db.Query("select ts, temp from rooms where city = ?", "shanghai")
 if err != nil {

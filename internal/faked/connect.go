@@ -5,9 +5,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // answerConnect is mndProcessConnectReq (source/dnode/mnode/impl/src/mndProfile.c:647)

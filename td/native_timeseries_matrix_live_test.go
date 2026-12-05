@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/internal/live"
+	"github.com/maczh/td-go/v2/internal/live"
 )
 
 // TestLiveTimeSeriesQueryMatrix exercises the SQL grammar most often used by

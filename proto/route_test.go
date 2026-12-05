@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // goldHashVectors is ./gen/golden_usedb.py's routing table: records of

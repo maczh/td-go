@@ -16,8 +16,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // dial connects to a fake with the timeouts a test can wait on.

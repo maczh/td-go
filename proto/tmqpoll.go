@@ -26,7 +26,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // msgHeadLen is sizeof(SMsgHead) (tmsg.h:31): the int32 total length and the int32 vgroup id, both in

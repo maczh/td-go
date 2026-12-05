@@ -5,8 +5,6 @@ td-go 是纯 Go、免 CGO 的 TDengine 客户端。不同 TDengine 版本使用�
 | TDengine | 推荐连接 | SQL/DDL/DML | 时序查询 |
 |---|---|---|---|
 | 2.6.x | `wsx` `/rest/ws` 或 `rest` `/rest/sql` | REST 全支持；`/rest/ws` 支持文本 SQL action | REST 全支持 |
-| 3.3.x | `td.Open` + taosadapter `/ws` | WebSocket 全 SQL；native 结构化写入/有限 SQL | WebSocket 全支持；native 支持单表基础查询 |
-| 3.4.x | `td.Open` + taosadapter `/ws` | WebSocket 全 SQL；native 结构化写入/有限 SQL | WebSocket 全支持；native 支持单表基础查询 |
 
 所有路径均可使用 `CGO_ENABLED=0` 构建，不加载 `libtaos.so`。
 

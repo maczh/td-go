@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/types"
 )
 
 func TestMetaCreateStable(t *testing.T) {

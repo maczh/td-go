@@ -26,7 +26,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // CommitOffsetReq is SMqVgOffset (tmsg.h:7352-7355) framed the way a vnode message is: the inner SMsgHead

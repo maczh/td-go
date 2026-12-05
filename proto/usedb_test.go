@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // The USE DB goldens below come from ./gen/golden_usedb.py, a Python transcription of

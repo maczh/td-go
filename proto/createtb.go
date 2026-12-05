@@ -17,7 +17,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // createCommentUnset is SVCreateTbReq.commentLen as both auto-create builders leave it: -1, not 0

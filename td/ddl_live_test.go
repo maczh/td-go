@@ -2,8 +2,8 @@ package td
 
 import (
 	"context"
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/internal/live"
+	"github.com/maczh/td-go/v2/types"
 	"os"
 	"testing"
 	"time"

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v2/td"
 
 	sqlDriver "database/sql/driver"
 )
@@ -157,11 +157,7 @@ func (cn *conn) Ping(ctx context.Context) error {
 	if cn.c.IsClosed() {
 		return fmt.Errorf("%w: %v", sqlDriver.ErrBadConn, cn.c.Err())
 	}
-	r, err := cn.c.Query(ctx, "SELECT SERVER_VERSION()")
-	if err != nil {
-		return cn.wrap(err)
-	}
-	return cn.wrap(r.Close())
+	return cn.wrap(cn.c.Ping(ctx))
 }
 
 // execResult is the affected-row count, with no last-insert id to report: TDengine tables

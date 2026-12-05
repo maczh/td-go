@@ -9,10 +9,10 @@
 package metajson
 
 import (
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/types"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // col is one SSchema of a fixture schema. The column id is derived from the position, as the mnode's is,

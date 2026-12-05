@@ -6,7 +6,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/maczh/td-go/proto"
+	"github.com/maczh/td-go/v2/proto"
 )
 
 func TestLegacySessionClosed(t *testing.T) {

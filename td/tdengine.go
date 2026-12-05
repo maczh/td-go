@@ -24,9 +24,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/maczh/td-go/internal/par"
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v2/internal/par"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/wsx"
 )
 
 // DefaultPort is where taosadapter listens, and what a Config with an Addr that names no port
@@ -259,6 +259,22 @@ func (c *Client) Err() error {
 // closed: that is what a failed Open leaves behind, and every call on it has to say so rather
 // than follow a nil connection.
 func (c *Client) IsClosed() bool { return c.Err() != nil }
+
+// Ping verifies that the session can reach its server without issuing SQL. This is
+// important for native-only sessions, whose SQL parser intentionally supports only a
+// subset and cannot answer adapter-specific probes such as SERVER_VERSION().
+func (c *Client) Ping(ctx context.Context) error {
+	if c == nil || c.IsClosed() {
+		return ErrClosed
+	}
+	if c.native != nil && c.ws == nil {
+		c.native.mu.Lock()
+		defer c.native.mu.Unlock()
+		return c.native.ensure(ctx)
+	}
+	_, err := c.ws.Query(ctx, "SELECT SERVER_VERSION()")
+	return err
+}
 
 // ServerVersion is the version string the server reported at connect time, e.g.
 // "3.4.4.2.community". It is empty until a session exists.

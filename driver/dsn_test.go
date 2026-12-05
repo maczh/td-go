@@ -66,8 +66,7 @@ func TestParseDSNRejectsWhatItCannotHonor(t *testing.T) {
 		{"weather", ErrInvalidDSN},                           // no slash before the database
 		{"root:taosdata@ws(127.0.0.1:abc)/x", ErrInvalidDSN}, // a port that is not a number
 		{"root:taosdata@ws(127.0.0.1:99999)/x", ErrInvalidDSN},
-		{"root:taosdata@http(127.0.0.1:6041)/x", ErrInvalidDSN}, // not a net this driver speaks
-		{"root:taosdata@tcp(127.0.0.1:6030)/x", ErrSQLRequiresAdapter},
+		{"root:taosdata@http(127.0.0.1:6041)/x", ErrInvalidDSN},       // not a net this driver speaks
 		{"root:taosdata@ws(127.0.0.1:6041/x", ErrInvalidDSN},          // unterminated address
 		{"root:taosdata@ws(db.internal,db.backup,)/x", ErrInvalidDSN}, // an empty entry in the list
 		{"ws()x/db", ErrInvalidDSN},
@@ -83,6 +82,10 @@ func TestParseDSNRejectsWhatItCannotHonor(t *testing.T) {
 		if !errors.Is(err, tc.err) {
 			t.Errorf("ParseDSN(%q) err = %v, want it to be %v", tc.dsn, err, tc.err)
 		}
+	}
+	cfg, err := ParseDSN("root:taosdata@tcp(127.0.0.1)/x?serverVersion=3.4.4.2")
+	if err != nil || !cfg.Native || !oneEP(cfg, "127.0.0.1:6030") || cfg.NativeVersion != "3.4.4.2" {
+		t.Fatalf("native DSN = %+v, err=%v", cfg, err)
 	}
 }
 

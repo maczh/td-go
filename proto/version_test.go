@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 func TestParseVersion(t *testing.T) {

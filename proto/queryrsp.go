@@ -3,7 +3,7 @@ package proto
 import (
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // TableVersion is the table schema version a query node used while planning or

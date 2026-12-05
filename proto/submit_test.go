@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/types"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // The golden frames below were derived from TDengine's encoders a second time, in Python, straight

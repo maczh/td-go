@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v2/td"
 
 	sqlDriver "database/sql/driver"
 )
@@ -38,7 +38,6 @@ func TestOpenFailsOnADSNAgainstThisDriver(t *testing.T) {
 		{"weather", ErrInvalidDSN},
 		{"root:taosdata@ws(127.0.0.1:abc)/x", ErrInvalidDSN},
 		{"/x?serverVersion=3.3.6.0", ErrUnsupportedParam},
-		{"root:taosdata@tcp(127.0.0.1:6030)/x", ErrSQLRequiresAdapter},
 	} {
 		db, err := sql.Open(DriverName, tc.dsn)
 		if !errors.Is(err, tc.err) {

@@ -1,4 +1,4 @@
-module github.com/maczh/td-go
+module github.com/maczh/td-go/v2
 
 go 1.22
 

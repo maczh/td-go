@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v2/errs"
 )
 
 // The helpers below keep the expected shapes in the tables readable: a template is a tree of Fields, and

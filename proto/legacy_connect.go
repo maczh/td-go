@@ -7,8 +7,9 @@ import (
 
 const (
 	legacyVersionLen = 12
-	legacyDBLen      = 44
-	legacyAppLen     = 24
+	// TDengine 2.6.0.12's wire SConnectMsg uses the legacy 44-byte DB field.
+	legacyDBLen  = 44
+	legacyAppLen = 24
 )
 
 // LegacyEndpointSet is the fixed SRpcEpSet returned by a 2.x mnode.
@@ -75,9 +76,11 @@ func EncodeLegacyConnectReq(r LegacyConnectReq) []byte {
 	b[0] = byte(r.Extend)
 	putLegacyString(b[1:1+legacyVersionLen], r.ClientVersion)
 	putLegacyString(b[13:13+legacyVersionLen], r.MsgVersion)
-	putLegacyString(b[25:25+legacyDBLen], r.DB)
-	putLegacyString(b[69:69+legacyAppLen], r.AppName)
-	binary.BigEndian.PutUint32(b[93:], uint32(r.PID))
+	dbStart := 1 + legacyVersionLen + legacyVersionLen
+	appStart := dbStart + legacyDBLen
+	putLegacyString(b[dbStart:appStart], r.DB)
+	putLegacyString(b[appStart:appStart+legacyAppLen], r.AppName)
+	binary.BigEndian.PutUint32(b[appStart+legacyAppLen:], uint32(r.PID))
 	return b
 }
 
@@ -86,9 +89,11 @@ func DecodeLegacyConnectReq(b []byte) (LegacyConnectReq, error) {
 	if len(b) < LegacyConnectReqLen {
 		return LegacyConnectReq{}, fmt.Errorf("proto: legacy connect request has %d bytes, want %d", len(b), LegacyConnectReqLen)
 	}
+	dbStart := 1 + legacyVersionLen + legacyVersionLen
+	appStart := dbStart + legacyDBLen
 	return LegacyConnectReq{
 		Extend: byteToInt8(b[0]), ClientVersion: legacyString(b[1:13]), MsgVersion: legacyString(b[13:25]),
-		DB: legacyString(b[25:69]), AppName: legacyString(b[69:93]), PID: int32(binary.BigEndian.Uint32(b[93:])),
+		DB: legacyString(b[dbStart:appStart]), AppName: legacyString(b[appStart : appStart+legacyAppLen]), PID: int32(binary.BigEndian.Uint32(b[appStart+legacyAppLen:])),
 	}, nil
 }
 

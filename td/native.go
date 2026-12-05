@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/errs"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/transport"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // Row is one row of values, matched by position to Batch.Columns.

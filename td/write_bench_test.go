@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/types"
 )
 
 // The benchmarks here are the client half of a submit, with no socket and no server: what turning 1000 Go

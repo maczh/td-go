@@ -18,8 +18,8 @@ package proto
 import (
 	"fmt"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v2/types"
+	"github.com/maczh/td-go/v2/wire"
 )
 
 // The alter actions, TSDB_ALTER_TABLE_* (tmsg.h:678-706). The numbers are the wire values, and two of

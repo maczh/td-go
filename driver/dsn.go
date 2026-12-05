@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/maczh/td-go/td"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/td"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // Defaults shared with the transports.
@@ -40,12 +40,14 @@ var (
 type Config struct {
 	// Endpoints are the adapter addresses to dial, in configuration order. More than one
 	// means failover: Dial walks the list and td-go's pool remembers which one answered.
-	Endpoints []string
-	User      string
-	Password  string
-	DB        string
-	Timezone  string
-	App       string
+	Endpoints     []string
+	User          string
+	Password      string
+	DB            string
+	Native        bool
+	NativeVersion string
+	Timezone      string
+	App           string
 
 	// Dial is the retry policy across Endpoints. ParseDSN initialises it to what taosWS
 	// does -- reconnect, three sweeps, two seconds apart -- and the DSN params below move it.
@@ -81,7 +83,19 @@ type Config struct {
 // transport config that matters, not the name.
 func (c Config) td() td.Config {
 	return td.Config{
-		Endpoints:     append([]string(nil), c.Endpoints...),
+		Endpoints: func() []string {
+			if c.Native {
+				return nil
+			}
+			return append([]string(nil), c.Endpoints...)
+		}(),
+		Native: func() []string {
+			if c.Native {
+				return append([]string(nil), c.Endpoints...)
+			}
+			return nil
+		}(),
+		NativeVersion: c.NativeVersion,
 		Dial:          c.Dial,
 		TLS:           c.TLS,
 		TLSConfig:     c.tlsConfig(),
@@ -125,10 +139,8 @@ func (c Config) td() td.Config {
 //	                         the sweep across the endpoint list; the defaults are taosWS's,
 //	                         three passes two seconds apart
 //
-// enableCompression, chanLength and serverVersion are named by driver-go and refused here:
-// the first two describe a transport this package does not use, and the third only means
-// something on the native route. Refusing is deliberate -- a caller who asked for compression
-// and got none would have nothing to observe the difference.
+// enableCompression and chanLength are named by driver-go and refused here because this
+// implementation does not expose those adapter knobs. serverVersion is accepted for tcp DSNs.
 func ParseDSN(dsn string) (Config, error) {
 	cfg := Config{
 		User:              DefaultUser,
@@ -201,12 +213,10 @@ func (c *Config) parseNet(s string) error {
 		c.TLS = false
 	case "wss":
 		c.TLS = true
-	case "tcp", "udp":
-		// The native route reaches taosd on port 6030 and is this module's next
-		// milestone; until it exists a DSN that asks for it has to be refused here
-		// rather than opened against a port that speaks a different protocol.
-		return fmt.Errorf("%w: the native %s route is not implemented; point the DSN at taosadapter, as %s(%s)",
-			ErrSQLRequiresAdapter, netType, netType, strings.Join(c.Endpoints, ","))
+	case "tcp":
+		c.Native = true
+	case "udp":
+		return fmt.Errorf("%w: unknown network %q", ErrInvalidDSN, netType)
 	default:
 		return fmt.Errorf("%w: unknown network %q", ErrInvalidDSN, netType)
 	}
@@ -215,6 +225,16 @@ func (c *Config) parseNet(s string) error {
 	addrs, err := parseAddrs(list)
 	if err != nil {
 		return err
+	}
+	if c.Native && list == "" {
+		addrs = []string{net.JoinHostPort("127.0.0.1", "6030")}
+	} else if c.Native {
+		for i, addr := range addrs {
+			h, p, _ := net.SplitHostPort(addr)
+			if p == strconv.Itoa(DefaultPort) && !strings.Contains(list, ":") {
+				addrs[i] = net.JoinHostPort(h, "6030")
+			}
+		}
 	}
 	c.Endpoints = addrs
 	return nil
@@ -338,6 +358,11 @@ func (c *Config) parseParams(params string) error {
 			c.TOTPCode = tryUnescape(value)
 		case "bearerToken":
 			c.BearerToken = tryUnescape(value)
+		case "serverVersion":
+			if !c.Native {
+				return fmt.Errorf("%w: serverVersion is only valid for tcp DSNs", ErrUnsupportedParam)
+			}
+			c.NativeVersion = tryUnescape(value)
 		case "adapterHa":
 			b, err := strconv.ParseBool(value)
 			if err != nil {
@@ -390,8 +415,7 @@ func paramHint(key string) string {
 		return key + ": this driver multiplexes every request on its own channel, so there is no " +
 			"queue to size -- the number of concurrent statements is the pool's, not the socket's"
 	case "serverVersion":
-		return key + ": the native route is not implemented, and the WebSocket route learns the " +
-			"server version from the adapter instead of being told it"
+		return key + ": only valid for tcp DSNs"
 	default:
 		return "unknown parameter " + key
 	}

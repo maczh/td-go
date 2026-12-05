@@ -9,10 +9,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/internal/par"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v2/internal/par"
+	"github.com/maczh/td-go/v2/msgtype"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // execNativeInsert translates the SQL INSERT subset already understood by the native stmt2 writer into
