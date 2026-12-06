@@ -1238,6 +1238,7 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 		var finB int32 = 8
 		var name string
 		var percentD, percentD2 float64
+		var paramK, paramK2 int64
 		switch a.Func {
 		case "count":
 			fn = 0
@@ -1389,6 +1390,63 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			percentD = a.LSStart
 			percentD2 = a.LSStep
 			name = "leastsquares(" + a.Col + "," + a.LSArgs + ")"
+		case "rate", "irate":
+			// TSDB_FUNC_RATE/IRATE are selectivity single-row DOUBLE on
+			// sub/normal tables; a super table takes the 0x16 multi-round
+			// BINARY SRateInfo partial (tscSQLParser.c:4341).
+			if stable {
+				return nil, nil, fmt.Errorf("td: super table %s needs the 2.x tscMultiRoundQuery BINARY-partial merge: %w", a.Func, Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: %s over a %d column: %w", a.Func, operand.Type, Err2xOutsideSubset)
+			}
+			if a.Func == "rate" {
+				fn = proto.LegacyFuncRate
+			} else {
+				// tscSQLParser.c:3046 adds the raw database precision as the
+				// single BIGINT param.
+				fn = proto.LegacyFuncIRate
+				paramK = int64(meta.Precision)
+			}
+			res, resBytes = int16(proto.LegacyTypeDouble), 8
+			finT, finB = proto.LegacyTypeDouble, 8
+			name = a.Func + "(" + a.Col + ")"
+		case "derivative":
+			// fn32 is the diff-family row function; the C client converts the
+			// microsecond delta and bars anything under a second of ticks.
+			isRowFn = true
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects derivative on a super table directly: %w", Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: derivative over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			if !a.DeltaSet {
+				return nil, nil, fmt.Errorf("td: derivative needs a , <delta>, <ignore> pair: %w", Err2xOutsideSubset)
+			}
+			// The input delta is microseconds; tscSQLParser.c:3064 converts it
+			// to database ticks and bars anything under one second.
+			tick := a.Delta
+			var tickPerSec int64 = 1_000_000
+			switch meta.Precision {
+			case 0: // milli: the microsecond input becomes ms ticks
+				tickPerSec = 1_000
+				tick /= 1_000_000
+			case 1: // micro
+				tickPerSec = 1_000_000
+				tick /= 1_000
+			case 2: // nano
+				tickPerSec = 1_000_000_000
+			}
+			if tick < tickPerSec {
+				return nil, nil, fmt.Errorf("td: derivative duration should be greater than 1 Second: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncDerivative
+			res, resBytes = int16(proto.LegacyTypeDouble), 8
+			finT, finB = proto.LegacyTypeDouble, 8
+			paramK = tick
+			paramK2 = a.IgnoreChange
+			name = "derivative(" + a.Col + "," + a.DerivArgs + ")"
 		case "spread":
 			// setExprInfoForFunctions only bars VAR and BOOL operands.
 			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||
@@ -1477,10 +1535,14 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			})
 			fields = append(fields, Field{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8})
 		}
+		paramKFinal := a.K
+		if fn == proto.LegacyFuncIRate || fn == proto.LegacyFuncDerivative {
+			paramKFinal = paramK
+		}
 		cols = append(cols, proto.LegacyQueryCol{
 			ColID: operand.ColId, Type: res, Bytes: resBytes, Agg: !isRowFn, Fn: fn,
-			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes), ParamK: a.K,
-			ParamD: percentD, ParamD2: percentD2,
+			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes), ParamK: paramKFinal,
+			ParamK2: paramK2, ParamD: percentD, ParamD2: percentD2,
 		})
 		fields = append(fields, Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
 		if isRowFn {

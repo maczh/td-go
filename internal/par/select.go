@@ -46,6 +46,13 @@ type AggItem struct {
 	LSStep  float64
 	LSSet   bool
 	LSArgs  string
+	// Delta/IgnoreChange are derivative's numeric arguments (microseconds
+	// and the 0/1 ignore-change flag), valid when DeltaSet; DerivArgs keeps
+	// their source text for the result column title.
+	Delta        int64
+	IgnoreChange int64
+	DeltaSet     bool
+	DerivArgs    string
 }
 
 // CondOp is a stored-column comparison operator of a WHERE condition.
@@ -98,7 +105,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
-				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile", "hyperloglog", "mode", "leastsquares":
+				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile", "hyperloglog", "mode", "leastsquares", "rate", "irate", "derivative":
 				default:
 					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
 						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
@@ -206,6 +213,38 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 					}
 					item.LSStart, item.LSStep, item.LSSet = vals[0], vals[1], true
 					item.LSArgs = words[0] + "," + words[1]
+				} else if fn == "derivative" {
+					if arg == "*" {
+						return nil, s.err("derivative needs a column argument")
+					}
+					if s.tok != tokNkComma {
+						return nil, s.err("derivative needs a , <delta>, <ignore> pair")
+					}
+					var nums [2]int64
+					var words [2]string
+					for i := range nums {
+						s.next()
+						if s.tok != tokNkInteger {
+							return nil, s.err("expected derivative integer")
+						}
+						v, perr := strconv.ParseInt(s.word(), 10, 64)
+						if perr != nil {
+							return nil, s.err("bad derivative integer")
+						}
+						nums[i], words[i] = v, s.word()
+						s.next()
+						if i == 0 && s.tok != tokNkComma {
+							return nil, s.err("expected , between the derivative arguments")
+						}
+					}
+					if nums[1] != 0 && nums[1] != 1 {
+						return nil, s.err("derivative ignore-change flag must be 0 or 1")
+					}
+					if s.tok != tokNkRp {
+						return nil, s.err("expected ) after the derivative arguments")
+					}
+					item.Delta, item.IgnoreChange, item.DeltaSet = nums[0], nums[1], true
+					item.DerivArgs = words[0] + "," + words[1]
 				} else if s.tok != tokNkRp {
 					return nil, s.err("expected ) after the function argument")
 				}

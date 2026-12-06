@@ -105,6 +105,9 @@ type LegacyQueryCol struct {
 	// argument rides here too (0 when the SQL omits it)
 	// as the BIGINT tVariant param[0] the vnode's heap is sized with.
 	ParamK int64
+	// ParamK2 is derivative's second BIGINT tVariant: the ignore-change flag
+	// (0/1) stored after the delta.
+	ParamK2 int64
 	// Raw makes a Binary/NChar fetch cell decode to the stride bytes verbatim
 	// instead of a VARSTR string: the super-table fan-out partials of
 	// avg/min/max/first/last carry SAvgInfo, value+DATA_SET_FLAG and
@@ -136,6 +139,9 @@ const (
 	LegacyFuncPercentile      = legacyFuncPercentile
 	LegacyFuncAPerct          = legacyFuncAPerct
 	LegacyFuncLeastSquares    = legacyFuncLeastSqr
+	LegacyFuncRate            = legacyFuncRate
+	LegacyFuncIRate           = legacyFuncIRate
+	LegacyFuncDerivative      = legacyFuncDerivative
 	LegacyFuncDiff            = legacyFuncDiff
 	LegacyFuncCsum            = legacyFuncCsum
 	LegacyFuncMavg            = legacyFuncMavg
@@ -174,6 +180,9 @@ const (
 	legacyFuncPercentile      = 6  // TSDB_FUNC_PERCT: single-table final form (2.6 bars it on stables)
 	legacyFuncAPerct          = 7  // TSDB_FUNC_APERCT: same
 	legacyFuncLeastSqr        = 15 // TSDB_FUNC_LEASTSQR: single-table final form (2.6 bars it on stables)
+	legacyFuncRate            = 29 // TSDB_FUNC_RATE: selectivity single-row DOUBLE on sub/normal tables; stables take the 0x16 multi-round
+	legacyFuncIRate           = 30 // TSDB_FUNC_IRATE: same with the precision BIGINT param
+	legacyFuncDerivative      = 32 // TSDB_FUNC_DERIVATIVE: row function, delta+ignore BIGINT params
 	legacyFuncDiff            = 24 // TSDB_FUNC_DIFF: row function, one output per input row
 	legacyFuncCsum            = 33 // TSDB_FUNC_CSUM: row function
 	legacyFuncMavg            = 34 // TSDB_FUNC_MAVG: row function with an int window param
@@ -472,6 +481,25 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			binary.BigEndian.PutUint32(b[o+708:], 8) // nLen
 			binary.BigEndian.PutUint64(b[o+712:], math.Float64bits(c.ParamD2))
 		}
+		// irate carries the database precision as a BIGINT tVariant
+		// (captured rate2g/q1).
+		if c.Agg && c.Fn == legacyFuncIRate {
+			binary.BigEndian.PutUint16(b[o+680:], 1) // numOfParams
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeBigInt))
+			binary.BigEndian.PutUint32(b[o+692:], 8) // nLen
+			binary.BigEndian.PutUint64(b[o+696:], uint64(c.ParamK))
+		}
+		// derivative stores the client-converted delta and the ignore-change
+		// flag as two BIGINT tVariants (captured rate2g/q2/q3).
+		if !c.Agg && c.Fn == legacyFuncDerivative {
+			binary.BigEndian.PutUint16(b[o+680:], 2) // numOfParams
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeBigInt))
+			binary.BigEndian.PutUint32(b[o+692:], 8) // nLen
+			binary.BigEndian.PutUint64(b[o+696:], uint64(c.ParamK))
+			binary.BigEndian.PutUint32(b[o+704:], uint32(LegacyTypeBigInt))
+			binary.BigEndian.PutUint32(b[o+708:], 8) // nLen
+			binary.BigEndian.PutUint64(b[o+712:], uint64(c.ParamK2))
+		}
 		// diff carries its ratio argument (default 0) and mavg the window
 		// count as a BIGINT tVariant (captured q0/q2).
 		if !c.Agg && (c.Fn == legacyFuncDiff || c.Fn == legacyFuncMavg || c.Fn == legacyFuncElapsed) {
@@ -570,6 +598,8 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 		return 64 // SMavgInfo{sumBuf[1000]? windowed ring} — captured value
 	case legacyFuncElapsed:
 		return 24 // sizeof(SSingleKeyResInfo)
+	case legacyFuncDerivative:
+		return 40 // sizeof(SDerivInfo), captured rate2g/q2
 	}
 	if !c.Agg {
 		return 0
@@ -603,6 +633,8 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 		// MAX(TSDB_AVG_FUNCTION_INTER_BUFFER_SIZE, sizeof(SLeastsquaresInfo));
 		// the 128-byte struct wins on this build (captured q0).
 		return 128
+	case legacyFuncRate, legacyFuncIRate:
+		return 48 // sizeof(SRateInfo), captured rate2g/q0/q1
 	case legacyFuncTwa:
 		// sizeof(STwaInfo) {hasResult, dOutput, SPoint1 p, STimeWindow win}.
 		return 48

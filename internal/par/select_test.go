@@ -123,6 +123,39 @@ func TestParseSimpleSelectLeastSquares(t *testing.T) {
 	}
 }
 
+func TestParseSimpleSelectRateDerivative(t *testing.T) {
+	got, err := ParseSimpleSelect("select rate(cur), irate(cur), derivative(vol,1000000000,1) from off10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AggItem{
+		{Func: "rate", Col: "cur"},
+		{Func: "irate", Col: "cur"},
+		{Func: "derivative", Col: "vol", Delta: 1000000000, IgnoreChange: 1, DeltaSet: true, DerivArgs: "1000000000,1"},
+	}
+	if len(got.Aggs) != len(want) {
+		t.Fatalf("aggs = %+v", got.Aggs)
+	}
+	for i := range want {
+		if got.Aggs[i] != want[i] {
+			t.Fatalf("aggs %d = %+v, want %+v", i, got.Aggs[i], want[i])
+		}
+	}
+	for _, bad := range []string{
+		"select derivative(cur) from t",
+		"select derivative(cur,1000000000) from t",
+		"select derivative(cur,1000000000,1,2) from t",
+		"select derivative(cur,1.5,1) from t",
+		"select derivative(cur,1000000000,2) from t",
+		"select derivative(*) from t",
+		"select rate(cur,3) from t",
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
 func TestParseSimpleSelectColConds(t *testing.T) {
 	got, err := ParseSimpleSelect("select ts, cur from t where cur > 2.5 and vol < 90")
 	if err != nil {

@@ -21,7 +21,7 @@
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
 - `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
   TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg 含 colCond/tagCond 表达式树下推、TSDB_FUNC_TAGPRJ
-  tag 投影与 count/sum/avg/stddev/spread/twa/percentile/apercentile/hyperloglog/mode/leastsquares/min/max/first/last/last_row/top/bottom 选择律函数 plan 与 diff/csum/mavg/elapsed 行函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
+  tag 投影与 count/sum/avg/stddev/spread/twa/percentile/apercentile/hyperloglog/mode/leastsquares/rate/irate/min/max/first/last/last_row/top/bottom 选择律函数 plan 与 diff/csum/mavg/elapsed/derivative 行函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
   LZ4 one-stage 解压)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
   金样字节级对齐并经真实服务端验证**；colCond/tagCond 金样取证要点：SBufferWriter 为 native-LE、
   节点=type+字段+子树+resultType/resultBytes 尾、VALUE 载荷恒 8B（BINARY 例外：i32 长度+原文、
@@ -96,6 +96,19 @@
   MAX_MODE_INNER_RESULT_SIZE 1MiB（qAggMain.c:568）；2.6 mode 仅接受单参数
   （第二参数报 invalid parameters，异于 3.x mode(col,'value')），mode(ts) 被 msg29
   客户端拒绝；超级表 mode 走 0x16 多轮 BINARY partial（res BINARY 54468），同 hll 拒绝；
+  rate/irate(fn29/30) 金样（rate2g q0/q1 + rate3g 含与 count 混选）：子表/普通表
+  selectivity 单行形态（simpleAgg、queryType 0x08），结果 DOUBLE(7)8、interBytes=48
+  即 sizeof(SRateInfo)；rate 无 tVariant 参数，irate 按 tscSQLParser.c:3046 附单个
+  BIGINT(5) nLen=8 参数=库精度（ms 库为 0）；aAggs 的 stableFuncId 指向自身，超级表
+  走 tscSQLParser.c:4341 的 0x16 多轮 BINARY SRateInfo partial，客户端合并未复刻故
+  拒绝；rate/irate/derivative 同受 msg1 数值护栏约束（rate(note) 报 unsupported column
+  types）；derivative(fn32) 金样（rate2g q2/q3）：diff 族行函数形态（simpleAgg 不置位、
+  TS_DUMMY(fn17) 前置 inter=8/resCol=0），结果 DOUBLE8、interBytes=40 即
+  sizeof(SDerivInfo)，µs delta 经客户端换算为库 tick（ms 库 ÷1e6：1e9→0x3e8、
+  2e9→0x7d0），换算后不足一秒 tick 被 tscSQLParser.c msg10 拒绝（"derivative duration
+  should be greater than 1 Second"），ignore 标志仅 0/1，两参以两个 BIGINT tVariant
+  （16B 步长 @688/@704）下发；aAggs[DERIVATIVE].stableFuncId=INVALID，2.6 客户端直接
+  拒绝其上超级表；
   超级表 LIMIT 无 ORDER BY 为顺腿惰性形态（off2g limit 7 实测两腿）：queryType 保持 0x52
   （无 0x04 位）、每腿 limit=SQL limit−已收行数（vg6 腿 7、vg7 腿 3）、凑满即停；
   带 OFFSET 时首腿 limit/offset 原样下发由 vnode 应用（log 金样 limit 4 offset 3：
@@ -115,7 +128,7 @@
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
   纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last/last_row
-  聚合与单表 stddev/spread/twa/percentile/apercentile/hyperloglog/mode/leastsquares/行函数 diff/csum/mavg/elapsed（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
+  聚合与单表 stddev/spread/twa/percentile/apercentile/hyperloglog/mode/leastsquares/rate/irate/行函数 diff/csum/mavg/elapsed/derivative（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
   NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证；avg/min/max/first/last（子表终值、超级表 fan-out 的 SAvgInfo 求和/
   计数、value+逗号哨兵取极值、SFirstLastInfo 时间戳定 first/last、avg+min+max 混选、
   last_row 带窗口/混 count 越界拒绝）、top/bottom（fn11/12：@22 topBotQuery 字节、TSDB_FUNC_TS(fn16)
@@ -125,7 +138,7 @@
   bottom(vol,2)=10,20、子表 top(cur,2) 单行 1.1 逐格一致；top 非数值、top/bottom 混选、
   top+ORDER BY/LIMIT 越界拒绝；tagCond 与 top/bottom 可单阶段同报文下推（q7 金样，
   city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 52 组查询对 CLI 基线
-  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002、diff/csum/mavg 多行逐格、elapsed(ts)=9、percentile(cur,50)=0.550000012、apercentile(cur,50)=0.5、hyperloglog(cur/vol/ts)=10、hyperloglog(note)=1、mode(cur)=1.1、mode(note)=ab、mode(vol)=NULL、leastsquares(cur,0,1)={slop:0.100000, intercept:0.100000}、leastsquares(vol,1,2)={slop:0.500000, intercept:0.500000}、d1 单行 -nan），2.6 的 tableType
+  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002、diff/csum/mavg 多行逐格、elapsed(ts)=9、percentile(cur,50)=0.550000012、apercentile(cur,50)=0.5、hyperloglog(cur/vol/ts)=10、hyperloglog(note)=1、mode(cur)=1.1、mode(note)=ab、mode(vol)=NULL、leastsquares(cur,0,1)={slop:0.100000, intercept:0.100000}、leastsquares(vol,1,2)={slop:0.500000, intercept:0.500000}、d1 单行 -nan、rate(cur)=99.999999834、irate(cur)=100.000023842、derivative(cur,1e9,1)/derivative(vol,2e9,0) 各 9 行 ~100/~2000），2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 
 ## 结论一句话
