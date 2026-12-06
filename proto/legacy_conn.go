@@ -9,6 +9,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/maczh/td-go/v2/transport"
 )
 
 // LegacyConn is a minimal TDengine 2.x RPC/TCP session. Requests are serialized
@@ -128,7 +130,18 @@ func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader
 		return LegacyRPCHeader{}, nil, err
 	}
 	c.tran++
-	h := LegacyRPCHeader{Version: 1, TranID: c.tran, MsgType: req.MsgType, MsgLen: int32(LegacyRPCHeaderLen + len(req.Body))}
+	// rpcSendRequest runs rpcCompressRpcMsg before the header is built (rpcMain.c:415):
+	// content over tsCompressMsgSize (512KiB default, tglobal.c:80) is replaced by an
+	// SRpcComp envelope + LZ4 block whenever compression actually shrinks it.
+	body := req.Body
+	var compFlag uint8
+	if len(body) > legacyCompressMsgSize {
+		if packed, ok := transport.CompressContent(body); ok {
+			body = packed
+			compFlag = 1
+		}
+	}
+	h := LegacyRPCHeader{Version: 1, Comp: compFlag, TranID: c.tran, MsgType: req.MsgType, MsgLen: int32(LegacyRPCHeaderLen + len(body))}
 	h.LinkUID = c.linkUID
 	h.SourceID = c.ownID
 	h.DestID = c.peerID
@@ -145,13 +158,13 @@ func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader
 		h.SPI = 1
 		h.MsgLen += legacyDigestLen
 		head := EncodeLegacyRPCHeader(h)
-		frame = append(head, req.Body...)
+		frame = append(head, body...)
 		ts := make([]byte, 4)
 		binary.BigEndian.PutUint32(ts, uint32(time.Now().Unix()))
 		frame = append(frame, ts...)
 		frame = append(frame, legacyDigest(frame, c.password)...)
 	} else {
-		frame = append(EncodeLegacyRPCHeader(h), req.Body...)
+		frame = append(EncodeLegacyRPCHeader(h), body...)
 	}
 	if _, err := c.c.Write(frame); err != nil {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy write: %w", err)
@@ -203,11 +216,24 @@ func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader
 		// verifies; later requests and responses then travel without digests.
 		c.secured = true
 	}
+	// rpcDecompressRpcMsg (rpcMain.c:1704) runs inside rpcProcessIncomingMsg, i.e.
+	// after authentication: the digest and the error-code path both see the
+	// compressed envelope, decompression happens on the way out.
+	if rh.Comp == 1 {
+		rest, err = transport.DecompressContent(rest)
+		if err != nil {
+			return rh, nil, err
+		}
+	}
 	if rh.Code != 0 {
 		return rh, rest, &LegacyRPCError{Code: rh.Code}
 	}
 	return rh, rest, nil
 }
+
+// legacyCompressMsgSize is tsCompressMsgSize, the RPC content size above which
+// the 2.x client compresses requests (tglobal.c:80, default 512KiB; -1 disables).
+const legacyCompressMsgSize = 512 * 1024
 
 // legacyDigestLen is sizeof(SRpcDigest): a 4-byte timestamp plus the 16-byte
 // MD5 authentication value.

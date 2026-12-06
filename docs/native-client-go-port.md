@@ -54,6 +54,7 @@ fan-out partial BINARY24、spread(ts) 走 colId0 操作数、含 count 混选）
 5 组 tbname 顺腿金样（limit 3 单腿 / limit 7 双腿 / limit 4 offset 3 双腿：与普通投影顺腿报文
 仅差 tbname tag 侧表达式与 numOfTags 段）；2 组 NCHAR tag 金样：tagCond='北京'/tag 前置投影；
 10 组 INTERVAL/SESSION 窗口金样（普通表 win10：count+interval(2s)/interval(3s,1s) offset 形态/interval(2s) sliding(1s)/interval+colCond/first+last+interval(3s)/first+last+sliding/六聚合混选+interval（含 twa）/session(ts,2s)/session(ts,500a) 等：窗口在场时 @30 simpleAgg 清零、SInterval 单位字符 @81..83 与 interval/sliding/offset @85..108 写入、session 仅写 gap@109 且整个 SInterval 侧清零、算子数组单 [11] OP_TimeWindow 或 [12] OP_SessionWindow（不再追加 OP_Order/OP_Limit）、STableIdInfo key 强制 INT64_MIN、fn16 TS 前置表达式自动附计划且 resColId=0、twa 入窗保留 @26 timeWindowInterpo） |
+| RPC 层 LZ4 压缩（SRpcComp 信封 = int32 保留 0 + BE 原文长 + raw LZ4 块，byte0 高半字节 comp；客户端 content>tsCompressMsgSize 512KiB 且压得动才替换，解压在认证校验之后，对应 rpcMain.c rpcCompressRpcMsg/rpcDecompressRpcMsg） | `proto/legacy_conn.go`(`Do`)、`transport/compress.go` | 2 组 C CLI 金样字节级（SUBMIT 请求 type=1 comp=1 信封+7302B 原文、FETCH 响应 type=6 comp=1→31253B/240 行/Completed=1，`proto/legacy_compress_test.go`）；pierrec LZ4 位流与 C 不逐位一致，发送侧以信封形状 + mock 往返 + 实服接受验证：实服 compressMsgSize=1024 下驱动 901941B SUBMIT 压为 38337B 提交成功、comp=1 的 TABLE_META/FETCH 响应透明解压，4200 行线路抓包对账通过 |
 | TABLES_META(87/88) 批量元数据 + 超级表 vgroup 清单（LZ4 one-stage 压缩响应、native-LE contLen/rawLen） | `proto/legacy_multimeta.go` | 金样解码字节闭合（fan6：vgroups 6/7/8 @ td260c1:6030），实服 `scripts/td260fan/` 端到端通过 |
 | FETCH(5/6) SRetrieveTableRsp 结果块（LE 列存、VARSTR/NChar、NULL 哨兵、STableIdInfo 续扫键） | `proto/legacy_query.go`、`legacy_query_msg.go` | 实服多块、空值、BINARY、边界窗全部读回正确 |
 | HEARTBEAT(103/104) | `proto/legacy_heartbeat.go` | 会话保活、HB 后继续出数 |
@@ -120,7 +121,8 @@ fan-out top/bottom 可与 tagCond 同报文单阶段下推（tagCols 段 + 条�
 q7 金样取证），其余聚合 + tagCond 的两阶段合并仍拒绝；
 top/bottom 仅限数值列、且 2.6 服务端不允许与其他选择律函数（含彼此）混选，ORDER BY/LIMIT
 组合未取证，均按 `Err2xOutsideSubset` 拒绝；子表 top/bottom 由 vnode 直接终态化，走流式解码。
-`STATE_WINDOW/EVENT WINDOW`、FETCH 的 LZ4 压缩载荷与服务端 `free` 提前释放尚未移植；
+`STATE_WINDOW/EVENT WINDOW` 与服务端 `free` 提前释放尚未移植；FETCH/SUBMIT 的
+RPC 层 LZ4 压缩载荷已移植（见上表金样行，实服 compressMsgSize=1024 双向线路验证）；
 INTERVAL/SESSION 已交付普通表/子表形态，超级表窗口 fan-out、窗口 + LIMIT/ORDER BY/ts 条件/
 列投影/非白名单函数（percentile 等）按 `Err2xOutsideSubset` 拒绝。
 实服验收 `scripts/td260col/`：9 组 colCond 查询与 taos CLI 基线逐行一致（含 fan-out 6 行 3 fetch）；
@@ -260,7 +262,7 @@ scope 的一致性，`TestEncodeDropTableTail` 同时验证 3.3 形态在 `wire`
 2. **原生 DDL（部分完成）**：继续覆盖普通表/超表及子表创建、ALTER 等常见语句；通过两代实机执行。
 3. **native SELECT 首条闭环（部分完成）**：3.3.6.0 与 3.4.4.2 native-only 单表直接列扫描与投影
    已端到端读回正确值；再补时间范围过滤、排序和 LIMIT，并对照 C planner golden 固化节点编码。
-4. **时序查询扩展（部分完成）**：count/sum/avg/stddev/spread/twa/min/max/first/last/last_row（含超级表 fan-out SAvgInfo/DATA_SET_FLAG/SFirstLastInfo 两阶段客户端合并；stddev/spread/twa 限子表）与 diff/csum/mavg/elapsed 行函数（限普通/子表）与 percentile/apercentile（限子表 selectivity 单行形态）与 hyperloglog（限子表/普通表 UBIGINT 终值形态）与 mode（限子表/普通表操作数类型终值形态）与 leastsquares（限子表/普通表，BINARY128 格式化字符串终值）与 rate/irate（限子表/普通表 DOUBLE 终值，irate 以库精度作 BIGINT 参数）与 derivative（限子表/普通表的 diff 族行函数，µs delta 换算库 tick 并复刻一秒下限护栏）与 state_count/state_duration（限子表/普通表的行函数，fn42/43：两条 TSDB_FUNC_PRJ 前置表达式、操作符 BINARY 参数串附在表达式块后、阈值按字面量种类取 BIGINT/DOUBLE tVariant、stateduration 附 1 秒 tick 单位参数）与 NCHAR tag 与 INTERVAL/SESSION 窗口（普通表/子表：count/六聚合混选/first-last + interval/offset/sliding/colCond + session 2s/500a，10 组字节级金样 + 9 组 CLI 基线逐格）已交付；剩余超级表 stddev/hyperloglog/mode/rate/irate（tscMultiRoundQuery 多轮 BINARY partial 客户端合并）等两阶段归并聚合、超级表窗口 fan-out、GROUP/PARTITION、EVENT WINDOW/STATE_WINDOW、fill、错误重试和拓扑刷新逐类对照原生 C client。
+4. **时序查询扩展（部分完成）**：count/sum/avg/stddev/spread/twa/min/max/first/last/last_row（含超级表 fan-out SAvgInfo/DATA_SET_FLAG/SFirstLastInfo 两阶段客户端合并；stddev/spread/twa 限子表）与 diff/csum/mavg/elapsed 行函数（限普通/子表）与 percentile/apercentile（限子表 selectivity 单行形态）与 hyperloglog（限子表/普通表 UBIGINT 终值形态）与 mode（限子表/普通表操作数类型终值形态）与 leastsquares（限子表/普通表，BINARY128 格式化字符串终值）与 rate/irate（限子表/普通表 DOUBLE 终值，irate 以库精度作 BIGINT 参数）与 derivative（限子表/普通表的 diff 族行函数，µs delta 换算库 tick 并复刻一秒下限护栏）与 state_count/state_duration（限子表/普通表的行函数，fn42/43：两条 TSDB_FUNC_PRJ 前置表达式、操作符 BINARY 参数串附在表达式块后、阈值按字面量种类取 BIGINT/DOUBLE tVariant、stateduration 附 1 秒 tick 单位参数）与 NCHAR tag 与 INTERVAL/SESSION 窗口（普通表/子表：count/六聚合混选/first-last + interval/offset/sliding/colCond + session 2s/500a，10 组字节级金样 + 9 组 CLI 基线逐格）已交付；RPC 层 LZ4 压缩载荷（SRpcComp 信封、大请求压缩发送 + comp=1 响应解压，2 组 C 金样字节闭合 + 实服双向线路验证）已交付；剩余超级表 stddev/hyperloglog/mode/rate/irate（tscMultiRoundQuery 多轮 BINARY partial 客户端合并）等两阶段归并聚合、超级表窗口 fan-out、GROUP/PARTITION、EVENT WINDOW/STATE_WINDOW、fill、错误重试和拓扑刷新逐类对照原生 C client。
 5. **兼容与发布**：同一 SQL 用纯 Go 与官方 native client 在两代服务端交叉读写；`CGO_ENABLED=0` 依赖检查通过；文档准确标明 SQL 能力覆盖面。
 
 每一阶段保持 `CGO_ENABLED=0`，并且不依赖 adapter。当前普通 INSERT 的首条闭环是增量进展，
