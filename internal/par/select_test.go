@@ -99,3 +99,33 @@ func TestParseSimpleSelectStrictTimeBounds(t *testing.T) {
 		t.Fatalf("bounds = %v..%v, want 101..199", got.StartKey, got.EndKey)
 	}
 }
+
+func TestParseSimpleSelectTopBot(t *testing.T) {
+	got, err := ParseSimpleSelect("select top(vol,2), bottom(cur,3) from m6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AggItem{{Func: "top", Col: "vol", K: 2, KSet: true}, {Func: "bottom", Col: "cur", K: 3, KSet: true}}
+	if len(got.Aggs) != len(want) {
+		t.Fatalf("aggs = %+v", got.Aggs)
+	}
+	for i := range want {
+		if got.Aggs[i] != want[i] {
+			t.Fatalf("aggs %d = %+v, want %+v", i, got.Aggs[i], want[i])
+		}
+	}
+	for _, bad := range []string{
+		"select top(vol) from m6",        // missing the count argument
+		"select top(vol,0) from m6",      // out of range [1, 100]
+		"select bottom(vol,101) from m6", // out of range [1, 100]
+		"select top(vol,2.5) from m6",    // not an integer
+		"select top(*,2) from m6",        // star operand
+		"select bottom(note) from d10",   // missing count on a name arg
+		"select count(*,2) from m6",      // single-arg function with a second argument
+		"select top(vol,2 x) from m6",    // garbage before the closing paren
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}

@@ -21,7 +21,7 @@
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
 - `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
   TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg 含 colCond/tagCond 表达式树下推、TSDB_FUNC_TAGPRJ
-  tag 投影与 count/sum/avg/min/max/first/last/last_row 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
+  tag 投影与 count/sum/avg/min/max/first/last/last_row/top/bottom 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
   LZ4 one-stage 解压)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
   金样字节级对齐并经真实服务端验证**；colCond/tagCond 金样取证要点：SBufferWriter 为 native-LE、
   节点=type+字段+子树+resultType/resultBytes 尾、VALUE 载荷恒 8B（BINARY 例外：i32 长度+原文、
@@ -39,8 +39,9 @@
   needReverseScan@33（tscNeedReverseScan：first×ORDER=DESC 或 last×参数DESC≠ORDER）置位时
   tableScanOperator@217 由 OP_TableScan(1) 改 OP_DataBlocksOptScan(2)；fetch 结果块中
   fan-out partial 的 BINARY 单元为裸结构体字节（非 VARSTR），解码需 Raw 标记；
-  服务端取证：min/max 仅数值列（min(note) 报 unsupported column types）、选择律函数
-  不可作用于 tag（functions applied to tags are not allowed）
+  服务端取证：min/max/top/bottom 仅数值列（min(note) 报 unsupported column types）、选择律函数
+  不可作用于 tag（functions applied to tags are not allowed）、top/bottom 与其他选择律函数
+  混选报 functions or others can not be mixed up、k 取值范围 [1,100]（msg12）
 - `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
   `scripts/td260api/` 实服验收；超级表投影 fan-out（逐 vgroup 一份 SQueryTableMsg + 顺序
   FETCH）以 `scripts/td260fan/` 在 3-vgroup 库 `tdgo_fan6` 上端到端验证；列条件
@@ -50,7 +51,12 @@
   聚合（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
   NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证；avg/min/max/first/last（子表终值、超级表 fan-out 的 SAvgInfo 求和/
   计数、value+逗号哨兵取极值、SFirstLastInfo 时间戳定 first/last、avg+min+max 混选、
-  last_row 带窗口/混 count 越界拒绝）同样以 `scripts/td260agg/` 19 组查询对 CLI 基线
+  last_row 带窗口/混 count 越界拒绝）、top/bottom（fn11/12：@22 topBotQuery 字节、TSDB_FUNC_TS(fn16)
+  表达式置首且 resColId=0 不占 -5000 序号、BIGINT k tVariant param[0]、fan-out partial 为
+  STopBotInfo BINARY=16+40k{num, k 指针槽, k×32B tValuePair}，FLOAT 在 tVariant union 中拓宽为
+  double；客户端按值全局取前 k、按值升序输出 (ts,value) 多行，与 CLI 基线 top(vol,2)=80,90、
+  bottom(vol,2)=10,20、子表 top(cur,2) 单行 1.1 逐格一致；top 非数值、top/bottom 混选、
+  top+ORDER BY/LIMIT 越界拒绝）同样以 `scripts/td260agg/` 23 组查询对 CLI 基线
   逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab），2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 

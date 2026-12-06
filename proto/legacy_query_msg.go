@@ -81,6 +81,9 @@ type LegacyQueryCol struct {
 	Fn       int16
 	ColType  int16
 	ColBytes int32
+	// ParamK is the row count of TSDB_FUNC_TOP/TSDB_FUNC_BOTTOM, serialized
+	// as the BIGINT tVariant param[0] the vnode's heap is sized with.
+	ParamK int64
 	// Raw makes a Binary/NChar fetch cell decode to the stride bytes verbatim
 	// instead of a VARSTR string: the super-table fan-out partials of
 	// avg/min/max/first/last carry SAvgInfo, value+DATA_SET_FLAG and
@@ -109,6 +112,9 @@ const (
 	LegacyFuncMin             = legacyFuncMin
 	LegacyFuncFirstDst        = legacyFuncFirstDst
 	LegacyFuncLastDst         = legacyFuncLastDst
+	LegacyFuncTop             = legacyFuncTop
+	LegacyFuncBottom          = legacyFuncBottom
+	LegacyFuncTs              = legacyFuncTs
 	legacyFuncCount           = 0  // TSDB_FUNC_COUNT
 	legacyFuncSum             = 1  // TSDB_FUNC_SUM
 	legacyFuncAvg             = 2  // TSDB_FUNC_AVG
@@ -119,6 +125,9 @@ const (
 	legacyFuncLastRow         = 10 // TSDB_FUNC_LAST_ROW: single-stage selectivity, no reverse scan
 	legacyFuncFirstDst        = 25 // TSDB_FUNC_FIRST_DST: stable fan-out partial form
 	legacyFuncLastDst         = 26 // TSDB_FUNC_LAST_DST: stable fan-out partial form
+	legacyFuncTop             = 11 // TSDB_FUNC_TOP: k rows via the STopBotInfo partial
+	legacyFuncBottom          = 12 // TSDB_FUNC_BOTTOM
+	legacyFuncTs              = 16 // TSDB_FUNC_TS: the per-pair ts column top/bottom project
 	legacyFuncPrj             = 21 // TSDB_FUNC_PRJ
 	legacyFuncTagPrj          = 22 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
 	legacyOpProject           = 7  // OP_Project
@@ -187,6 +196,14 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if limit == 0 {
 		limit = -1
 	}
+	// SQueryAttr.topBotQuery: any top/bottom output expression marks the plan
+	// (both the single-table and the fan-out form, live capture q0/q6).
+	topBot := false
+	for _, c := range in.Cols {
+		if c.Agg && (c.Fn == legacyFuncTop || c.Fn == legacyFuncBottom) {
+			topBot = true
+		}
+	}
 	// 2.x's SQL grammar rejects OFFSET without LIMIT (syntax error 534), so the
 	// C planner can never build an OP_Limit with an unset limit.
 	if in.Offset > 0 && in.Limit <= 0 {
@@ -224,6 +241,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	copy(b[9:21], legacyQueryVer)
 	if in.StableScan {
 		b[21] = 1 // stableQuery
+	}
+	if topBot {
+		b[22] = 1 // topBotQuery
 	}
 	if in.IncludeTbname || hasTagExpr {
 		b[25] = 1 // hasTagResults: tags are materialized per row in the output
@@ -306,6 +326,7 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	copy(b[offCond:], in.ColCond)
 
+	resColSeq := 0
 	for i, c := range exprs {
 		o := offExpr + i*legacyExprBlockLen
 		// aliasName@0..64 and token@65..129 stay zero (the client leaves the
@@ -357,7 +378,23 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			binary.BigEndian.PutUint32(b[o+692:], 4) // nLen
 			binary.BigEndian.PutUint64(b[o+696:], 2) // TSDB_ORDER_DESC
 		}
-		binary.BigEndian.PutUint16(b[o+740:], uint16(int16(-5000-i))) // resColId
+		// tscExprAddParams stores the top/bottom row count as a BIGINT tVariant.
+		if c.Agg && (c.Fn == legacyFuncTop || c.Fn == legacyFuncBottom) {
+			binary.BigEndian.PutUint16(b[o+680:], 1) // numOfParams
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeBigInt))
+			binary.BigEndian.PutUint32(b[o+692:], 8) // nLen
+			binary.BigEndian.PutUint64(b[o+696:], uint64(c.ParamK))
+		}
+		// getNewResColId numbers intermediate columns from -5000 per
+		// selectivity expression; the top/bottom TS expression is a real
+		// output field (the result ts column) and keeps resColId 0.
+		resCol := int16(-5000 - resColSeq)
+		if c.Agg && c.Fn == legacyFuncTs {
+			resCol = 0
+		} else {
+			resColSeq++
+		}
+		binary.BigEndian.PutUint16(b[o+740:], uint16(resCol)) // resColId
 		// flist.numOfFilters@742 = 0, filterInfo@744: zero.
 	}
 
@@ -432,6 +469,12 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 		return c.Bytes
 	case legacyFuncMin, legacyFuncMax:
 		return c.ColBytes + 4
+	case legacyFuncTop, legacyFuncBottom:
+		// STopBotInfo {num, res} (16) plus k value pairs of
+		// tValuePair (tVariant 16 + ts 8 + pTags 8) with the k-slot pointer
+		// array (8 each) between them: 16 + 40k (extLength 0 without
+		// group-by tags).
+		return int32(16 + 40*c.ParamK)
 	case legacyFuncFirst, legacyFuncLast, legacyFuncFirstDst, legacyFuncLastDst:
 		return c.ColBytes + 16
 	}

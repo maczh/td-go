@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -489,13 +490,24 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		for i := range partCols {
 			c := &partCols[i]
 			if c.Agg && (c.Fn == proto.LegacyFuncAvg || c.Fn == proto.LegacyFuncMin || c.Fn == proto.LegacyFuncMax ||
-				c.Fn == proto.LegacyFuncLastRow || c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst) {
+				c.Fn == proto.LegacyFuncLastRow || c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst ||
+				c.Fn == proto.LegacyFuncTop || c.Fn == proto.LegacyFuncBottom) {
 				c.Raw = true
 			}
 		}
-		accs := make([]legacy2xAggAcc, len(cols))
-		for i := range accs {
-			accs[i].col = cols[i]
+		tbIdx := -1
+		for i := range cols {
+			if cols[i].Agg && (cols[i].Fn == proto.LegacyFuncTop || cols[i].Fn == proto.LegacyFuncBottom) {
+				tbIdx = i
+			}
+		}
+		var accs []legacy2xAggAcc
+		var tbPairs []legacy2xTopPair
+		if tbIdx < 0 {
+			accs = make([]legacy2xAggAcc, len(cols))
+			for i := range accs {
+				accs[i].col = cols[i]
+			}
 		}
 		fetches := 0
 		for _, s := range subs {
@@ -510,6 +522,14 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 					return nil, err
 				}
 				for _, row := range rows {
+					if tbIdx >= 0 {
+						ps, perr := parseLegacyTopBotPartial(row[tbIdx], cols[tbIdx])
+						if perr != nil {
+							return nil, perr
+						}
+						tbPairs = append(tbPairs, ps...)
+						continue
+					}
 					for i, v := range row {
 						if err := accs[i].add(v); err != nil {
 							return nil, err
@@ -520,6 +540,24 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 					break
 				}
 			}
+		}
+		if tbIdx >= 0 {
+			// tscTopBotFinalize equivalent: every vgroup contributed up to k
+			// (timestamp, value) pairs; the global winner set is the extreme k
+			// values, returned as one row per pair in ascending value order.
+			final := legacy2xTopBotSelect(tbPairs, cols[tbIdx])
+			buf := make([]proto.LegacyTableRow, 0, len(final))
+			for _, p := range final {
+				r := make(proto.LegacyTableRow, len(cols))
+				r[0] = p.ts // the TS expression column
+				r[tbIdx] = p.val
+				buf = append(buf, r)
+			}
+			return &Rows2x{
+				conn: c.conn, cols: decodeCols, fields: fields,
+				precision: types.Precision(meta.Precision),
+				buf:       buf, row: -1, done: true, fetch: fetches,
+			}, nil
 		}
 		merged := make(proto.LegacyTableRow, len(cols))
 		for i := range accs {
@@ -747,6 +785,89 @@ func cmpOrdered[T int8 | int16 | int32 | int64 | float32 | float64](a, b T) int 
 	return 0
 }
 
+// legacy2xTopPair is one (timestamp, value) entry of a STopBotInfo partial.
+type legacy2xTopPair struct {
+	ts  int64
+	val any
+}
+
+// parseLegacyTopBotPartial unpacks one vgroup's STopBotInfo BINARY cell:
+// int32 num @0, the res pointer @8, the k-slot result-pointer array @16 (the
+// C client rebuilds those pointers, so only the sizes matter here), then num
+// 32-byte tValuePairs at 16+8k of {tVariant nType/nLen/union, timestamp,
+// pTags}. The union widens FLOAT operands to a double (tVariant dKey) and
+// sign-extends every integer into int64, mirroring tVariantCreateFromBinary.
+func parseLegacyTopBotPartial(v any, col proto.LegacyQueryCol) ([]legacy2xTopPair, error) {
+	b, err := partialBytes(v)
+	if err != nil {
+		return nil, err
+	}
+	lo := binary.LittleEndian
+	if len(b) < 16 {
+		return nil, fmt.Errorf("td: top/bottom partial is %d bytes: %w", len(b), Err2xWireFormat)
+	}
+	num := int(int32(lo.Uint32(b)))
+	if num <= 0 {
+		return nil, nil
+	}
+	base := 16 + 8*int(col.ParamK)
+	if num > int(col.ParamK) || len(b) < base+32*num {
+		return nil, fmt.Errorf("td: top/bottom partial holds %d pairs of k=%d in %d bytes: %w", num, col.ParamK, len(b), Err2xWireFormat)
+	}
+	pairs := make([]legacy2xTopPair, 0, num)
+	for i := 0; i < num; i++ {
+		p := b[base+32*i:]
+		i64 := int64(lo.Uint64(p[8:]))
+		var val any
+		switch uint8(col.ColType) {
+		case proto.LegacyTypeTinyInt:
+			val = int8(i64)
+		case proto.LegacyTypeSmallInt:
+			val = int16(i64)
+		case proto.LegacyTypeInt:
+			val = int32(i64)
+		case proto.LegacyTypeBigInt, proto.LegacyTypeTime:
+			val = i64
+		case proto.LegacyTypeFloat:
+			val = float32(math.Float64frombits(uint64(i64)))
+		case proto.LegacyTypeDouble:
+			val = math.Float64frombits(uint64(i64))
+		default:
+			return nil, fmt.Errorf("td: top/bottom operand of type %d: %w", col.ColType, Err2xOutsideSubset)
+		}
+		pairs = append(pairs, legacy2xTopPair{ts: int64(lo.Uint64(p[16:])), val: val})
+	}
+	return pairs, nil
+}
+
+// legacy2xTopBotSelect keeps the global extreme k pairs of the merged
+// partials and orders them ascending by value, matching the finalizer's
+// resDataAsc/resDataDescComparFn behaviour the CLI shows (top(vol,2) prints
+// the two largest values in ascending order).
+func legacy2xTopBotSelect(pairs []legacy2xTopPair, col proto.LegacyQueryCol) []legacy2xTopPair {
+	k := int(col.ParamK)
+	if k <= 0 || len(pairs) == 0 {
+		return nil
+	}
+	isTop := col.Fn == proto.LegacyFuncTop
+	byValue := func(a, b legacy2xTopPair, extremeFirst bool) bool {
+		c := legacy2xCompare(a.val, b.val)
+		if c == 0 {
+			return a.ts < b.ts
+		}
+		if extremeFirst {
+			return c > 0
+		}
+		return c < 0
+	}
+	sort.SliceStable(pairs, func(i, j int) bool { return byValue(pairs[i], pairs[j], isTop) })
+	if len(pairs) > k {
+		pairs = pairs[:k]
+	}
+	sort.SliceStable(pairs, func(i, j int) bool { return byValue(pairs[i], pairs[j], false) })
+	return pairs
+}
+
 func limitOf(stmt *par.SelectStatement) int64 {
 	if stmt.LimitSet {
 		return stmt.Limit
@@ -972,6 +1093,12 @@ func legacyCondVal(col proto.LegacyField, f par.Field) (*proto.LegacyExprNode, e
 // this subset refuses instead of guessing the resulting plan.
 func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]proto.LegacyQueryCol, []Field, error) {
 	stable := meta.TableType == proto.LegacyTableSuper
+	for _, a := range stmt.Aggs {
+		if (a.Func == "top" || a.Func == "bottom") &&
+			(len(stmt.Aggs) != 1 || stmt.OrderDesc || stmt.LimitSet) {
+			return nil, nil, fmt.Errorf("td: the 2.6 server plans top/bottom only as the single selectivity function, without ORDER BY/LIMIT here: %w", Err2xOutsideSubset)
+		}
+	}
 	cols := make([]proto.LegacyQueryCol, 0, len(stmt.Aggs))
 	fields := make([]Field, 0, len(stmt.Aggs))
 	for _, a := range stmt.Aggs {
@@ -1052,12 +1179,37 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 				res, resBytes = int16(proto.LegacyTypeBinary), int32(operand.Bytes)+16
 			}
 			name = operand.Name // the CLI titles first/last by the column name
+		case "top", "bottom":
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: %s over a %d column: the 2.6 server rejects non-numeric operands: %w", a.Func, operand.Type, Err2xOutsideSubset)
+			}
+			if a.Func == "top" {
+				fn = proto.LegacyFuncTop
+			} else {
+				fn = proto.LegacyFuncBottom
+			}
+			res, resBytes = int16(operand.Type), int32(operand.Bytes)
+			finT, finB = operand.Type, int32(operand.Bytes)
+			if stable {
+				// STopBotInfo partial: header + k slots + k tValuePairs.
+				res, resBytes = int16(proto.LegacyTypeBinary), int32(16+40*a.K)
+			}
+			name = a.Func + "(" + a.Col + "," + strconv.FormatInt(a.K, 10) + ")"
 		default:
 			return nil, nil, fmt.Errorf("td: aggregate %q has no 2.x plan mapping: %w", a.Func, Err2xOutsideSubset)
 		}
+		if fn == proto.LegacyFuncTop || fn == proto.LegacyFuncBottom {
+			// The 2.6 top/bottom plan materializes an explicit TS expression
+			// as expr0 (resColId 0, not a numbered intermediate column).
+			cols = append(cols, proto.LegacyQueryCol{
+				ColID: 0, Type: int16(proto.LegacyTypeTime), Bytes: 8, Agg: true, Fn: proto.LegacyFuncTs,
+				ColType: int16(proto.LegacyTypeTime), ColBytes: 8,
+			})
+			fields = append(fields, Field{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8})
+		}
 		cols = append(cols, proto.LegacyQueryCol{
 			ColID: operand.ColId, Type: res, Bytes: resBytes, Agg: true, Fn: fn,
-			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes),
+			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes), ParamK: a.K,
 		})
 		fields = append(fields, Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
 	}

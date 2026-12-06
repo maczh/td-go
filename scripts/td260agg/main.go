@@ -60,6 +60,10 @@ func main() {
 		{"select last_row(vol) from m6", 1},
 		{"select last_row(cur), last_row(vol) from m6", 1},
 		{"select last_row(note) from d10", 1},
+		{"select top(vol,2) from m6", 2},
+		{"select bottom(vol,2) from m6", 2},
+		{"select bottom(vol,1) from m6", 1},
+		{"select top(cur,2) from d1", 1},
 		{"select ts, note from ms where note = '北京'", 1},
 		{"select note, cur from ms", 1},
 	} {
@@ -76,6 +80,10 @@ func main() {
 		"select last_row(cur) from d1 where cur > 1", // 2.6 rewrites windowed last_row into last
 		"select last_row(cur), count(*) from m6",     // mixed last_row plan not captured
 		"select max(vol) from m6 where note='x'",     // agg + tagCond two-stage merge
+		"select top(note,2) from d10",                // top/bottom numeric-only (2.6 rejects non-numeric)
+		"select top(vol,2), bottom(vol,2) from m6",   // 2.6 cannot mix up selectivity functions
+		"select count(*), top(vol,2) from m6",        // same
+		"select top(vol,2) from m6 order by ts desc", // top/bottom global merge outside this subset
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -170,6 +178,29 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 		return wantInt(got, 1, 90)
 	case "select last_row(note) from d10":
 		return wantStr(got, 0, "ab")
+	case "select top(vol,2) from m6":
+		if err := wantCellTS(got, 0); err != nil {
+			return err
+		}
+		if err := wantCellInt(got, 0, 1, 80); err != nil {
+			return err
+		}
+		if err := wantCellTS(got, 1); err != nil {
+			return err
+		}
+		return wantCellInt(got, 1, 1, 90)
+	case "select bottom(vol,2) from m6":
+		if err := wantCellInt(got, 0, 1, 10); err != nil {
+			return err
+		}
+		return wantCellInt(got, 1, 1, 20)
+	case "select bottom(vol,1) from m6":
+		return wantCellInt(got, 0, 1, 10)
+	case "select top(cur,2) from d1":
+		if err := wantCellTS(got, 0); err != nil {
+			return err
+		}
+		return wantFloat(got, 1, float64(float32(1.1)), 1e-9)
 	case "select count(*) from d1 where cur > 2":
 		if len(got) == 0 {
 			return nil
@@ -236,6 +267,31 @@ func wantStr(got [][]any, idx int, want string) error {
 func wantNote(got [][]any, idx int) error {
 	if s, ok := got[0][idx].(string); !ok || s != "北京" {
 		return fmt.Errorf("cell %d = %v (%T), want 北京", idx, got[0][idx], got[0][idx])
+	}
+	return nil
+}
+
+// wantCellInt checks an integer cell of any row (top/bottom fan-out results
+// are multi-row, unlike the single merged selectivity row).
+func wantCellInt(got [][]any, r, idx int, want int64) error {
+	switch x := got[r][idx].(type) {
+	case int32:
+		if int64(x) != want {
+			return fmt.Errorf("row %d cell %d = %v, want %d", r, idx, x, want)
+		}
+	case int64:
+		if x != want {
+			return fmt.Errorf("row %d cell %d = %v, want %d", r, idx, x, want)
+		}
+	default:
+		return fmt.Errorf("row %d cell %d = %v (%T), want %d", r, idx, got[r][idx], got[r][idx], want)
+	}
+	return nil
+}
+
+func wantCellTS(got [][]any, r int) error {
+	if v, ok := got[r][0].(int64); !ok || v == 0 {
+		return fmt.Errorf("row %d ts cell = %v (%T), want an int64 timestamp", r, got[r][0], got[r][0])
 	}
 	return nil
 }

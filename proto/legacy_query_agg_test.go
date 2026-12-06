@@ -263,3 +263,68 @@ func TestEncodeLegacyQueryLastRowGoldens(t *testing.T) {
 		}
 	}
 }
+
+// TestEncodeLegacyQueryTopBotGoldens replays the top/bottom captures (tcpdump
+// of taos against the docker 2.6.0.12, testdata/legacy_q_agg_{top,bottom}*.bin).
+// Top/bottom set the topBotQuery header byte, plan an explicit TSDB_FUNC_TS
+// expression before the function (unlike the other selectivity functions),
+// serialize the row count as a BIGINT tVariant param[0], and size the
+// STopBotInfo partial as 16 + 40*k (STopBotInfo header, k-slot pointer array,
+// k tValuePairs). The super-table form returns that partial as BINARY; the
+// single-table form keeps the operand type. A tagCond top query adds the tag
+// column section and the pushed-down condition tree with a BINARY literal.
+func TestEncodeLegacyQueryTopBotGoldens(t *testing.T) {
+	const d1UID, d1TID = uint64(1688849877061629), int32(1)
+	const m6UID = uint64(17489292474156338304)
+	tsExpr := LegacyQueryCol{ColID: 0, Type: 9, Bytes: 8, Agg: true, Fn: 16, ColType: 9, ColBytes: 8}
+	topVol := LegacyQueryCol{ColID: 2, Type: 8, Bytes: 96, Agg: true, Fn: legacyFuncTop, ColType: 4, ColBytes: 4, ParamK: 2}
+	bottomVol := LegacyQueryCol{ColID: 2, Type: 8, Bytes: 96, Agg: true, Fn: legacyFuncBottom, ColType: 4, ColBytes: 4, ParamK: 2}
+	cityTagCol := LegacyQueryCol{ColID: 3, Type: 8, Bytes: 18}
+	for _, tc := range []struct {
+		file string
+		in   LegacyQueryInput
+	}{
+		{"testdata/legacy_q_agg_top_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{tsExpr, topVol},
+			SQL:  " select top(vol,2) from m6;",
+		}},
+		{"testdata/legacy_q_agg_bottom_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{tsExpr, bottomVol},
+			SQL:  " select bottom(vol,2) from m6;",
+		}},
+		{"testdata/legacy_q_agg_top_child.bin", LegacyQueryInput{
+			VGroupId: 6, UID: d1UID, TID: d1TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{tsExpr,
+				{ColID: 1, Type: 6, Bytes: 4, Agg: true, Fn: legacyFuncTop, ColType: 6, ColBytes: 4, ParamK: 2}},
+			SQL: " select top(cur,2) from d1;",
+		}},
+		{"testdata/legacy_q_agg_top_tagcond_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols:    []LegacyQueryCol{tsExpr, topVol},
+			TagCols: []LegacyQueryCol{cityTagCol},
+			TagCond: mustTree(t, gt(LegacyRelEqual, col(3, LegacyTypeBinary, 18, "city"), sval("bj"))),
+			SQL:     " select top(vol,2) from m6 where city='bj';",
+		}},
+	} {
+		got, err := EncodeLegacyQuery(tc.in)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+		want, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: encoded %d bytes, capture has %d", tc.file, len(got), len(want))
+			continue
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Errorf("%s: byte %d: got %02x want %02x", tc.file, i, got[i], want[i])
+				break
+			}
+		}
+	}
+}

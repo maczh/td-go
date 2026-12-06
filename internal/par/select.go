@@ -27,10 +27,12 @@ type SelectStatement struct {
 }
 
 // AggItem is one selectivity-function projection item: `count(*)`,
-// `count(col)` or `sum(col)`.
+// `count(col)`, `sum(col)` or the two-argument `top(col, k)` / `bottom(col, k)`.
 type AggItem struct {
 	Func string // lower-cased function name
 	Col  string // "*" or the operand column name
+	K    int64  // row count of top/bottom, valid when KSet
+	KSet bool
 }
 
 // CondOp is a stored-column comparison operator of a WHERE condition.
@@ -83,7 +85,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
-				case "count", "sum", "avg", "min", "max", "first", "last", "last_row":
+				case "count", "sum", "avg", "min", "max", "first", "last", "last_row", "top", "bottom":
 				default:
 					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
 						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
@@ -101,11 +103,32 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 					arg = col
 					s.next()
 				}
-				if s.tok != tokNkRp {
+				item := AggItem{Func: fn, Col: arg}
+				if fn == "top" || fn == "bottom" {
+					if arg == "*" {
+						return nil, s.err("top/bottom needs a column argument")
+					}
+					if s.tok != tokNkComma {
+						return nil, s.err("top/bottom needs a , <count> argument")
+					}
+					s.next()
+					if s.tok != tokNkInteger {
+						return nil, s.err("expected top/bottom count integer")
+					}
+					n, err := strconv.ParseInt(s.word(), 10, 64)
+					if err != nil || n < 1 || n > 100 {
+						return nil, s.err("top/bottom count out of range [1, 100]")
+					}
+					item.K, item.KSet = n, true
+					s.next()
+					if s.tok != tokNkRp {
+						return nil, s.err("expected ) after the top/bottom count")
+					}
+				} else if s.tok != tokNkRp {
 					return nil, s.err("expected ) after the function argument")
 				}
 				s.next()
-				stmt.Aggs = append(stmt.Aggs, AggItem{Func: fn, Col: arg})
+				stmt.Aggs = append(stmt.Aggs, item)
 			} else {
 				stmt.Columns = append(stmt.Columns, name)
 			}
