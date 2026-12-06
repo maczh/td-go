@@ -56,7 +56,8 @@
   STopBotInfo BINARY=16+40k{num, k 指针槽, k×32B tValuePair}，FLOAT 在 tVariant union 中拓宽为
   double；客户端按值全局取前 k、按值升序输出 (ts,value) 多行，与 CLI 基线 top(vol,2)=80,90、
   bottom(vol,2)=10,20、子表 top(cur,2) 单行 1.1 逐格一致；top 非数值、top/bottom 混选、
-  top+ORDER BY/LIMIT 越界拒绝）同样以 `scripts/td260agg/` 23 组查询对 CLI 基线
+  top+ORDER BY/LIMIT 越界拒绝；tagCond 与 top/bottom 可单阶段同报文下推（q7 金样，
+  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 24 组查询对 CLI 基线
   逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab），2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 

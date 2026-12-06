@@ -64,6 +64,7 @@ func main() {
 		{"select bottom(vol,2) from m6", 2},
 		{"select bottom(vol,1) from m6", 1},
 		{"select top(cur,2) from d1", 1},
+		{"select top(vol,2) from m6 where city='h'", 1},
 		{"select ts, note from ms where note = '北京'", 1},
 		{"select note, cur from ms", 1},
 	} {
@@ -201,6 +202,11 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return err
 		}
 		return wantFloat(got, 1, float64(float32(1.1)), 1e-9)
+	case "select top(vol,2) from m6 where city='h'":
+		if err := wantCellTS(got, 0); err != nil {
+			return err
+		}
+		return wantCellInt(got, 0, 1, 80)
 	case "select count(*) from d1 where cur > 2":
 		if len(got) == 0 {
 			return nil

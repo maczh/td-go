@@ -411,7 +411,18 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		return nil, err
 	}
 	if len(stmt.Aggs) > 0 && tagCond != nil {
-		return nil, fmt.Errorf("td: aggregate query with a tag condition needs the 2.x two-stage merge: %w", Err2xOutsideSubset)
+		// The captured 2.6 plan sends top/bottom with a tagCond in one
+		// fan-out stage (hasTagResults stays 0); the remaining selectivity
+		// functions take the two-stage form that is outside this subset.
+		tbOnly := true
+		for _, a := range stmt.Aggs {
+			if a.Func != "top" && a.Func != "bottom" {
+				tbOnly = false
+			}
+		}
+		if !tbOnly {
+			return nil, fmt.Errorf("td: aggregate query with a tag condition needs the 2.x two-stage merge: %w", Err2xOutsideSubset)
+		}
 	}
 	tagCols := tagColsOf(cols, condTags)
 	order := int16(1)

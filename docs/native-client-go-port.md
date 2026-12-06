@@ -92,17 +92,19 @@ param[0]；fan-out partial 为 STopBotInfo 结构（BINARY，16+40k = 头部 + k
 k 条 32B tValuePair{tVariant,ts,pTags}，FLOAT 操作数在 union 中按 double 拓宽），客户端汇总各
 vgroup 的 (ts,value) 对按值全局取前 k，最终按值升序逐行输出 (ts,value)，与 C finalizer 的
 resDataAsc/resDataDescComparFn 行为一致（CLI 基线 top(vol,2)=80,90、bottom(vol,2)=10,20）；
+fan-out top/bottom 可与 tagCond 同报文单阶段下推（tagCols 段 + 条件树、hasTagResults 保持 0，
+q7 金样取证），其余聚合 + tagCond 的两阶段合并仍拒绝；
 top/bottom 仅限数值列、且 2.6 服务端不允许与其他选择律函数（含彼此）混选，ORDER BY/LIMIT
 组合未取证，均按 `Err2xOutsideSubset` 拒绝；子表 top/bottom 由 vnode 直接终态化，走流式解码。
 `INTERVAL/SESSION/STATE_WINDOW`、FETCH 的 LZ4 压缩载荷与服务端 `free` 提前释放尚未移植。
 实服验收 `scripts/td260col/`：9 组 colCond 查询与 taos CLI 基线逐行一致（含 fan-out 6 行 3 fetch）；
 `scripts/td260tag/`：5 组 tag 投影/过滤查询（子表 tag 投影、tbname+tag fan-out 9 行 3 fetch、
 tagCond fan-out、colCond+tagCond 混链、子表 tag 条件）与 CLI 基线逐行一致；
-`scripts/td260agg/`：23 组聚合与 NCHAR tag 查询（超级表 count fan-out 合并=9、
+`scripts/td260agg/`：24 组聚合与 NCHAR tag 查询（超级表 count fan-out 合并=9、
 sum+count 混合、count 空过滤 0 行、avg 子表=1.100000024 与 fan-out=5.499999960、
 min/max 子表与 fan-out(10/90)、first/last 子表与 fan-out(10/90, note=ab)、
 avg+min+max 混选、last_row 子表/fan-out(9.9/90/note=ab)与双
-  last_row 混选、top/bottom fan-out(80,90/10,20/单行 10)与子表 top(cur,2)、'北京' tagCond 往返）
+  last_row 混选、top/bottom fan-out(80,90/10,20/单行 10)与子表 top(cur,2)、city='h' tagCond 下推(80)、'北京' tagCond 往返）
   与 CLI 基线逐格一致（含 ts 列时间戳），另断言 10 组越界形态被拒
   （含 last_row+列过滤、last_row 混 count、top 非数值列、top/bottom 混选、top+ORDER BY）。
 注意 2.6 的 tableType 枚举为 super=0/child=1/normal=2（taosdef.h），与 3.x 不同。
