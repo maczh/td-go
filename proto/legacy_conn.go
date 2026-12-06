@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -14,6 +15,7 @@ import (
 // because the old SRpcHead has only a 16-bit transaction ID and no 3.x sequence
 // correlation contract.
 type LegacyConn struct {
+	mu        sync.Mutex
 	c         net.Conn
 	user      string
 	password  string
@@ -22,6 +24,7 @@ type LegacyConn struct {
 	peerID    uint32
 	probed    bool
 	connected bool
+	secured   bool
 	tran      uint16
 }
 
@@ -31,10 +34,15 @@ type LegacyRequest struct {
 	Body    []byte
 }
 
-const (
-	legacyProbeMsg    uint8 = 104
-	legacyProbeRspMsg uint8 = 105
-)
+type LegacyRPCError struct {
+	Code int32
+}
+
+var ErrLegacyNotConnected = fmt.Errorf("proto: legacy session is not connected")
+
+func (e *LegacyRPCError) Error() string {
+	return fmt.Sprintf("proto: legacy rpc error 0x%08x", uint32(e.Code))
+}
 
 // ProbeLegacy establishes the server-side RPC connection state used by the 2.x
 // C client before CONNECT. The probe body is the four-byte code field.
@@ -88,15 +96,34 @@ func dialLegacy(ctx context.Context, addr, user, password string) (*LegacyConn, 
 
 // Close closes the underlying 2.x TCP connection.
 func (c *LegacyConn) Close() error {
-	if c == nil || c.c == nil {
+	if c == nil {
 		return nil
 	}
-	return c.c.Close()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.c == nil {
+		return nil
+	}
+	err := c.c.Close()
+	c.c = nil
+	c.probed, c.connected, c.secured = false, false, false
+	return err
 }
+
+// Connected reports whether the 2.x CONNECT exchange completed successfully.
+func (c *LegacyConn) Connected() bool { return c != nil && c.connected }
+
+// Probed reports whether the RPC peer probe completed successfully.
+func (c *LegacyConn) Probed() bool { return c != nil && c.probed }
 
 // Do writes one legacy RPC request and reads its response.
 func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader, []byte, error) {
-	if c == nil || c.c == nil {
+	if c == nil {
+		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy connection is closed")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.c == nil {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy connection is closed")
 	}
 	if err := setLegacyDeadline(c.c, ctx); err != nil {
@@ -111,26 +138,31 @@ func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader
 	// packed version bytes are 02.06.00.xx, hence 0x00020600 on the wire.
 	h.MsgVer = 0x00020600
 	copy(h.User[:], c.user)
-	header := EncodeLegacyRPCHeader(h)
-	frame := append(header, req.Body...)
-	if c.password != "" && req.MsgType != legacyProbeMsg {
+	var frame []byte
+	// rpcAddAuthPart: while the link is not yet secured, every request carries an
+	// SRpcDigest (network-order timestamp + MD5(secret||head+cont+ts||secret)).
+	// The probe handshake never authenticates, matching the C probe path which
+	// bypasses rpcAddAuthPart.
+	if c.password != "" && !c.secured && req.MsgType != legacyProbeMsg {
 		h.SPI = 1
-		h.MsgLen += 20 // SRpcDigest: uint32 timestamp + 16-byte auth
-		tmp := make([]byte, 4)
-		binary.BigEndian.PutUint32(tmp, uint32(time.Now().Unix()))
+		h.MsgLen += legacyDigestLen
+		head := EncodeLegacyRPCHeader(h)
+		frame = append(head, req.Body...)
+		ts := make([]byte, 4)
+		binary.BigEndian.PutUint32(ts, uint32(time.Now().Unix()))
+		frame = append(frame, ts...)
+		frame = append(frame, legacyDigest(frame, c.password)...)
+	} else {
 		frame = append(EncodeLegacyRPCHeader(h), req.Body...)
-		frame = append(frame, tmp...)
-		key := md5.Sum([]byte(c.password))
-		hash := md5.New()
-		hash.Write(key[:])
-		hash.Write(frame)
-		hash.Write(key[:])
-		frame = append(frame, hash.Sum(nil)...)
 	}
 	if _, err := c.c.Write(frame); err != nil {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy write: %w", err)
 	}
-	rh, err := readLegacyHeader(c.c)
+	raw, err := readLegacyHeaderBytes(c.c)
+	if err != nil {
+		return LegacyRPCHeader{}, nil, err
+	}
+	rh, err := DecodeLegacyRPCHeader(raw)
 	if err != nil {
 		return LegacyRPCHeader{}, nil, err
 	}
@@ -141,18 +173,89 @@ func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader
 	if rh.SourceID != 0 {
 		c.peerID = rh.SourceID
 	}
-	if rh.MsgLen < LegacyRPCHeaderLen || rh.MsgLen > 1<<29 {
+	// A signed response carries the digest inside MsgLen (rpcCheckAuthentication
+	// subtracts it only after verifying the MAC).
+	signed := rh.SPI != 0 && !legacyAuthBypassCode(rh.Code)
+	contentLen := int(rh.MsgLen) - LegacyRPCHeaderLen
+	if signed {
+		contentLen -= legacyDigestLen
+	}
+	if contentLen < 0 || int(rh.MsgLen) > 1<<29 {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: invalid legacy response length %d", rh.MsgLen)
 	}
-	body := make([]byte, int(rh.MsgLen)-LegacyRPCHeaderLen)
-	if _, err := io.ReadFull(c.c, body); err != nil {
+	rest := make([]byte, contentLen)
+	if _, err := io.ReadFull(c.c, rest); err != nil {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy response body: %w", err)
 	}
-	return rh, body, nil
+	if signed {
+		tail := make([]byte, legacyDigestLen)
+		if _, err := io.ReadFull(c.c, tail); err != nil {
+			return rh, rest, fmt.Errorf("proto: legacy response digest: %w", err)
+		}
+		covered := append(append([]byte(nil), raw...), rest...)
+		covered = append(covered, tail[:4]...)
+		if diff := int32(binary.BigEndian.Uint32(tail)) - int32(time.Now().Unix()); diff > 900 || diff < -900 {
+			return rh, rest, fmt.Errorf("proto: legacy response timestamp skew %d s", diff)
+		}
+		want := legacyDigest(covered, c.password)
+		if !hmacEqual(want, tail[4:]) {
+			return rh, rest, fmt.Errorf("proto: legacy response authentication failed")
+		}
+		// rpcCheckAuthentication marks the link secured once any response MAC
+		// verifies; later requests and responses then travel without digests.
+		c.secured = true
+	}
+	if rh.Code != 0 {
+		return rh, rest, &LegacyRPCError{Code: rh.Code}
+	}
+	return rh, rest, nil
+}
+
+// legacyDigestLen is sizeof(SRpcDigest): a 4-byte timestamp plus the 16-byte
+// MD5 authentication value.
+const legacyDigestLen = 20
+
+func legacyDigest(covered []byte, password string) []byte {
+	key := md5.Sum([]byte(password))
+	hash := md5.New()
+	hash.Write(key[:])
+	hash.Write(covered)
+	hash.Write(key[:])
+	return hash.Sum(nil)
+}
+
+// legacyAuthBypassCode mirrors the response codes rpcCheckAuthentication
+// accepts without a MAC check: the server sends them before or during
+// negotiation, without a signed digest. TSDB codes are 0x80000000|(mod<<16)|code.
+func legacyAuthBypassCode(code int32) bool {
+	switch uint32(code) {
+	case 0x80000002, // RPC_AUTH_REQUIRED
+		0x80000003, // RPC_AUTH_FAILURE
+		0x80000005, // RPC_NOT_READY
+		0x80000013, // RPC_INVALID_TIME_STAMP
+		0x80000016, // RPC_INVALID_VERSION
+		0x80000351: // MND_INVALID_USER
+		return true
+	}
+	return false
+}
+
+func hmacEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var v byte
+	for i := range a {
+		v |= a[i] ^ b[i]
+	}
+	return v == 0
 }
 
 // FetchLegacy requests the next result block for a 2.x query handle.
 func (c *LegacyConn) FetchLegacy(ctx context.Context, qhandle uint64, free bool) (LegacyRetrieveRsp, error) {
+	if !c.Connected() {
+		return LegacyRetrieveRsp{}, ErrLegacyNotConnected
+	}
 	var flag uint16
 	if free {
 		flag = 1
@@ -168,6 +271,9 @@ func (c *LegacyConn) FetchLegacy(ctx context.Context, qhandle uint64, free bool)
 // handle. The query planner/serializer is intentionally separate because the
 // 2.x message contains variable table, column and filter arrays.
 func (c *LegacyConn) QueryLegacy(ctx context.Context, body []byte) (LegacyQueryRsp, error) {
+	if !c.Connected() {
+		return LegacyQueryRsp{}, ErrLegacyNotConnected
+	}
 	if len(body) == 0 {
 		return LegacyQueryRsp{}, fmt.Errorf("proto: legacy query body is empty")
 	}
@@ -181,16 +287,20 @@ func (c *LegacyConn) QueryLegacy(ctx context.Context, body []byte) (LegacyQueryR
 	return DecodeLegacyQueryRsp(payload)
 }
 
-func readLegacyHeader(r io.Reader) (LegacyRPCHeader, error) {
+func readLegacyHeaderBytes(r io.Reader) ([]byte, error) {
 	b := make([]byte, LegacyRPCHeaderLen)
 	if _, err := io.ReadFull(r, b); err != nil {
-		return LegacyRPCHeader{}, fmt.Errorf("proto: legacy response header: %w", err)
+		return nil, fmt.Errorf("proto: legacy response header: %w", err)
 	}
-	h, err := DecodeLegacyRPCHeader(b)
+	return b, nil
+}
+
+func readLegacyHeader(r io.Reader) (LegacyRPCHeader, error) {
+	b, err := readLegacyHeaderBytes(r)
 	if err != nil {
 		return LegacyRPCHeader{}, err
 	}
-	return h, nil
+	return DecodeLegacyRPCHeader(b)
 }
 
 func setLegacyDeadline(c net.Conn, ctx context.Context) error {

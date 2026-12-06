@@ -35,9 +35,11 @@ const LegacyRPCHeaderLen = 68
 func EncodeLegacyRPCHeader(h LegacyRPCHeader) []byte {
 	b := make([]byte, LegacyRPCHeaderLen)
 	b[0] = h.Version&0x0f | (h.Comp&0x0f)<<4
-	// TD2.6 is built with the compiler's packed bitfield order: SPI occupies
-	// the low three bits of the second byte on the wire.
-	b[1] = h.SPI&0x07 | (h.ResFlag&0x03)<<3 | (h.Encrypt&0x07)<<5
+	// TD2.6 rpcHead.h declares the packed bitfields as resflag:2, spi:3,
+	// encrypt:3, and GCC allocates packed bitfields from the low bit, so SPI
+	// sits at bits 2-4. Writing it at bit 0 makes the server read spi=0 and
+	// answer TSDB_CODE_RPC_AUTH_REQUIRED.
+	b[1] = h.ResFlag&0x03 | (h.SPI&0x07)<<2 | (h.Encrypt&0x07)<<5
 	// The legacy client writes transaction/link/handle fields in host order; the
 	// RPC layer only converts the explicitly network-order fields below.
 	binary.LittleEndian.PutUint16(b[2:], h.TranID)
@@ -65,7 +67,7 @@ func DecodeLegacyRPCHeader(b []byte) (LegacyRPCHeader, error) {
 	}
 	var h LegacyRPCHeader
 	h.Version, h.Comp = b[0]&0x0f, b[0]>>4
-	h.SPI, h.ResFlag, h.Encrypt = b[1]&0x07, (b[1]>>3)&0x03, b[1]>>5
+	h.ResFlag, h.SPI, h.Encrypt = b[1]&0x03, (b[1]>>2)&0x07, b[1]>>5
 	h.TranID = binary.LittleEndian.Uint16(b[2:])
 	h.LinkUID = binary.LittleEndian.Uint32(b[4:])
 	h.AHandle = binary.LittleEndian.Uint64(b[8:])
