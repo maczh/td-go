@@ -176,6 +176,21 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			},
 			SQL: "select avg(cur), min(cur), max(cur) from tdgo_fan6.m6;",
 		}},
+		// TWA(fn 14): DOUBLE result, interBytes=48 (STwaInfo) and
+		// timeWindowInterpo@26 set; 2.6 bars twa on a super table.
+		{"testdata/legacy_q_agg_twa.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true, TimeWindowInterpo: true,
+			Cols: []LegacyQueryCol{curCol(7, 8, legacyFuncTwa)},
+			SQL:  "select twa(cur) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_agg_twa_count.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true, TimeWindowInterpo: true,
+			Cols: []LegacyQueryCol{
+				curCol(7, 8, legacyFuncTwa),
+				{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: 0, ColType: 9, ColBytes: 8},
+			},
+			SQL: "select twa(cur), count(*) from tdgo_fan6.off10;",
+		}},
 		// Spread(fn 13): DOUBLE result, interBytes=24 (SSpreadInfo
 		// {min,max,hasResult}); the stable fan-out emits one BINARY 24
 		// partial per vnode. spread(ts) uses the ts operand (colId 0).

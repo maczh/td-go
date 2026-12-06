@@ -30,6 +30,9 @@ type LegacyQueryInput struct {
 	// OrderColId selects the ts column (0).
 	Order      int16
 	OrderColId int16
+	// TimeWindowInterpo mirrors timeWindowInterpoRequired: the plan holds
+	// TWA/INTERP/ELAPSED and the vnode must interpolate window edge rows.
+	TimeWindowInterpo bool
 	// Limit/Offset are the SQL semantics: 0 means "no limit" (wire -1).
 	Limit  int64
 	Offset int64
@@ -118,6 +121,7 @@ const (
 	// Exported aliases so the td layer can plan partial-merge columns.
 	LegacyFuncStddev          = legacyFuncStddev
 	LegacyFuncSpread          = legacyFuncSpread
+	LegacyFuncTwa             = legacyFuncTwa
 	LegacyFuncAvg             = legacyFuncAvg
 	LegacyFuncLastRow         = legacyFuncLastRow
 	LegacyFuncMax             = legacyFuncMax
@@ -132,6 +136,7 @@ const (
 	legacyFuncAvg             = 2  // TSDB_FUNC_AVG
 	legacyFuncStddev          = 5  // TSDB_FUNC_STDDEV: single-table final form
 	legacyFuncSpread          = 13 // TSDB_FUNC_SPREAD: same id in the fan-out partial
+	legacyFuncTwa             = 14 // TSDB_FUNC_TWA: single-table only (2.6 bars it on stables)
 	legacyFuncMin             = 3  // TSDB_FUNC_MIN
 	legacyFuncMax             = 4  // TSDB_FUNC_MAX
 	legacyFuncFirst           = 8  // TSDB_FUNC_FIRST, single-table form
@@ -267,6 +272,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	if in.IncludeTbname || hasTagExpr {
 		b[25] = 1 // hasTagResults: tags are materialized per row in the output
+	}
+	if in.TimeWindowInterpo {
+		b[26] = 1 // timeWindowInterpo: the plan interpolates the window edge rows
 	}
 	if in.Aggregate {
 		b[30] = 1 // simpleAgg: the plan is selectivity functions only
@@ -494,6 +502,9 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 	case legacyFuncSpread:
 		// sizeof(SSpreadInfo) {min, max, hasResult} rounded to 24.
 		return 24
+	case legacyFuncTwa:
+		// sizeof(STwaInfo) {hasResult, dOutput, SPoint1 p, STimeWindow win}.
+		return 48
 	case legacyFuncLastRow:
 		// Both forms reserve exactly the result width: the single-table row
 		// holds the final value, the fan-out partial the BINARY

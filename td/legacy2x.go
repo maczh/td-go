@@ -514,11 +514,17 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			subs = append(subs, legacy2xSub{vgroup: vg.ID, qhandle: rsp.QHandle})
 		}
 	} else {
+		twInterpo := false
+		for _, c := range cols {
+			if c.Agg && c.Fn == proto.LegacyFuncTwa {
+				twInterpo = true // timeWindowInterpoRequired
+			}
+		}
 		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
 			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
 			Skey: skey, Ekey: ekey, Order: order,
-			Limit: limitOf(stmt), Offset: stmt.Offset,
+			Limit: limitOf(stmt), Offset: stmt.Offset, TimeWindowInterpo: twInterpo,
 		})
 		if err != nil {
 			return nil, err
@@ -1248,6 +1254,17 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			fn = proto.LegacyFuncStddev
 			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
 			name = "stddev(" + a.Col + ")"
+		case "twa":
+			// tscMultiRoundQuery... no: 2.6 bars twa on a super table outright.
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects twa on a super table directly: %w", Err2xOutsideSubset)
+			}
+			if operand.Type != proto.LegacyTypeFloat && operand.Type != proto.LegacyTypeDouble {
+				return nil, nil, fmt.Errorf("td: twa over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncTwa
+			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
+			name = "twa(" + a.Col + ")"
 		case "spread":
 			// setExprInfoForFunctions only bars VAR and BOOL operands.
 			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||
