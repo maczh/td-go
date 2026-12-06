@@ -31,7 +31,7 @@ func TestParseSimpleSelect(t *testing.T) {
 }
 
 func TestParseSimpleSelectRejectsUnplannedClauses(t *testing.T) {
-	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select mode(cur) from t", "select percentile(cur, 101) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
+	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select leastsquares(cur, 1, 1) from t", "select percentile(cur, 101) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
 		if _, err := ParseSimpleSelect(sql); err == nil {
 			t.Errorf("%q was accepted without a plan node", sql)
 		}

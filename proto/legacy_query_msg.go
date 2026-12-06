@@ -129,6 +129,7 @@ const (
 	legacyQueryTypeTableAgg  = 0x08
 	legacyQueryTypeStableAgg = 0x02 | 0x04 | 0x10
 	// Exported aliases so the td layer can plan partial-merge columns.
+	LegacyFuncMode            = legacyFuncMode
 	LegacyFuncHyperLogLog     = legacyFuncHll
 	LegacyFuncPercentile      = legacyFuncPercentile
 	LegacyFuncAPerct          = legacyFuncAPerct
@@ -165,6 +166,7 @@ const (
 	legacyFuncTop             = 11 // TSDB_FUNC_TOP: k rows via the STopBotInfo partial
 	legacyFuncBottom          = 12 // TSDB_FUNC_BOTTOM
 	legacyFuncTs              = 16 // TSDB_FUNC_TS: the per-pair ts column top/bottom project
+	legacyFuncMode            = 40 // TSDB_FUNC_MODE: single-table final form; stables take the 0x16 multi-round BINARY-partial plan
 	legacyFuncHll             = 50 // TSDB_FUNC_HYPERLOGLOG: single-table final form; stables take the 0x16 multi-round BINARY-partial plan
 	legacyFuncPercentile      = 6  // TSDB_FUNC_PERCT: single-table final form (2.6 bars it on stables)
 	legacyFuncAPerct          = 7  // TSDB_FUNC_APERCT: same
@@ -569,6 +571,14 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 	case legacyFuncSpread:
 		// sizeof(SSpreadInfo) {min, max, hasResult} rounded to 24.
 		return 24
+	case legacyFuncMode:
+		// qAggMain.c:568: (sizeof(ModeUnit)+dataBytes)*10000 +
+		// sizeof(SModeFuncInfo), capped at MAX_MODE_INNER_RESULT_SIZE 1MiB.
+		size := (8+int64(c.ColBytes))*10000 + 4
+		if size > 1048576 {
+			size = 1048576
+		}
+		return int32(size)
 	case legacyFuncHll:
 		return 16384 // SHyperLogLogInfo register array
 	case legacyFuncPercentile:

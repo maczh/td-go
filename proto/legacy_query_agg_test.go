@@ -244,6 +244,24 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			},
 			SQL: "select hyperloglog(cur), count(*) from tdgo_fan6.off10;",
 		}},
+		// Mode(fn 40): single-table final form, result takes the operand
+		// type/width; interBytes=(sizeof(ModeUnit 8)+colBytes)*10000+4 capped
+		// at 1MiB. Stables go through the 0x16 BINARY-partial multi-round.
+		{"testdata/legacy_q_mode_float.bin", LegacyQueryInput{
+			VGroupId: 6, UID: d1UID, TID: d1TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 1, Type: 6, Bytes: 4, Agg: true, Fn: legacyFuncMode, ColType: 6, ColBytes: 4}},
+			SQL:  "select mode(cur) from tdgo_fan6.d1;",
+		}},
+		{"testdata/legacy_q_mode_binary.bin", LegacyQueryInput{
+			VGroupId: 8, UID: d10UID, TID: d10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 1, Type: 8, Bytes: 18, Agg: true, Fn: legacyFuncMode, ColType: 8, ColBytes: 18}},
+			SQL:  "select mode(note) from tdgo_fan6.d10;",
+		}},
+		{"testdata/legacy_q_mode_int.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 2, Type: 4, Bytes: 4, Agg: true, Fn: legacyFuncMode, ColType: 4, ColBytes: 4}},
+			SQL:  "select mode(vol) from tdgo_fan6.off10;",
+		}},
 		// Percentile(fn 6)/APercentile(fn 7): single/normal-table final form
 		// only, the 2.6 client rejects both for super table queries. DOUBLE
 		// result with the bound as a DOUBLE tVariant param; interBytes is

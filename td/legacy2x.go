@@ -1344,6 +1344,21 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
 			percentD = a.Percent
 			name = a.Func + "(" + a.Col + "," + strconv.FormatFloat(a.Percent, 'g', -1, 64) + ")"
+		case "mode":
+			// 2.6 plans mode on a super table through the 0x16
+			// tscMultiRoundQuery BINARY-partial merge; only the single-table
+			// operand-typed final form plans here. mode(ts) is barred
+			// client-side (tscSQLParser.c msg29).
+			if stable {
+				return nil, nil, fmt.Errorf("td: super table mode needs the 2.x tscMultiRoundQuery BINARY-partial merge: %w", Err2xOutsideSubset)
+			}
+			if operand.ColId == 0 && operand.Type == proto.LegacyTypeTime {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects mode over the primary timestamp: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncMode
+			res, resBytes = int16(operand.Type), int32(operand.Bytes)
+			finT, finB = operand.Type, int32(operand.Bytes)
+			name = "mode(" + a.Col + ")"
 		case "hyperloglog":
 			// tscSQLParser.c:4348: a super-table hyperloglog takes the
 			// 0x16 multi-round plan with BINARY SHyperLogLogInfo partials;

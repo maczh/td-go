@@ -71,6 +71,9 @@ func main() {
 		{"select hyperloglog(cur), count(*) from off10", 1},
 		{"select hyperloglog(ts) from off10", 1},
 		{"select hyperloglog(note) from d10", 1},
+		{"select mode(cur) from d1", 1},
+		{"select mode(note) from d10", 1},
+		{"select mode(vol) from off10", 1},
 		{"select spread(ts) from off10", 1},
 		{"select spread(cur) from off10", 1},
 		{"select spread(ts) from m6", 1},
@@ -117,6 +120,8 @@ func main() {
 		"select percentile(cur,50) from m6",  // 2.6 bars percentile on super table queries
 		"select apercentile(cur,50) from m6", // same for apercentile
 		"select hyperloglog(cur) from m6",    // stable hll takes the 0x16 multi-round BINARY-partial plan
+		"select mode(vol) from m6",           // stable mode takes the 0x16 multi-round BINARY-partial plan
+		"select mode(ts) from off10",         // 2.6 bars mode over the primary timestamp
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -196,6 +201,19 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 		return nil
 	case "select elapsed(ts) from off10":
 		return wantFloat(got, 0, 9, 1e-9)
+	case "select mode(cur) from d1":
+		return wantFloat(got, 0, 1.1, 1e-6)
+	case "select mode(note) from d10":
+		v, ok := got[0][0].(string)
+		if !ok || v != "ab" {
+			return fmt.Errorf("mode(note) = %v (%T), want ab", got[0][0], got[0][0])
+		}
+		return nil
+	case "select mode(vol) from off10":
+		if got[0][0] != nil {
+			return fmt.Errorf("mode(vol) = %v, want NULL", got[0][0])
+		}
+		return nil
 	case "select hyperloglog(cur) from off10":
 		return wantUint(got, 0, 10)
 	case "select hyperloglog(vol) from off10":
