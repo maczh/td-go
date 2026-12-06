@@ -50,6 +50,9 @@
   offset@157 恒 0（全局 OFFSET 由客户端合并后应用，tscSubquery.c:3426-3441）、无 LIMIT 形态
   limit 写 -1 且不追加 OP_Limit、DESC 复用既有 @35/@43 窗口交换与续扫键；
   子表 LIMIT+OFFSET 金样：limit@149/offset@157 双值原样透传、算子链 [OP_Project, OP_Limit]；
+  tbname 有序 fan-out 金样（ASC+LIMIT / ASC 无 LIMIT / DESC+LIMIT）：与无序 tbname 报文仅差
+  算子数组（[7]→[7,25,9]）、queryType 0x04 位与 limit 值，tbname 走 tag 侧表达式+numOfTags 段、
+  tableCols 仍仅存储列；
   超级表 LIMIT 无 ORDER BY 为顺腿惰性形态（off2g limit 7 实测两腿）：queryType 保持 0x52
   （无 0x04 位）、每腿 limit=SQL limit−已收行数（vg6 腿 7、vg7 腿 3）、凑满即停
 - `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
@@ -60,8 +63,9 @@
   OFFSET/LIMIT，以 `scripts/td260fan/` 5 组有序查询（ASC+LIMIT、DESC+LIMIT、
   DESC+LIMIT+OFFSET、无 LIMIT 全 9 行、时间窗+DESC+LIMIT）对 CLI 基线逐行验证；子表
   LIMIT+OFFSET 透传（off10 单腿 1 fetch）与超级表 LIMIT 无 ORDER BY 的顺腿剩余-limit 形态
-  （limit 3 单腿、limit 7 双腿）同样对 CLI 基线逐行验证，而超级表 LIMIT+OFFSET、
-  tbname+LIMIT、tbname+ORDER BY、排序列不在投影仍按越界拒绝；列条件
+  （limit 3 单腿、limit 7 双腿）与 3 组 tbname 有序归并（全 9 行、ASC+LIMIT、DESC+LIMIT
+  d9/d8/d7）同样对 CLI 基线逐行验证，而超级表 LIMIT+OFFSET、tbname+LIMIT（顺腿金样仅覆盖
+  普通投影）、排序列不在投影仍按越界拒绝；列条件
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
   纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last/last_row
@@ -175,8 +179,8 @@ docker run -d --name td-go-td260 --hostname td260 \
   `go run ./scripts/td260api/ -bulk`（公开 API 全步骤，含 `USING ... TAGS` 与
   10000 行跨 4 个结果块的 FETCH 流式读回）→ `go run ./scripts/td260meta/`（子表 TABLE_META 线格式）→
   `go run ./scripts/td260fan/`（超级表 fan-out 投影与跨 vgroup ORDER BY/LIMIT/OFFSET 全局
-  归并：5 组有序 + 单表 LIMIT+OFFSET + 2 组超级表 LIMIT 顺腿对 CLI 基线逐行，
-  另 4 组无金样形态越界拒绝）
+  归并：5 组有序 + 单表 LIMIT+OFFSET + 2 组超级表 LIMIT 顺腿 + 3 组 tbname 有序对 CLI
+  基线逐行，另 3 组无金样形态越界拒绝）
 - 驱动侧 WS 尝试：`go run ./scripts/td260probe/`（3.x 默认路径 `/ws` 直接 404；
   `/rest/ws` 桩握手行为见上方连接矩阵，由 `td260protocols` 覆盖）
 - 容器清理：`docker rm -f td-go-td260`

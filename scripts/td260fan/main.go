@@ -72,10 +72,24 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	// Ordered fan-out carrying tbname (tbname order/limit goldens): the
+	// merge interleaves the tag-side pseudo-column with the ts sort.
+	for _, tc := range []struct {
+		sql     string
+		wantTbs []string
+	}{
+		{"select tbname, ts, cur from m6 order by ts", []string{"d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"}},
+		{"select tbname, ts, cur from m6 order by ts limit 4", []string{"d1", "d2", "d3", "d4"}},
+		{"select tbname, ts, vol from m6 order by ts desc limit 3", []string{"d9", "d8", "d7"}},
+	} {
+		if err := runTb(ctx, c, tc.sql, tc.wantTbs); err != nil {
+			fmt.Fprintln(os.Stderr, "tbname-ordered fan-out failed:", err)
+			os.Exit(1)
+		}
+	}
 	// Forms without a captured 2.6 wire plan stay refused.
 	for _, sql := range []string{
 		"select tbname, ts from m6 limit 3",       // LIMIT-only capture covers plain projections
-		"select tbname, ts from m6 order by ts",   // ordered fan-out carrying tbname: not captured
 		"select cur from m6 order by ts",          // merge sort column absent from the projection
 		"select ts, cur from m6 limit 2 offset 3", // LIMIT-only + OFFSET form not captured
 	} {
@@ -106,6 +120,36 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 		return fmt.Errorf("%q: got %d rows, want %d", sql, n, want)
 	}
 	fmt.Printf("%q -> %d rows, %d fetches\n\n", sql, n, rows.Fetches())
+	return nil
+}
+
+func runTb(ctx context.Context, c *td.Client2x, sql string, wantTbs []string) error {
+	rows, err := c.Query(ctx, sql)
+	if err != nil {
+		return fmt.Errorf("%q: query: %w", sql, err)
+	}
+	defer rows.Close()
+	var tbs []string
+	for rows.Next(ctx) {
+		v := rows.Values()[0]
+		tb, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("%q: first column is not tbname: %v", sql, v)
+		}
+		tbs = append(tbs, tb)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("%q: iterate: %w", sql, err)
+	}
+	if len(tbs) != len(wantTbs) {
+		return fmt.Errorf("%q: got %v, want %v", sql, tbs, wantTbs)
+	}
+	for i, v := range tbs {
+		if v != wantTbs[i] {
+			return fmt.Errorf("%q: row %d tbname = %q, want %q", sql, i, v, wantTbs[i])
+		}
+	}
+	fmt.Printf("%q -> %v, %d fetches\n", sql, tbs, rows.Fetches())
 	return nil
 }
 

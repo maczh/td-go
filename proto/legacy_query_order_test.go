@@ -68,6 +68,25 @@ func TestEncodeLegacyQueryOrderGoldens(t *testing.T) {
 			Cols: []LegacyQueryCol{tsCol, curCol},
 			SQL:  "select ts, cur from tdgo_fan6.m6 limit 7;",
 		}},
+		// Ordered fan-out carrying the tbname pseudo-column: same operator
+		// and queryType deltas as the plain ordered form; tbname rides the
+		// tag-side expression and the numOfTags section, tableCols keeps
+		// only the stored columns.
+		{"testdata/legacy_q_tbname_order_limit.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 1, StableScan: true, OrderBy: true, IncludeTbname: true, Limit: 4,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select tbname, ts, cur from tdgo_fan6.m6 order by ts limit 4;",
+		}},
+		{"testdata/legacy_q_tbname_order_nolimit.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 1, StableScan: true, OrderBy: true, IncludeTbname: true,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select tbname, ts, cur from tdgo_fan6.m6 order by ts;",
+		}},
+		{"testdata/legacy_q_tbname_order_desc_limit.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 2, StableScan: true, OrderBy: true, IncludeTbname: true, Limit: 3,
+			Cols: []LegacyQueryCol{tsCol, {ColID: 2, Type: 4, Bytes: 4}},
+			SQL:  "select tbname, ts, vol from tdgo_fan6.m6 order by ts desc limit 3;",
+		}},
 	} {
 		got, err := EncodeLegacyQuery(tc.in)
 		if err != nil {

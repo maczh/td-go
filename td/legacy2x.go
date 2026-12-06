@@ -444,9 +444,6 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	// gets limit+offset rows and no offset; the client skips offset globally.
 	var subLimit int64
 	if stable && len(stmt.Aggs) == 0 && stmt.OrderBy {
-		if withTbname {
-			return nil, fmt.Errorf("td: ordered fan-out with a tbname projection is not captured against 2.6: %w", Err2xOutsideSubset)
-		}
 		if stmt.LimitSet {
 			subLimit = stmt.Limit + stmt.Offset
 		}
