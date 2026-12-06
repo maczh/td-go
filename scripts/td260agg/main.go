@@ -159,7 +159,8 @@ func main() {
 		"select count(*) from win10 interval(100b)",                         // nano gap converts to zero ms ticks
 		"select count(*) from win10 interval(2n)",                           // natural month interval has no captured plan
 		"select count(*) from win10 interval(2y) sliding(1s)",               // sliding bars natural months
-		"select count(*) from m6 interval(2s)",                              // windowed super table fan-out has no captured plan
+		"select count(*) from m6 session(ts,2s)",                            // SESSION on a super table is rejected by the 2.6 server
+		"select count(*) from m6 interval(2s) limit 2 offset 1",             // stable window fan-out is captured without an offset
 		"select count(*) from win10 interval(2s) limit 2",                   // window + limit operator sequence has no captured plan
 		"select count(*) from win10 interval(2s) order by ts desc",          // window + order has no captured plan
 		"select count(*) from win10 where ts >= 1796544950000 interval(2s)", // window + ts bound has no captured plan

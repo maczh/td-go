@@ -440,29 +440,35 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		return nil, err
 	}
 	stable := meta.TableType == proto.LegacyTableSuper
-	if stable && len(stmt.Aggs) > 0 && (stmt.OrderBy || stmt.LimitSet) {
-		return nil, fmt.Errorf("td: super table aggregate ORDER BY/LIMIT has no captured 2.6 fan-out plan: %w", Err2xOutsideSubset)
+	windowed := stmt.IntervalSet || stmt.SessionGap != ""
+	// The captured sw window goldens cover tbname only in the single
+	// first/last fan-out form (the CLI prints the winner's child table).
+	tbnameAgg := stable && windowed && len(stmt.Aggs) == 1 && len(stmt.Columns) == 1 &&
+		strings.EqualFold(stmt.Columns[0], "tbname") &&
+		(stmt.Aggs[0].Func == "first" || stmt.Aggs[0].Func == "last")
+	if stable && len(stmt.Aggs) > 0 && (stmt.OrderBy || stmt.OffsetSet || (stmt.LimitSet && !windowed)) {
+		return nil, fmt.Errorf("td: super table aggregate ORDER BY/OFFSET/LIMIT-without-INTERVAL has no captured 2.6 fan-out plan: %w", Err2xOutsideSubset)
 	}
 	if !stable && stmt.OffsetSet && !stmt.LimitSet {
 		return nil, fmt.Errorf("td: 2.6 grammar requires OFFSET together with LIMIT: %w", Err2xOutsideSubset)
 	}
-	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) {
+	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) && !tbnameAgg {
 		return nil, fmt.Errorf("td: the 2.6 client rejects mixing selectivity functions with plain columns: %w", Err2xOutsideSubset)
 	}
 	// INTERVAL/SESSION windows: the captured 2.6 goldens cover the single
 	// normal/child-table plan with selectivity functions only (count, sum,
-	// avg, min, max, first, last, twa). Every other windowed shape takes a
-	// different operator/tsBuf plan with no wire golden to verify against.
-	windowed := stmt.IntervalSet || stmt.SessionGap != ""
+	// avg, min, max, first, last, twa) and the super-table INTERVAL fan-out
+	// legs (tdgo_sw sw). Every other windowed shape takes a different
+	// operator/tsBuf plan with no wire golden to verify against.
 	var win *proto.LegacyQueryWindow
 	if windowed {
-		if stable {
-			return nil, fmt.Errorf("td: a windowed super table query fans out through the mnode merge with no captured 2.6 plan: %w", Err2xOutsideSubset)
+		if stable && stmt.SessionGap != "" {
+			return nil, fmt.Errorf("td: a SESSION window on a super table is rejected by the 2.6 server and has no captured plan: %w", Err2xOutsideSubset)
 		}
 		if len(stmt.Aggs) == 0 {
 			return nil, fmt.Errorf("td: a window over projected columns keeps the tsBuf scan plan outside the native subset: %w", Err2xOutsideSubset)
 		}
-		if stmt.OrderBy || stmt.LimitSet || stmt.OffsetSet {
+		if !stable && (stmt.OrderBy || stmt.LimitSet || stmt.OffsetSet) {
 			return nil, fmt.Errorf("td: a window query with ORDER BY/LIMIT has no captured 2.6 plan: %w", Err2xOutsideSubset)
 		}
 		if stmt.StartKey != nil || stmt.EndKey != nil {
@@ -471,6 +477,12 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		for _, a := range stmt.Aggs {
 			switch a.Func {
 			case "count", "sum", "avg", "min", "max", "first", "last", "twa":
+			case "spread":
+				// The spread fan-out partial merge is captured on the stable
+				// window plan; the single-table window form has no golden.
+				if !stable {
+					return nil, fmt.Errorf("td: window query with aggregate %q has no captured 2.6 plan: %w", a.Func, Err2xOutsideSubset)
+				}
 			default:
 				return nil, fmt.Errorf("td: window query with aggregate %q has no captured 2.6 plan: %w", a.Func, Err2xOutsideSubset)
 			}
@@ -545,6 +557,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	var cols []proto.LegacyQueryCol
 	var fields []Field
 	if len(stmt.Aggs) > 0 {
+		withTbname = tbnameAgg
 		cols, fields, err = select2xAggs(stmt, meta)
 		if err != nil {
 			return nil, err
@@ -556,6 +569,11 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			cols = append([]proto.LegacyQueryCol{{ColID: 0, Type: int16(proto.LegacyTypeTime), Bytes: 8,
 				Agg: true, Fn: proto.LegacyFuncTs, ColType: int16(proto.LegacyTypeTime), ColBytes: 8}}, cols...)
 			fields = append([]Field{{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8}}, fields...)
+			if withTbname {
+				// The encoder inserts the tbname expression right after the
+				// window ts (captured sw/16).
+				fields = append(fields[:1], append([]Field{{Name: "tbname", Type: types.Binary, Bytes: 195}}, fields[1:]...)...)
+			}
 		}
 	} else {
 		var selected []proto.LegacyField
@@ -579,15 +597,17 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	}
 	if len(stmt.Aggs) > 0 && tagCond != nil {
 		// The captured 2.6 plan sends top/bottom with a tagCond in one
-		// fan-out stage (hasTagResults stays 0); the remaining selectivity
-		// functions take the two-stage form that is outside this subset.
+		// fan-out stage (hasTagResults stays 0); the stable INTERVAL window
+		// legs carry the tagCond the same single-stage way (captured sw/06).
+		// The remaining selectivity functions take the two-stage form that is
+		// outside this subset.
 		tbOnly := true
 		for _, a := range stmt.Aggs {
 			if a.Func != "top" && a.Func != "bottom" {
 				tbOnly = false
 			}
 		}
-		if !tbOnly {
+		if !tbOnly && !(stable && windowed) {
 			return nil, fmt.Errorf("td: aggregate query with a tag condition needs the 2.x two-stage merge: %w", Err2xOutsideSubset)
 		}
 	}
@@ -658,14 +678,21 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 				},
 			}, nil
 		}
+		// The captured stable INTERVAL legs carry the SQL LIMIT verbatim in
+		// every leg (OP_Limit after OP_MultiTableTimeInterval); the ordered
+		// projection rewrite is the subLimit = limit+offset form.
+		fanLimit := subLimit
+		if stable && win != nil && stmt.LimitSet {
+			fanLimit = stmt.Limit
+		}
 		for _, vg := range vgroups {
 			// tscBuildQueryMsg for a subgroup: the stable uid with tid 0, one
 			// identical message per vgroup except the vgroup id.
 			body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
 				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 				TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
-				Skey: skey, Ekey: ekey, Order: order,
-				OrderBy: len(stmt.Aggs) == 0 && stmt.OrderBy, Limit: subLimit,
+				Skey: skey, Ekey: ekey, Order: order, Window: win,
+				OrderBy: len(stmt.Aggs) == 0 && stmt.OrderBy, Limit: fanLimit,
 				IncludeTbname: withTbname, StableScan: true,
 			})
 			if err != nil {
@@ -705,7 +732,13 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	}
 	decodeCols := cols
 	if withTbname {
-		decodeCols = append([]proto.LegacyQueryCol{{ColID: -1, Type: int16(proto.LegacyTypeBinary), Bytes: 195}}, cols...)
+		tbCol := proto.LegacyQueryCol{ColID: -1, Type: int16(proto.LegacyTypeBinary), Bytes: 195}
+		if win != nil && len(cols) > 0 {
+			// The window plan orders the expressions [ts, tbname, ...].
+			decodeCols = append([]proto.LegacyQueryCol{cols[0], tbCol}, cols[1:]...)
+		} else {
+			decodeCols = append([]proto.LegacyQueryCol{tbCol}, cols...)
+		}
 	}
 	if stable && len(stmt.Aggs) > 0 {
 		// tscMergeSubqueryRes for a selectivity fan-out: every vgroup returns
@@ -717,7 +750,8 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		copy(partCols, decodeCols)
 		for i := range partCols {
 			c := &partCols[i]
-			if c.Agg && (c.Fn == proto.LegacyFuncAvg || c.Fn == proto.LegacyFuncMin || c.Fn == proto.LegacyFuncMax ||
+			if c.Agg && (c.Type == int16(proto.LegacyTypeBinary) || // BINARY partials: avg/min/max/spread/first_dst/last_dst/top/bottom, windowed sum
+				c.Fn == proto.LegacyFuncAvg || c.Fn == proto.LegacyFuncMin || c.Fn == proto.LegacyFuncMax ||
 				c.Fn == proto.LegacyFuncLastRow || c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst ||
 				c.Fn == proto.LegacyFuncTop || c.Fn == proto.LegacyFuncBottom || c.Fn == proto.LegacyFuncSpread) {
 				c.Raw = true
@@ -728,6 +762,119 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			if cols[i].Agg && (cols[i].Fn == proto.LegacyFuncTop || cols[i].Fn == proto.LegacyFuncBottom) {
 				tbIdx = i
 			}
+		}
+		if win != nil {
+			// tscMergeSubqueryRes for a windowed fan-out: each vgroup returns
+			// one partial row per window. The client groups the leg rows by
+			// window start ts, merges each group through the same per-function
+			// partial accumulators as the simpleAgg fan-out, and emits the
+			// windows in ascending ts order (the LIMIT cut applies after the
+			// merge, matching the CLI window sequence). The tbname form takes
+			// the child table of the extreme first/last partial.
+			var aggIdxs []int
+			for i := range decodeCols {
+				c := &decodeCols[i]
+				if c.ColID >= 0 && c.Agg && c.Fn != proto.LegacyFuncTs {
+					aggIdxs = append(aggIdxs, i)
+				}
+			}
+			winTbIdx := -1
+			for i := range decodeCols {
+				if decodeCols[i].ColID < 0 {
+					winTbIdx = i
+					break
+				}
+			}
+			winSrcIdx := -1
+			for _, i := range aggIdxs {
+				if decodeCols[i].Fn == proto.LegacyFuncFirstDst || decodeCols[i].Fn == proto.LegacyFuncLastDst {
+					winSrcIdx = i
+					break
+				}
+			}
+			type swGroup struct {
+				accs []legacy2xAggAcc
+				tb   any
+				bt   int64
+				bset bool
+			}
+			groups := map[int64]*swGroup{}
+			var tss []int64
+			fetches := 0
+			for _, s := range subs {
+				for {
+					rsp, err := c.conn.FetchLegacy(ctx, s.vgroup, s.qhandle, false)
+					if err != nil {
+						return nil, err
+					}
+					fetches++
+					rows, _, err := proto.DecodeLegacyProjectionRows(rsp, partCols)
+					if err != nil {
+						return nil, err
+					}
+					for _, row := range rows {
+						ts, ok := row[0].(int64)
+						if !ok {
+							return nil, fmt.Errorf("td: window row has a %T ts cell: %w", row[0], Err2xWireFormat)
+						}
+						g := groups[ts]
+						if g == nil {
+							g = &swGroup{accs: make([]legacy2xAggAcc, len(decodeCols))}
+							for _, i := range aggIdxs {
+								g.accs[i].col = decodeCols[i]
+							}
+							groups[ts] = g
+							tss = append(tss, ts)
+						}
+						for _, i := range aggIdxs {
+							if err := g.accs[i].add(row[i]); err != nil {
+								return nil, err
+							}
+						}
+						if winTbIdx >= 0 && winSrcIdx >= 0 {
+							b, err := partialBytes(row[winSrcIdx])
+							if err != nil {
+								return nil, err
+							}
+							n := int(decodeCols[winSrcIdx].ColBytes)
+							if len(b) >= n+16 && b[n] == ',' {
+								pt := int64(binary.LittleEndian.Uint64(b[n+8:]))
+								better := !g.bset ||
+									(decodeCols[winSrcIdx].Fn == proto.LegacyFuncFirstDst && pt < g.bt) ||
+									(decodeCols[winSrcIdx].Fn == proto.LegacyFuncLastDst && pt > g.bt)
+								if better {
+									g.tb, g.bt, g.bset = row[winTbIdx], pt, true
+								}
+							}
+						}
+					}
+					if rsp.Completed != 0 {
+						break
+					}
+				}
+			}
+			sort.Slice(tss, func(i, j int) bool { return tss[i] < tss[j] })
+			if stmt.LimitSet && int64(len(tss)) > stmt.Limit {
+				tss = tss[:stmt.Limit]
+			}
+			wbuf := make([]proto.LegacyTableRow, 0, len(tss))
+			for _, ts := range tss {
+				g := groups[ts]
+				r := make(proto.LegacyTableRow, len(decodeCols))
+				r[0] = ts
+				if winTbIdx >= 0 {
+					r[winTbIdx] = g.tb
+				}
+				for _, i := range aggIdxs {
+					r[i] = g.accs[i].finish()
+				}
+				wbuf = append(wbuf, r)
+			}
+			return &Rows2x{
+				conn: c.conn, cols: decodeCols, fields: fields,
+				precision: types.Precision(meta.Precision),
+				buf:       wbuf, row: -1, done: true, fetch: fetches,
+			}, nil
 		}
 		var accs []legacy2xAggAcc
 		var tbPairs []legacy2xTopPair
@@ -884,8 +1031,28 @@ type legacy2xAggAcc struct {
 func (ac *legacy2xAggAcc) add(v any) error {
 	lo := binary.LittleEndian
 	switch ac.col.Fn {
-	case 0, 1: // COUNT, SUM: additive numeric partials
+	case 0: // COUNT: additive numeric partial
 		legacy2xAccum(&ac.num, v)
+	case 1: // SUM: numeric in the simpleAgg fan-out, an SSumInfo partial on a window plan
+		if ac.col.Type != int16(proto.LegacyTypeBinary) {
+			legacy2xAccum(&ac.num, v)
+			break
+		}
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		if err != nil || len(b) < 9 {
+			return fmt.Errorf("td: sum partial is %d bytes: %w", len(b), Err2xWireFormat)
+		}
+		if b[8] == 0 {
+			return nil
+		}
+		if ac.col.ColType == int16(proto.LegacyTypeFloat) || ac.col.ColType == int16(proto.LegacyTypeDouble) {
+			legacy2xAccum(&ac.num, math.Float64frombits(binary.LittleEndian.Uint64(b)))
+		} else {
+			legacy2xAccum(&ac.num, int64(binary.LittleEndian.Uint64(b)))
+		}
 	case 2: // AVG: SAvgInfo partial
 		if v == nil {
 			return nil
@@ -1415,6 +1582,9 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			}
 			if operand.Type == proto.LegacyTypeFloat || operand.Type == proto.LegacyTypeDouble {
 				res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
+			}
+			if stable && (stmt.IntervalSet || stmt.SessionGap != "") {
+				res, resBytes = int16(proto.LegacyTypeBinary), 16 // SSumInfo window partial
 			}
 			name = "sum(" + a.Col + ")"
 		case "stddev":

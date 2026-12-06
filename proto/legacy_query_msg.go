@@ -237,6 +237,10 @@ const (
 	legacyOpOrder             = 25 // OP_Order, the fan-out per-vnode presort for the client merge
 	legacyOpTimeWindow        = 11 // OP_TimeWindow, the single operator of an INTERVAL plan
 	legacyOpSessionWindow     = 12 // OP_SessionWindow, the single operator of a SESSION plan
+	// legacyOpStableTimeWindow is OP_MultiTableTimeInterval, the single
+	// operator of a stable INTERVAL fan-out leg (captured sw/00).
+	legacyOpStableTimeWindow = 15
+	legacyFuncTagDummy       = 18 // TSDB_FUNC_TAG_DUMMY: tbname inside a window plan
 	// legacyDataSetFlag is 2.x's DATA_SET_FLAG (sizeof ','): the vnode writes
 	// it beside an aggregate partial result to mark the value as set
 	// (non-NULL). Observed live in the stable fan-out interResult regions of
@@ -290,7 +294,15 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// pseudo-column (super-table scans only); tableCols is the read set.
 	exprs := in.Cols
 	if in.IncludeTbname {
-		exprs = append([]LegacyQueryCol{{ColID: -1, Type: int16(LegacyTypeBinary), Bytes: 195}}, in.Cols...)
+		tb := LegacyQueryCol{ColID: -1, Type: int16(LegacyTypeBinary), Bytes: 195}
+		if in.Window != nil && len(in.Cols) > 0 {
+			// addPrimaryTsColumnForTimeWindowQuery prepends the window ts
+			// expression after the tbname projection was added, so a window
+			// plan orders the expressions [ts, tbname, ...] (captured sw/16).
+			exprs = append([]LegacyQueryCol{in.Cols[0], tb}, in.Cols[1:]...)
+		} else {
+			exprs = append([]LegacyQueryCol{tb}, in.Cols...)
+		}
 	}
 	hasTagExpr := false
 	for _, c := range in.Cols {
@@ -444,6 +456,11 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if opOrder {
 		qType |= legacyQueryTypeStableSub // tscCreateSTableSubquery's type mark
 	}
+	if in.Window != nil && in.StableScan && in.IncludeTbname {
+		// The sw/16 capture keeps PROJECTION_QUERY when the window plan
+		// projects tbname alongside the aggregates.
+		qType |= 0x40
+	}
 	binary.BigEndian.PutUint32(b[165:], qType)
 	binary.BigEndian.PutUint16(b[169:], uint16(len(exprs))) // numOfOutput
 	// fillType@171 fillVal@173 secondStageOutput@181: zero (TSDB_FILL_NONE).
@@ -477,11 +494,17 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		o := offExpr + i*legacyExprBlockLen
 		// aliasName@0..64 and token@65..129 stay zero (the client leaves the
 		// calloc'ed SSqlExpr untouched except for the fields below).
-		if c.ColID < 0 { // tbname pseudo-column: TSDB_FUNC_TAGPRJ over a VARSTR
+		if c.ColID < 0 { // tbname pseudo-column
 			be16(o+130, -1) // SColIndex.colId: -1 selects tbname
 			be16(o+132, -1) // SColIndex.colIndex
 			be16(o+134, 1)  // SColIndex.flag marks the pseudo-column
-			binary.BigEndian.PutUint16(b[o+664:], legacyFuncTagPrj)
+			tbFn := uint16(legacyFuncTagPrj)
+			if in.Window != nil {
+				// A window plan carries tbname as TSDB_FUNC_TAG_DUMMY
+				// (captured sw/16).
+				tbFn = legacyFuncTagDummy
+			}
+			binary.BigEndian.PutUint16(b[o+664:], tbFn)
 		} else if c.Tag { // real tag column: TAGPRJ with the TSDB_COL_TAG flag
 			be16(o+130, c.ColID)
 			for ti, t := range in.TagCols {
@@ -661,13 +684,19 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		op = uint32(legacyOpTimeWindow)
 		if in.Window.SessionGap > 0 {
 			op = uint32(legacyOpSessionWindow)
+		} else if in.StableScan {
+			// createMultiTableTimeIntervalOperator: the fan-out leg of an
+			// INTERVAL plan over a super table (captured sw/00).
+			op = legacyOpStableTimeWindow
 		}
 	}
 	binary.BigEndian.PutUint32(b[offOperator:], op)
 	if opOrder {
 		binary.BigEndian.PutUint32(b[offOperator+4:], legacyOpOrder) // OP_Order
 	}
-	if in.Window == nil && (in.Limit > 0 || in.Offset > 0) {
+	// A window plan has no OP_Project, so OP_Limit lands in the second slot
+	// (captured sw/12: [OP_MultiTableTimeInterval, OP_Limit]).
+	if in.Limit > 0 || in.Offset > 0 {
 		binary.BigEndian.PutUint32(b[offOperator+4*numOps-4:], legacyOpLimit) // OP_Limit
 	}
 
