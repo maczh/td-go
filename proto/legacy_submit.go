@@ -10,23 +10,23 @@ import (
 // taosmsg.h and the client writers tscProcessTableMetaRsp,
 // tscMergeTableDataBlocks and trimDataBlock (raw SMemRow payload).
 const (
-	legacyFQDNLen          = 128
-	legacyMaxReplica       = 5
-	legacyEpLen            = legacyFQDNLen + 2 // SEpAddrMsg: fqdn + port(u16)
-	legacyVgroupMsgLen     = 1 + 4 + 1 + legacyMaxReplica*legacyEpLen
-	legacyTableMetaFixed   = 1165 // STableMetaMsg through suid, before schema[]
-	legacyTableInfoMsgLen  = 1 + legacyDBLen + 2
-	legacySubmitBlkHdrLen  = 8 + 4 + 4 + 4 + 4 + 4 + 2
-	legacySubmitMsgHdrLen  = 4 + 4 + 1 + 4 + 4 // SMsgHead + extend + length + numOfBlocks
-	legacySubmitDescLen    = 4                 // SMsgDesc: numOfVnodes
-	legacyDataDataRowHdr   = 4                 // SDataRow: len(u16) + version(i16)
+	legacyFQDNLen         = 128
+	legacyMaxReplica      = 5
+	legacyEpLen           = legacyFQDNLen + 2 // SEpAddrMsg: fqdn + port(u16)
+	legacyVgroupMsgLen    = 1 + 4 + 1 + legacyMaxReplica*legacyEpLen
+	legacyTableMetaFixed  = 1165 // STableMetaMsg through suid, before schema[]
+	legacyTableInfoMsgLen = 1 + legacyDBLen + 2
+	legacySubmitBlkHdrLen = 8 + 4 + 4 + 4 + 4 + 4 + 2
+	legacySubmitMsgHdrLen = 4 + 4 + 1 + 4 + 4 // SMsgHead + extend + length + numOfBlocks
+	legacySubmitDescLen   = 4                 // SMsgDesc: numOfVnodes
+	legacyDataDataRowHdr  = 4                 // SDataRow: len(u16) + version(i16)
 )
 
 // table types of STableMetaMsg.tableType (tsdb.h).
 const (
-	LegacyTableNormal   uint8 = 1
-	LegacyTableChild    uint8 = 2
-	LegacyTableSuper    uint8 = 3
+	LegacyTableNormal uint8 = 1
+	LegacyTableChild  uint8 = 2
+	LegacyTableSuper  uint8 = 3
 )
 
 // LegacyEp is one vnode replica endpoint from SVgroupMsg.
@@ -137,7 +137,7 @@ func legacyTKey(ts int64) uint64 {
 	} else {
 		k = uint64(ts)
 	}
-	return k & filter | (k & negFlag)
+	return k&filter | (k & negFlag)
 }
 
 // EncodeLegacyMemRow serializes one raw SMemRow (type byte 0 + SDataRow) for

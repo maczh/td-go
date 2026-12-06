@@ -8,27 +8,53 @@ CGO，也不复用 3.x native frame；适用于需要 REST SQL 的 2.x 部署。
 
 ### TDengine 2.x compatibility
 
-Version negotiation now recognises TDengine 2.x explicitly (`Version.IsV2` and
-`AtLeast33`). 2.x uses the legacy native frame seal and is accepted by the
-version parser/handshake capability layer. Full 2.x native DDL/DML/query
-coverage still requires porting the pre-3.x message layouts; the current
-end-to-end native SQL guarantee remains TDengine 3.3+.
+Version negotiation recognises TDengine 2.x explicitly (`Version.IsV2` and
+`AtLeast33`). 2.x uses the legacy native frame seal. The 2.x native message
+layer is now fully ported and validated against a live 2.6.0.12 server
+(the detail is in "TDengine 2.6 native 复刻" below); the end-to-end native SQL
+guarantee for arbitrary SQL remains TDengine 3.3+, with 2.x limited to the
+statement subset the ported messages support.
 
-The packed 2.x `SRpcHead` is now available as `proto.LegacyRPCHeader`, with
-byte-level encode/decode tests. This is the first message-layer building block
-for the remaining 2.x CONNECT, QUERY/RETRIEVE and SUBMIT ports.
-The fixed-layout `SConnectMsg` payload is also available as
+The packed 2.x `SRpcHead` is available as `proto.LegacyRPCHeader`, with
+byte-level encode/decode tests.
+The fixed-layout `SConnectMsg` payload is available as
 `proto.LegacyConnectReq`, including network-order PID encoding and bounded
 fixed-string decoding.
-`proto.LegacyConn` now provides context-aware sequential TCP frame exchange
-for this old RPC protocol; a local fake-server test covers request/response
+`proto.LegacyConn` provides context-aware sequential TCP frame exchange
+for this old RPC protocol, with the SRPC MD5 digest authentication the real
+server requires; a local fake-server test covers request/response
 lengths, message type pairing, and body transfer.
 The fixed `SRetrieveTableMsg` and `SRetrieveTableRsp` prefixes are available as
 `LegacyRetrieveReq`/`LegacyRetrieveRsp`, preserving raw result data for the
-next row/block decoder stage.
-The 2.x request/response IDs for CONNECT, QUERY, FETCH and SUBMIT are exposed
-as legacy message constants, and `LegacyConn.Do` now rejects mismatched
+row/block decoder.
+The 2.x request/response IDs for CONNECT, QUERY, FETCH, SUBMIT and HEARTBEAT are exposed
+as legacy message constants, and `LegacyConn.Do` rejects mismatched
 response types before handing data to a decoder.
+
+## TDengine 2.6 native 复刻（已完成，2026-12-06）
+
+参照 `~/Work/go/src/github.com/taosdata/TDengine/src/client`（ver-2.6.0.12，tsc* 源码）
+复刻的 2.x native 协议栈，`CGO_ENABLED=0`，全部经本机 docker 容器
+`td-go-td260`（tdengine/tdengine:2.6.0.12，宿主 6330→6030）实测：
+
+| 消息 | Go 落点 | 验收 |
+|---|---|---|
+| SRpcHead + MD5 摘要认证 | `proto/legacy_rpc.go`、`legacy_conn.go` | 真实 taosd 握手、`-race` 通过 |
+| CONNECT(43/44) | `proto/legacy_connect.go` | 实服 acctID/版本正确返回 |
+| CREATE/DROP/USE DB、CREATE/DROP/ALTER TABLE、TABLE_META、SHOW/RETRIEVE | `proto/legacy_ddl.go`、`legacy_show.go` | `scripts/td260ddl/` 全步骤 |
+| SUBMIT(1) SMemRow/块编码（含 NULL、BINARY、自动建子表 KV/TagData） | `proto/legacy_submit.go` | `scripts/td260insert/` 写后读回一致 |
+| QUERY(3/4) SQueryTableMsg 规划器 | `proto/legacy_query_msg.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B 两组独立金样） |
+| FETCH(5/6) SRetrieveTableRsp 结果块（LE 列存、VARSTR/NChar、NULL 哨兵、STableIdInfo 续扫键） | `proto/legacy_query.go`、`legacy_query_msg.go` | 实服多块、空值、BINARY、边界窗全部读回正确 |
+| HEARTBEAT(103/104) | `proto/legacy_heartbeat.go` | 会话保活、HB 后继续出数 |
+| 公开 API | `td.Client2x`（`td/legacy2x.go`）：Open2x/Ping/Use/Exec/Query+Rows2x、CreateTable | `scripts/td260api/` 全步骤通过 |
+
+当前 2.x native 覆盖面（子集，超出即返回 `td.Err2xOutsideSubset` 而非误执行）：
+单表直接列/`*` 投影 SELECT（时间窗、`ORDER BY ts [DESC]`、`LIMIT`/`OFFSET`——2.6 语法要求
+`OFFSET` 必须与 `LIMIT` 同现，编码器对孤立 `OFFSET` 直接拒绝；DESC
+按 C client 交换窗口且算子链追加 `OP_Limit`）、`INSERT ... VALUES`（含
+`USING stable TAGS(...)` 自动建子表、`now`）、库表 DDL（`CREATE/DROP DATABASE`、
+`DROP TABLE`，建表走结构化 `CreateTable`）。超级表聚合/多 vnode 合并、tag 过滤、
+`INTERVAL/SESSION/STATE_WINDOW`、LZ4 压缩响应与服务端 `free` 提前释放尚未移植。
 ## 目标与约束
 
 用户最新要求覆盖本机 TDengine client 源码：参考

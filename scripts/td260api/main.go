@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/maczh/td-go/v2/proto"
@@ -18,6 +19,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:6330", "taosd rpc address")
 	user := flag.String("user", "root", "user")
 	pass := flag.String("pass", "taosdata", "password")
+	bulk := flag.Bool("bulk", false, "also run the 10k-row multi-block fetch case")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -118,6 +120,52 @@ func main() {
 		fail("drop child", err)
 	}
 	fmt.Println("STABLE AUTO-CREATE INSERT OK")
+
+	if *bulk {
+		bulkName := fmt.Sprintf("bulk%d", time.Now().UnixNano()%100000)
+		if err := c.CreateTable(ctx, bulkName, cols); err != nil {
+			fail("bulk create", err)
+		}
+		const total = 10000
+		for start := 0; start < total; start += 500 {
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "insert into %s values", bulkName)
+			for i := start; i < start+500; i++ {
+				fmt.Fprintf(&sb, " (%d, %d, 'r%d')", base+int64(i), i%1000, i)
+			}
+			if n, err := c.Exec(ctx, sb.String()); err != nil {
+				fail("bulk insert", err)
+			} else if n != 500 {
+				fail("bulk count", fmt.Errorf("affected %d, want 500", n))
+			}
+		}
+		brows, err := c.Query(ctx, "select * from "+bulkName)
+		if err != nil {
+			fail("bulk query", err)
+		}
+		got, bad := 0, 0
+		for brows.Next(ctx) {
+			v := brows.Values()
+			if v[1] != int32(got%1000) || v[2] != fmt.Sprintf("r%d", got) {
+				bad++
+			}
+			got++
+		}
+		if err := brows.Err(); err != nil {
+			fail("bulk iterate", err)
+		}
+		fetches := brows.Fetches()
+		brows.Close()
+		fmt.Printf("BULK FETCHES: %d result blocks for %d rows\n", fetches, total)
+		if got != total || bad != 0 {
+			fail("bulk verify", fmt.Errorf("got %d rows (%d mismatched), want %d", got, bad, total))
+		}
+		if _, err := c.Exec(ctx, "drop table "+bulkName); err != nil {
+			fail("bulk drop", err)
+		}
+		fmt.Printf("BULK MULTI-BLOCK FETCH OK (%d rows)\n", total)
+	}
+
 	fmt.Println("ALL 2.x PUBLIC API STEPS PASSED")
 }
 

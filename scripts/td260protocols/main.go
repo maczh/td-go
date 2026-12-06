@@ -114,7 +114,15 @@ func main() {
 	if err != nil {
 		fmt.Printf("WS session -> %s FAILED as expected: %v\n", ws26, err)
 	} else {
-		fmt.Printf("WS session -> %s UNEXPECTEDLY OK\n", ws26)
+		fmt.Printf("WS session -> %s handshake OK, probing SQL\n", ws26)
+		res, qerr := c.Query(ctx, "select server_version()")
+		if qerr != nil {
+			fmt.Printf("WS SQL on 2.6 FAILED: %v\n", qerr)
+		} else {
+			blk, done, nerr := res.NextBlock(ctx)
+			fmt.Printf("WS SQL on 2.6: done=%v block=%d bytes err=%v\n", done, len(blk), nerr)
+			res.Close()
+		}
 		c.Close()
 	}
 

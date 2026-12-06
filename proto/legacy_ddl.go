@@ -111,7 +111,7 @@ func EncodeLegacyCreateDB(r LegacyCreateDBReq) ([]byte, error) {
 	b[95] = byte(legacyI8(r.Update))
 	b[96] = byte(legacyI8(r.CacheLastRow))
 	b[97] = 0                                      // dbType TSDB_DB_TYPE_DEFAULT
-		binary.BigEndian.PutUint16(b[98:], ^uint16(0)) // partitions unset (-1)
+	binary.BigEndian.PutUint16(b[98:], ^uint16(0)) // partitions unset (-1)
 	// b[100:105] reserve stays zero
 	return b, nil
 }
@@ -231,13 +231,13 @@ func EncodeLegacyDropTable(table string, isSuper, ignoreNotExists bool) ([]byte,
 // SAlterTableMsg.type values, the TSDB_ALTER_TABLE_* defines in taosmsg.h at
 // ver-2.6.0.12.
 const (
-	LegacyAlterAddTag      uint16 = 1
-	LegacyAlterDropTag     uint16 = 2
-	LegacyAlterChangeTag   uint16 = 3
-	LegacyAlterUpdateTag   uint16 = 4
-	LegacyAlterAddColumn   uint16 = 5
-	LegacyAlterDropColumn  uint16 = 6
-	LegacyAlterChangeCol   uint16 = 7
+	LegacyAlterAddTag       uint16 = 1
+	LegacyAlterDropTag      uint16 = 2
+	LegacyAlterChangeTag    uint16 = 3
+	LegacyAlterUpdateTag    uint16 = 4
+	LegacyAlterAddColumn    uint16 = 5
+	LegacyAlterDropColumn   uint16 = 6
+	LegacyAlterChangeCol    uint16 = 7
 	LegacyAlterModifyTagCol uint16 = 8
 )
 

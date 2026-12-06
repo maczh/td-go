@@ -101,6 +101,10 @@ func main() {
 			sql += fmt.Sprintf(" limit %d", *limF)
 		}
 		if *offF != 0 {
+			// 2.x grammar: OFFSET is only legal together with LIMIT.
+			if *limF == 0 {
+				fail("args", fmt.Errorf("-offset requires -limit"))
+			}
 			sql += fmt.Sprintf(" offset %d", *offF)
 		}
 	}

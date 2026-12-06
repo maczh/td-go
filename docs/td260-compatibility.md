@@ -8,25 +8,29 @@
 | 协议 | 2.6 结果 | 证据 |
 |---|---|---|
 | native（驱动 3.x 帧 `proto.DialConfig`） | ❌ 发帧后服务端直接 EOF 关闭 | 同一代码对 3.3.6.0 握手成功（acctID=1），证明测试有效 |
-| native（驱动 2.x legacy 栈 `proto.DialLegacy`+SRpcHead） | ❌ CONNECT 后响应头读取 EOF | proto/ 的 legacy 栈尚未对齐真实 2.x 服务端（缺 SRPC 认证摘要等，目前只有 mock 测试） |
-| WebSocket（驱动 adapter 会话） | ❌ 404，2.6 adapter 无 WS 端点 | `websocket: bad handshake (http 404 Not Found)` |
-| REST（`POST /rest/sql`） | ✅ 唯一可用通道 | `server_version()=2.6.0.12` |
+| native（驱动 2.x 栈 `td.Client2x` / `proto.LegacyConn`） | ✅ 全链路可用 | CONNECT/心跳/DDL/INSERT/SELECT 已在 2.6.0.12 实服逐项通过（`scripts/td260api/`，2026-12-06） |
+| WebSocket（驱动 adapter 会话） | ❌ 握手能过、SQL 无响应 | `/rest/ws` 完成 upgrade 与 connect（2.x 时代自有 WS 桩协议），随后 `fetch_raw_block` 不回复，读超时；对本驱动的 3.x WS 协议不可用 |
+| REST（`POST /rest/sql`） | ✅ 可用 | `server_version()=2.6.0.12` |
 
-补充事实：运行时枚举确认 2.6 adapter 只有 `/rest/sql` 与 `/rest/sqlt` 两个端点，
-`/rest/ws` 是空壳前缀（307→404），无 influxdb/opentsdb/telegraf/prometheus schemaless
+补充事实：运行时枚举确认 2.6 adapter 的 REST 端点只有 `/rest/sql` 与 `/rest/sqlt`；
+`/rest/ws` 是 2.x 自有 WS 桩协议（upgrade/connect 应答，但驱动 3.x 协议的
+`fetch_raw_block` 无响应直至超时）；无 influxdb/opentsdb/telegraf/prometheus schemaless
 端点；2.6 仓库不包含 adapter 源码（2.x 时代 adapter 未随主仓库开源）。
 
 驱动代码里与 2.x 相关的三处实现状态：
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
-- `proto/legacy_*.go`：SRpcHead 帧、legacy CONNECT/QUERY/FETCH 编解码**可用但未通过真实服务端验证**
-- `td/legacy_session.go`：legacy 会话封装**无公开 API 调用方**（仅测试引用）
+- `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
+  TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
+  金样字节级对齐并经真实服务端验证**
+- `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
+  `scripts/td260api/` 实服验收
 
 ## 结论一句话
 
-**TDengine 2.6 与本驱动不可连接**：2.6 的 taosadapter 没有 WebSocket 服务端（只有
-REST），驱动唯一的 SQL 通道走 WS 升级，升级请求被 404 拒绝；纯 native 路径
-（`Open` 空 Endpoints）对 2.6 的 3.x 帧被服务端拒收，2.x legacy 栈则尚未对齐真实
-服务端。2.6 时代的客户端生态走 RESTful（`/rest/sql`）或容器内 libtaos。
+**TDengine 2.6 可经由本驱动 2.x native 栈（`td.Client2x`）或 REST 通道连接**：native 路径
+按 SRpcHead + MD5 摘要直连 taosd:6030，实测覆盖 CONNECT、心跳保活、库表 DDL、INSERT（含
+`USING ... TAGS` 自动建子表）与单表投影 SELECT（时间窗、ORDER BY ts、LIMIT/OFFSET）；
+2.6 的 taosadapter 仅有 2.x 自有 WS 桩（握手可过、查询不响应），3.x 帧也不被 2.6 taosd 接受。
 
 ## 部署
 
@@ -44,8 +48,8 @@ docker run -d --name td-go-td260 --hostname td260 \
 | REST `POST /rest/sql`（basic auth root/taosdata） | ✅ `server_version()=2.6.0.12` |
 | native TCP 6030（宿主 6330） | ✅ 端口可达 |
 | 容器内 `taos` CLI（libtaos native） | ✅ DDL/DML/查询全部正常 |
-| 驱动 WS（3.x 协议） | ❌ 404，无 WebSocket 端点 |
-| 驱动 native | ❌ 无法独立建立（依赖 WS 会话取版本） |
+| 驱动 WS（3.x 协议） | ❌ upgrade/connect 可过，SQL 请求无响应（读超时） |
+| 驱动 native（`td.Client2x`） | ✅ CONNECT/心跳/DDL/写入/查询全通过 |
 
 ## 2.6 与 3.x 的 SQL 差异（REST 实测）
 
@@ -86,7 +90,7 @@ docker run -d --name td-go-td260 --hostname td260 \
 - `stddev` / `spread` / `diff` / `elapsed` / `twa` / `csum` / `mavg` 正常
 - `TOP` 与 `BOTTOM` 不能在同一个 select 里混用（"functions or others can not be mixed up"）
 - **基础 JOIN（等值 ts 条件）与简单子查询可用**（`select * from (select ...)` 返回正常）
-- LIMIT / OFFSET 正常
+- LIMIT / OFFSET 正常；**`OFFSET` 必须与 `LIMIT` 同现**（裸 `offset N` 直接语法错误 534）
 
 ### DDL 补充
 
@@ -102,5 +106,12 @@ docker run -d --name td-go-td260 --hostname td260 \
 
 - REST 全量走查：`scripts/td260rest_probe.py`（round 1 全貌）→ `scripts/td260r2_probe.py`（差异项定语法）→ `scripts/td260r3_probe.py`（批量插入/JOIN/子查询/索引/剩余函数）
 - 三协议连接测试（含 3.3 阳性对照）：`go run ./scripts/td260protocols/`
-- 驱动侧 WS 尝试：`go run ./scripts/td260probe/`（记录 WS 404 证据）
+- 2.x native 分步实测：`go run ./scripts/td260ddl/`（建库/建表/SHOW/删表删库）→
+  `go run ./scripts/td260insert/`（SUBMIT，含自动建子表）→
+  `go run ./scripts/td260query/ -table tdgo_ins.t1 -cols 0,2 [-desc] [-limit N] [-offset N]`
+  （QUERY/FETCH 投影与空值/BINARY）→ `go run ./scripts/td260hb/`（心跳保活）→
+  `go run ./scripts/td260api/ -bulk`（公开 API 全步骤，含 `USING ... TAGS` 与
+  10000 行跨 4 个结果块的 FETCH 流式读回）→ `go run ./scripts/td260meta/`（子表 TABLE_META 线格式）
+- 驱动侧 WS 尝试：`go run ./scripts/td260probe/`（3.x 默认路径 `/ws` 直接 404；
+  `/rest/ws` 桩握手行为见上方连接矩阵，由 `td260protocols` 覆盖）
 - 容器清理：`docker rm -f td-go-td260`

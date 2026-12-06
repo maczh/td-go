@@ -131,3 +131,29 @@ func TestDecodeLegacyQueryRspGolden(t *testing.T) {
 		t.Fatalf("qhandle = %d", rsp.QHandle)
 	}
 }
+
+// TestEncodeLegacyQueryOffsetRequiresLimit pins the 2.x grammar rule: the C
+// SQLparser rejects OFFSET without LIMIT (error 534), so the encoder must
+// refuse to build an OP_Limit the server can never have produced.
+func TestEncodeLegacyQueryOffsetRequiresLimit(t *testing.T) {
+	_, err := EncodeLegacyQuery(LegacyQueryInput{
+		VGroupId: 35, UID: 1, TID: 1,
+		Cols:   []LegacyQueryCol{{ColID: 0, Type: 9, Bytes: 8}},
+		SQL:    "select ts from tdgo_ins.t1 offset 2",
+		Order:  1,
+		Offset: 2,
+	})
+	if err == nil {
+		t.Fatal("offset without limit encoded")
+	}
+	if _, err := EncodeLegacyQuery(LegacyQueryInput{
+		VGroupId: 35, UID: 1, TID: 1,
+		Cols:   []LegacyQueryCol{{ColID: 0, Type: 9, Bytes: 8}},
+		SQL:    "select ts from tdgo_ins.t1 limit 2 offset 2",
+		Order:  1,
+		Limit:  2,
+		Offset: 2,
+	}); err != nil {
+		t.Fatalf("limit with offset rejected: %v", err)
+	}
+}

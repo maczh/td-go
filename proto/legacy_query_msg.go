@@ -69,6 +69,11 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if limit == 0 {
 		limit = -1
 	}
+	// 2.x's SQL grammar rejects OFFSET without LIMIT (syntax error 534), so the
+	// C planner can never build an OP_Limit with an unset limit.
+	if in.Offset > 0 && in.Limit <= 0 {
+		return nil, fmt.Errorf("proto: legacy query offset requires a limit")
+	}
 	// createExecOperatorPlan for a plain projection: OP_Project, plus OP_Limit
 	// when a limit/offset is set.
 	numOps := 1

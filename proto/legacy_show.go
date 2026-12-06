@@ -7,8 +7,8 @@ import (
 
 // TDengine 2.6.0.12 CM_SHOW(91) messages, from taosmsg.h ver-2.6.0.12.
 const (
-	legacyShowMsgFixedLen = 48  // sizeof(SShowMsg): extend(1) type(1) db(44) payloadLen(2)
-	legacyShowRspMetaLen  = 9   // extend(1) + qhandle(8) before STableMetaMsg
+	legacyShowMsgFixedLen = 48   // sizeof(SShowMsg): extend(1) type(1) db(44) payloadLen(2)
+	legacyShowRspMetaLen  = 9    // extend(1) + qhandle(8) before STableMetaMsg
 	legacyMetaMsgFixedLen = 1165 // fixed STableMetaMsg before schema[]: through sTableName(237)+suid(8)
 )
 

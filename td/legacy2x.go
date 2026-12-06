@@ -453,9 +453,15 @@ type Rows2x struct {
 	buf    []proto.LegacyTableRow
 	row    int
 	done   bool
+	fetch  int
 	err    error
 	closed bool
 }
+
+// Fetches is the number of FETCH requests issued so far. A result that spanned
+// more server-side blocks than the initial query response carried shows up as
+// a count above zero; it exists so callers can observe the block streaming.
+func (r *Rows2x) Fetches() int { return r.fetch }
 
 // Fields are the projected columns, ts first.
 func (r *Rows2x) Fields() []Field { return r.fields }
@@ -481,6 +487,7 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 			r.err = err
 			return false
 		}
+		r.fetch++
 		rows, _, err := proto.DecodeLegacyProjectionRows(rsp, r.cols)
 		if err != nil {
 			r.err = err
