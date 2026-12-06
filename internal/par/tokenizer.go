@@ -82,20 +82,15 @@ func keywordCode(word []byte) Token {
 // The input is treated as a C string: a NUL ends it, so text after one is never reached, exactly as
 // the C's loops stop at it.
 func GetToken(z []byte) (tok Token, n int) {
-	if len(z) == 0 {
-		return tokNkIllegal, 0
-	}
-	if at := indexOfNUL(z); at >= 0 {
-		z = z[:at]
-	}
-	if len(z) == 0 {
+	if len(z) == 0 || z[0] == 0 {
 		return tokNkIllegal, 0
 	}
 
 	// at reads the byte at i, or 0 past the end, which is what the NUL terminator gives the C at every
-	// one of these lookahead sites.
+	// one of these lookahead sites. The NUL check lives here rather than in a pre-pass truncation: an
+	// upfront indexOfNUL on every call made scanning a multi-hundred-KiB INSERT quadratic.
 	at := func(i int) byte {
-		if i < 0 || i >= len(z) {
+		if i < 0 || i >= len(z) || z[i] == 0 {
 			return 0
 		}
 		return z[i]
@@ -416,13 +411,4 @@ func eqFold(got []byte, want string) bool {
 		}
 	}
 	return true
-}
-
-func indexOfNUL(b []byte) int {
-	for i, c := range b {
-		if c == 0 {
-			return i
-		}
-	}
-	return -1
 }
