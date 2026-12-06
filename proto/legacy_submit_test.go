@@ -151,7 +151,7 @@ func TestLegacyKVRowWireLayout(t *testing.T) {
 	if off := binary.LittleEndian.Uint16(row[10:]); off != 4 {
 		t.Fatalf("second offset = %d", off)
 	}
-	if v := binary.LittleEndian.Uint32(row[4+8+4+2:]); v != 42 {
+	if v := binary.LittleEndian.Uint32(row[4+8+4:]); v != 42 {
 		t.Fatalf("group_id = %d", v)
 	}
 }
