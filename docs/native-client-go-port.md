@@ -47,7 +47,9 @@ response types before handing data to a decoder.
 1 组子表 LIMIT+OFFSET 金样（双值原样透传、算子链 [7,9]）；2 组超级表 LIMIT+OFFSET 顺腿金样
 （首腿 limit/offset 原样、次腿剩余 limit）；3 组 tbname 有序金样
 （ASC+LIMIT / ASC 无 LIMIT / DESC+LIMIT：与无序 tbname 报文仅差算子数组、0x04 位与 limit）；3 组超级表 LIMIT-only 顺腿金样
-（limit 3 单腿、limit 7 双腿：vg6 limit=7、vg7 剩余 limit=3，queryType 0x52 无 0x04 位）；2 组 NCHAR tag 金样：tagCond='北京'/tag 前置投影） |
+（limit 3 单腿、limit 7 双腿：vg6 limit=7、vg7 剩余 limit=3，queryType 0x52 无 0x04 位）；
+5 组 tbname 顺腿金样（limit 3 单腿 / limit 7 双腿 / limit 4 offset 3 双腿：与普通投影顺腿报文
+仅差 tbname tag 侧表达式与 numOfTags 段）；2 组 NCHAR tag 金样：tagCond='北京'/tag 前置投影） |
 | TABLES_META(87/88) 批量元数据 + 超级表 vgroup 清单（LZ4 one-stage 压缩响应、native-LE contLen/rawLen） | `proto/legacy_multimeta.go` | 金样解码字节闭合（fan6：vgroups 6/7/8 @ td260c1:6030），实服 `scripts/td260fan/` 端到端通过 |
 | FETCH(5/6) SRetrieveTableRsp 结果块（LE 列存、VARSTR/NChar、NULL 哨兵、STableIdInfo 续扫键） | `proto/legacy_query.go`、`legacy_query_msg.go` | 实服多块、空值、BINARY、边界窗全部读回正确 |
 | HEARTBEAT(103/104) | `proto/legacy_heartbeat.go` | 会话保活、HB 后继续出数 |
@@ -71,9 +73,10 @@ k 路归并（Rows2x 合并模式：每 leg 一条 FETCH 队列、全局取最�
 tscBuildQueryMsg 金样复刻：C client 逐 vgroup 惰性发子查询（queryType 保持 0x52、无 0x04 位、
 算子链 [7,9]），每条只带剩余所需行数（limit=SQL limit−已收行数，金样 off2g：limit 7 时
 vg6 收 4 行后 vg7 的 limit 缩为 3），凑满即停；带 OFFSET 时首腿把 limit/offset 原样交给
-vnode（log 金样 limit 4 offset 3：vg6 腿 4/3、vg7 腿 3/0），后续腿 offset 归零只剩补行。
-无金样形态仍拒绝：tbname+LIMIT（顺腿金样只覆盖普通投影）、排序列不在投影、
-超级表聚合+ORDER BY/LIMIT）、
+vnode（log 金样 limit 4 offset 3：vg6 腿 4/3、vg7 腿 3/0），后续腿 offset 归零只剩补行；
+顺腿携带 tbname 伪列同形（tblog 5 组金样：报文与普通投影顺腿仅差 tbname tag 侧表达式与
+numOfTags 段）。无金样形态仍拒绝：排序列不在投影、超级表聚合+ORDER BY/LIMIT、
+顺腿+tag 投影/tagCond）、
 `INSERT ... VALUES`（含
 `USING stable TAGS(...)` 自动建子表、`now`）、库表 DDL（`CREATE/DROP DATABASE`、
 `DROP TABLE`，建表走结构化 `CreateTable`）、**列条件（colCond）下推**（
@@ -126,10 +129,10 @@ avg+min+max 混选、last_row 子表/fan-out(9.9/90/note=ab)与双
   （含 last_row+列过滤、last_row 混 count、top 非数值列、top/bottom 混选、top+ORDER BY）；
 `scripts/td260fan/`：在无序 fan-out 基线（9 行 3 fetch）外另含 5 组跨 vgroup 有序归并查询
 （ASC+LIMIT、DESC+LIMIT、DESC+LIMIT+OFFSET、无 LIMIT 全 9 行 ASC、时间窗+DESC+LIMIT）、
-单表 LIMIT+OFFSET（off10 透传）、2 组超级表 LIMIT-only 顺腿（limit 3 单腿 1 fetch、
-limit 7 双腿、limit 4 offset 3 双腿补行）与 3 组 tbname 有序归并（全 9 行 d1..d9、
-ASC+LIMIT 4 行、DESC+LIMIT 3 行 d9/d8/d7）共 13 组的 ts/tbname 序列与 taos CLI 基线
-逐行一致，另断言 2 组无金样形态（tbname+LIMIT、排序列不在投影）被拒。
+单表 LIMIT+OFFSET（off10 透传）、4 组超级表 LIMIT-only 顺腿（limit 3 单腿 1 fetch、
+limit 7 双腿、limit 2/4 offset 3 双腿补行）与 6 组 tbname（3 组有序归并 d1..d9/d1..d4/
+d9..d7 + 3 组顺腿 limit 3/limit 7/limit 4 offset 3）共 16 组的 ts/tbname 序列与 taos CLI
+基线逐行一致，另断言 1 组无金样形态（排序列不在投影）被拒。
 注意 2.6 的 tableType 枚举为 super=0/child=1/normal=2（taosdef.h），与 3.x 不同。
 ## 目标与约束
 

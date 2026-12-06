@@ -80,6 +80,35 @@ func TestEncodeLegacyQueryOrderGoldens(t *testing.T) {
 			Cols: []LegacyQueryCol{tsCol, curCol},
 			SQL:  "select ts, cur from tdgo_fan6.m6 limit 4 offset 3;",
 		}},
+		// Super-table LIMIT (with and without OFFSET) sequential legs
+		// carrying tbname: identical wire deltas to the plain-projection
+		// form (0x52, [OP_Project, OP_Limit], first-leg offset); tbname
+		// rides the tag-side expression and the numOfTags section.
+		{"testdata/legacy_q_tbname_limit3.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 1, StableScan: true, IncludeTbname: true, Limit: 3,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select tbname, ts, cur from tdgo_fan6.m6 limit 3;",
+		}},
+		{"testdata/legacy_q_tbname_limit7_vg6.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 1, StableScan: true, IncludeTbname: true, Limit: 7,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select tbname, ts, cur from tdgo_fan6.m6 limit 7;",
+		}},
+		{"testdata/legacy_q_tbname_limit7_vg7.bin", LegacyQueryInput{
+			VGroupId: 7, UID: m6UID, Order: 1, StableScan: true, IncludeTbname: true, Limit: 3,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select tbname, ts, cur from tdgo_fan6.m6 limit 7;",
+		}},
+		{"testdata/legacy_q_tbname_limitoffset_vg6.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 1, StableScan: true, IncludeTbname: true, Limit: 4, Offset: 3,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select tbname, ts, cur from tdgo_fan6.m6 limit 4 offset 3;",
+		}},
+		{"testdata/legacy_q_tbname_limitoffset_vg7.bin", LegacyQueryInput{
+			VGroupId: 7, UID: m6UID, Order: 1, StableScan: true, IncludeTbname: true, Limit: 3,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select tbname, ts, cur from tdgo_fan6.m6 limit 4 offset 3;",
+		}},
 		// Ordered fan-out carrying the tbname pseudo-column: same operator
 		// and queryType deltas as the plain ordered form; tbname rides the
 		// tag-side expression and the numOfTags section, tableCols keeps

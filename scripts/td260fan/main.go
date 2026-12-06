@@ -76,8 +76,9 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	// Ordered fan-out carrying tbname (tbname order/limit goldens): the
-	// merge interleaves the tag-side pseudo-column with the ts sort.
+	// Fan-out carrying tbname (tbname order/limit and tblog goldens): the
+	// merge interleaves the tag-side pseudo-column with the ts sort, and the
+	// sequential LIMIT legs keep the tbname column without wire deltas.
 	for _, tc := range []struct {
 		sql     string
 		wantTbs []string
@@ -85,6 +86,9 @@ func main() {
 		{"select tbname, ts, cur from m6 order by ts", []string{"d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"}},
 		{"select tbname, ts, cur from m6 order by ts limit 4", []string{"d1", "d2", "d3", "d4"}},
 		{"select tbname, ts, vol from m6 order by ts desc limit 3", []string{"d9", "d8", "d7"}},
+		{"select tbname, ts, cur from m6 limit 3", []string{"d1", "d2", "d3"}},
+		{"select tbname, ts, cur from m6 limit 7", []string{"d1", "d2", "d3", "d4", "d5", "d6", "d7"}},
+		{"select tbname, ts, cur from m6 limit 4 offset 3", []string{"d4", "d5", "d6", "d7"}},
 	} {
 		if err := runTb(ctx, c, tc.sql, tc.wantTbs); err != nil {
 			fmt.Fprintln(os.Stderr, "tbname-ordered fan-out failed:", err)
@@ -93,8 +97,7 @@ func main() {
 	}
 	// Forms without a captured 2.6 wire plan stay refused.
 	for _, sql := range []string{
-		"select tbname, ts from m6 limit 3", // LIMIT-only capture covers plain projections
-		"select cur from m6 order by ts",    // merge sort column absent from the projection
+		"select cur from m6 order by ts", // merge sort column absent from the projection
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) {
 			fmt.Fprintf(os.Stderr, "%q: got %v, want Err2xOutsideSubset\n", sql, err)

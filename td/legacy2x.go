@@ -465,25 +465,31 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		}
 		if len(stmt.Aggs) == 0 && !stmt.OrderBy && stmt.LimitSet {
 			// tscBuildQueryMsg sequential form (captured: m6 limit 3/7 and
-			// limit 4 offset 3): the client queries the vgroups one by one.
-			// The first vnode receives the SQL limit and offset verbatim;
-			// each later leg gets only the rows still missing from the SQL
-			// limit with the offset dropped (the vnode already applied it),
-			// and dispatch stops as soon as the limit is satisfied. tbname
-			// and the tag sections are not part of the captured form.
-			if withTbname || len(tagCols) > 0 || len(tagCond) > 0 {
-				return nil, fmt.Errorf("td: super table LIMIT-only is captured for plain projections only: %w", Err2xOutsideSubset)
+			// limit 4 offset 3, plus the same with a leading tbname): the
+			// client queries the vgroups one by one. The first vnode
+			// receives the SQL limit and offset verbatim; each later leg
+			// gets only the rows still missing from the SQL limit with the
+			// offset dropped (the vnode already applied it), and dispatch
+			// stops as soon as the limit is satisfied. The tag sections are
+			// not part of the captured form.
+			if len(tagCols) > 0 || len(tagCond) > 0 {
+				return nil, fmt.Errorf("td: super table LIMIT-only is captured without tag columns or conditions: %w", Err2xOutsideSubset)
 			}
 			vgs := make([]int32, 0, len(vgroups))
 			for _, vg := range vgroups {
 				vgs = append(vgs, vg.ID)
 			}
+			seqCols := cols
+			if withTbname {
+				seqCols = append([]proto.LegacyQueryCol{{ColID: -1, Type: int16(proto.LegacyTypeBinary), Bytes: 195}}, cols...)
+			}
 			return &Rows2x{
-				conn: c.conn, cols: cols, fields: fields,
+				conn: c.conn, cols: seqCols, fields: fields,
 				precision: types.Precision(meta.Precision), row: -1,
 				seq: &legacy2xSeq{
 					in: proto.LegacyQueryInput{UID: meta.Uid, Cols: cols, FilterCols: extraCols,
-						ColCond: colCond, SQL: sql, Skey: skey, Ekey: ekey, Order: order, StableScan: true},
+						ColCond: colCond, SQL: sql, Skey: skey, Ekey: ekey, Order: order,
+						IncludeTbname: withTbname, StableScan: true},
 					vgs: vgs, limit: stmt.Limit, firstOffset: stmt.Offset,
 				},
 			}, nil
