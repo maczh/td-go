@@ -42,6 +42,32 @@ func TestEncodeLegacyQueryOrderGoldens(t *testing.T) {
 			Cols: []LegacyQueryCol{tsCol, curCol},
 			SQL:  "select ts, cur from tdgo_fan6.m6 order by ts asc;",
 		}},
+		// Child-table LIMIT+OFFSET passes both through verbatim (no
+		// rewrite), keeps the [OP_Project, OP_Limit] chain, and never
+		// carries OP_Order.
+		{"testdata/legacy_q_child_limit_offset.bin", LegacyQueryInput{
+			VGroupId: 8, UID: 2251799880912735, TID: 4, Order: 1, Limit: 3, Offset: 4,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select ts, cur from tdgo_fan6.d20 order by ts asc limit 3 offset 4;",
+		}},
+		// Super-table LIMIT without ORDER BY: one plain fan-out message
+		// (0x52, no STABLE_SUBQUERY bit, no OP_Order) per vgroup as needed,
+		// each carrying only the rows still missing from the SQL limit.
+		{"testdata/legacy_q_stable_limit3.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 1, StableScan: true, Limit: 3,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select ts, cur from tdgo_fan6.m6 limit 3;",
+		}},
+		{"testdata/legacy_q_stable_limit7_vg6.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, Order: 1, StableScan: true, Limit: 7,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select ts, cur from tdgo_fan6.m6 limit 7;",
+		}},
+		{"testdata/legacy_q_stable_limit7_vg7.bin", LegacyQueryInput{
+			VGroupId: 7, UID: m6UID, Order: 1, StableScan: true, Limit: 3,
+			Cols: []LegacyQueryCol{tsCol, curCol},
+			SQL:  "select ts, cur from tdgo_fan6.m6 limit 7;",
+		}},
 	} {
 		got, err := EncodeLegacyQuery(tc.in)
 		if err != nil {

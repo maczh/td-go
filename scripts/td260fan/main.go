@@ -47,6 +47,7 @@ func main() {
 	// client's tscMergeSubqueryRes; expected sequences match the taos CLI
 	// baselines captured in the same session (m6 spans 3 vgroups).
 	const t985 int64 = 1796544938985
+	const t950 int64 = 1796544950000
 	for _, tc := range []struct {
 		sql     string
 		wantTss []int64
@@ -56,6 +57,15 @@ func main() {
 		{"select ts, cur from m6 order by ts desc limit 2 offset 3", []int64{t985 + 13, t985 + 11}},
 		{"select ts, vol from m6 order by ts", []int64{t985, t985 + 2, t985 + 4, t985 + 6, t985 + 11, t985 + 13, t985 + 15, t985 + 17, t985 + 23}},
 		{"select ts, cur from m6 where ts >= 1796544938996 order by ts desc limit 3", []int64{t985 + 23, t985 + 17, t985 + 15}},
+		// LIMIT+OFFSET on one table passes both through verbatim (golden
+		// captured from child d20, replayed here on the normal table off10).
+		{"select ts, cur from off10 order by ts asc limit 3 offset 4", []int64{t950 + 4, t950 + 5, t950 + 6}},
+		// Super-table LIMIT without ORDER BY walks vgroups sequentially with
+		// the remaining limit (offg q1, off2g q0/q1 goldens): vgroup 6 holds
+		// d1..d4, so limit 3 stops after one leg and limit 7 adds rows from
+		// vgroup 7.
+		{"select ts, cur from m6 limit 3", []int64{t985, t985 + 2, t985 + 4}},
+		{"select ts, cur from m6 limit 7", []int64{t985, t985 + 2, t985 + 4, t985 + 6, t985 + 11, t985 + 13, t985 + 15}},
 	} {
 		if err := runTs(ctx, c, tc.sql, tc.wantTss); err != nil {
 			fmt.Fprintln(os.Stderr, "ordered fan-out failed:", err)
@@ -64,10 +74,10 @@ func main() {
 	}
 	// Forms without a captured 2.6 wire plan stay refused.
 	for _, sql := range []string{
-		"select tbname, ts from m6 limit 3",       // LIMIT without ORDER BY applies per vgroup
+		"select tbname, ts from m6 limit 3",       // LIMIT-only capture covers plain projections
 		"select tbname, ts from m6 order by ts",   // ordered fan-out carrying tbname: not captured
 		"select cur from m6 order by ts",          // merge sort column absent from the projection
-		"select ts, cur from d1 limit 1 offset 1", // single-table OFFSET wire form not captured
+		"select ts, cur from m6 limit 2 offset 3", // LIMIT-only + OFFSET form not captured
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) {
 			fmt.Fprintf(os.Stderr, "%q: got %v, want Err2xOutsideSubset\n", sql, err)

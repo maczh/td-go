@@ -379,11 +379,8 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if stable && len(stmt.Aggs) > 0 && (stmt.OrderBy || stmt.LimitSet) {
 		return nil, fmt.Errorf("td: super table aggregate ORDER BY/LIMIT has no captured 2.6 fan-out plan: %w", Err2xOutsideSubset)
 	}
-	if stable && len(stmt.Aggs) == 0 && stmt.LimitSet && !stmt.OrderBy {
-		return nil, fmt.Errorf("td: super table LIMIT without ORDER BY is applied by vgroups, not merged: %w", Err2xOutsideSubset)
-	}
-	if !stable && stmt.OffsetSet {
-		return nil, fmt.Errorf("td: single table OFFSET wire form is not captured against 2.6: %w", Err2xOutsideSubset)
+	if !stable && stmt.OffsetSet && !stmt.LimitSet {
+		return nil, fmt.Errorf("td: 2.6 grammar requires OFFSET together with LIMIT: %w", Err2xOutsideSubset)
 	}
 	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) {
 		return nil, fmt.Errorf("td: the 2.6 client rejects mixing selectivity functions with plain columns: %w", Err2xOutsideSubset)
@@ -469,6 +466,29 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		if len(vgroups) == 0 {
 			return nil, fmt.Errorf("td: mnode returned no vgroup list for %q", full)
 		}
+		if len(stmt.Aggs) == 0 && !stmt.OrderBy && stmt.LimitSet {
+			// tscBuildQueryMsg sequential form (captured: m6 limit 3 and 7):
+			// the client queries the vgroups one by one, each vnode getting
+			// only the rows still missing from the SQL limit, and stops as
+			// soon as the limit is satisfied. OFFSET, tbname and the tag
+			// sections are not part of the captured form.
+			if stmt.OffsetSet || withTbname || len(tagCols) > 0 || len(tagCond) > 0 {
+				return nil, fmt.Errorf("td: super table LIMIT-only is captured for plain projections only: %w", Err2xOutsideSubset)
+			}
+			vgs := make([]int32, 0, len(vgroups))
+			for _, vg := range vgroups {
+				vgs = append(vgs, vg.ID)
+			}
+			return &Rows2x{
+				conn: c.conn, cols: cols, fields: fields,
+				precision: types.Precision(meta.Precision), row: -1,
+				seq: &legacy2xSeq{
+					in: proto.LegacyQueryInput{UID: meta.Uid, Cols: cols, FilterCols: extraCols,
+						ColCond: colCond, SQL: sql, Skey: skey, Ekey: ekey, Order: order, StableScan: true},
+					vgs: vgs, limit: stmt.Limit,
+				},
+			}, nil
+		}
 		for _, vg := range vgroups {
 			// tscBuildQueryMsg for a subgroup: the stable uid with tid 0, one
 			// identical message per vgroup except the vgroup id.
@@ -493,7 +513,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
 			Skey: skey, Ekey: ekey, Order: order,
-			Limit: limitOf(stmt),
+			Limit: limitOf(stmt), Offset: stmt.Offset,
 		})
 		if err != nil {
 			return nil, err
@@ -1377,6 +1397,9 @@ type Rows2x struct {
 	// merge switches iteration to the ordered super-table multi-way merge.
 	merge *legacy2xMerge
 
+	// seq switches iteration to the super-table LIMIT-only sequential form.
+	seq *legacy2xSeq
+
 	buf    []proto.LegacyTableRow
 	row    int
 	done   bool
@@ -1404,6 +1427,9 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 	}
 	if r.merge != nil {
 		return r.nextMerged(ctx)
+	}
+	if r.seq != nil {
+		return r.nextSeq(ctx)
 	}
 	for {
 		if r.row+1 < len(r.buf) {
@@ -1436,6 +1462,76 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 		if rsp.Completed != 0 {
 			s.done = true
 		}
+	}
+}
+
+// legacy2xSeq is the sequential super-table LIMIT-only state: vgroup legs
+// are issued one at a time, each with only the rows still missing from the
+// SQL limit, mirroring how tscBuildQueryMsg shrinks the per-leg limit.
+type legacy2xSeq struct {
+	in      proto.LegacyQueryInput
+	vgs     []int32
+	next    int
+	vgroup  int32
+	qhandle uint64
+	legDone bool
+	limit   int64
+	emitted int64
+}
+
+func (r *Rows2x) nextSeq(ctx context.Context) bool {
+	s := r.seq
+	if r.done {
+		return false
+	}
+	for {
+		if r.row+1 < len(r.buf) {
+			if s.emitted >= s.limit {
+				r.done = true
+				return false
+			}
+			r.row++
+			s.emitted++
+			return true
+		}
+		if s.next > 0 && !s.legDone {
+			rsp, err := r.conn.FetchLegacy(ctx, s.vgroup, s.qhandle, false)
+			if err != nil {
+				r.err = err
+				return false
+			}
+			r.fetch++
+			rows, _, err := proto.DecodeLegacyProjectionRows(rsp, r.cols)
+			if err != nil {
+				r.err = err
+				return false
+			}
+			r.buf, r.row = rows, -1
+			if rsp.Completed != 0 {
+				s.legDone = true
+			}
+			continue
+		}
+		if s.emitted >= s.limit || s.next >= len(s.vgs) {
+			r.done = true
+			return false
+		}
+		vg := s.vgs[s.next]
+		s.next++
+		in := s.in
+		in.VGroupId = vg
+		in.Limit = s.limit - s.emitted
+		body, err := proto.EncodeLegacyQuery(in)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		qr, err := r.conn.QueryLegacy(ctx, body)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		s.vgroup, s.qhandle, s.legDone = vg, qr.QHandle, false
 	}
 }
 
