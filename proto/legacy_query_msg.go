@@ -104,6 +104,7 @@ const (
 	legacyQueryTypeStableAgg = 0x02 | 0x04 | 0x10
 	// Exported aliases so the td layer can plan partial-merge columns.
 	LegacyFuncAvg             = legacyFuncAvg
+	LegacyFuncLastRow         = legacyFuncLastRow
 	LegacyFuncMax             = legacyFuncMax
 	LegacyFuncMin             = legacyFuncMin
 	LegacyFuncFirstDst        = legacyFuncFirstDst
@@ -115,6 +116,7 @@ const (
 	legacyFuncMax             = 4  // TSDB_FUNC_MAX
 	legacyFuncFirst           = 8  // TSDB_FUNC_FIRST, single-table form
 	legacyFuncLast            = 9  // TSDB_FUNC_LAST, single-table form
+	legacyFuncLastRow         = 10 // TSDB_FUNC_LAST_ROW: single-stage selectivity, no reverse scan
 	legacyFuncFirstDst        = 25 // TSDB_FUNC_FIRST_DST: stable fan-out partial form
 	legacyFuncLastDst         = 26 // TSDB_FUNC_LAST_DST: stable fan-out partial form
 	legacyFuncPrj             = 21 // TSDB_FUNC_PRJ
@@ -124,6 +126,11 @@ const (
 	legacyOpMultiTableAgg     = 14 // OP_MultiTableAggregate, stable fan-out in the trailing operator array
 	legacyOpDataBlocksOptScan = 2  // OP_DataBlocksOptScan, the tableScanOperator when the scan is reversed
 	legacyOpLimit             = 9  // OP_Limit, required for the server to honor limit/offset
+	// legacyDataSetFlag is 2.x's DATA_SET_FLAG (sizeof ','): the vnode writes
+	// it beside an aggregate partial result to mark the value as set
+	// (non-NULL). Observed live in the stable fan-out interResult regions of
+	// sum/min/max on 2.6.0.12.
+	legacyDataSetFlag = int32(',')
 )
 
 // EncodeLegacyQuery serializes an SQueryTableMsg exactly as the 2.6.0.12 C
@@ -331,23 +338,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		binary.BigEndian.PutUint64(b[o+656:], in.UID)
 		binary.BigEndian.PutUint16(b[o+666:], uint16(c.Type))  // resType
 		binary.BigEndian.PutUint16(b[o+668:], uint16(c.Bytes)) // resBytes
-		// interBytes mirrors the C client's tscExprAppend interSize: count
-		// carries its BIGINT result width, sum and avg the 16-byte SSumInfo /
-		// SAvgInfo, min/max the value plus the 4-byte DATA_SET_FLAG (sizeof
-		// ','), first/last the value plus the 16-byte SFirstLastInfo.
-		var interBytes int32
-		if c.Agg {
-			switch c.Fn {
-			case legacyFuncCount:
-				interBytes = 8
-			case legacyFuncSum, legacyFuncAvg:
-				interBytes = 16
-			case legacyFuncMin, legacyFuncMax:
-				interBytes = c.ColBytes + 4
-			case legacyFuncFirst, legacyFuncLast, legacyFuncFirstDst, legacyFuncLastDst:
-				interBytes = c.ColBytes + 16
-			}
-		}
+		// interBytes mirrors the C client's tscExprAppend interSize (see
+		// legacyAggInterBytes below).
+		interBytes := legacyAggInterBytes(c)
 		binary.BigEndian.PutUint32(b[o+672:], uint32(interBytes))
 		colType, colBytes := c.Type, c.Bytes
 		if c.Agg {
@@ -418,10 +411,52 @@ type LegacyTableIdKey struct {
 	Key int64
 }
 
+// legacyAggInterBytes is the per-row interResult width of an aggregate output
+// column, mirroring the C client's tscExprAppend interSize: count carries its
+// BIGINT result width, sum and avg the 16-byte SSumInfo / SAvgInfo, min/max
+// the value plus the 4-byte DATA_SET_FLAG (sizeof ','), first/last the value
+// plus the 16-byte SFirstLastInfo. Non-aggregate columns leave it zero.
+func legacyAggInterBytes(c LegacyQueryCol) int32 {
+	if !c.Agg {
+		return 0
+	}
+	switch c.Fn {
+	case legacyFuncCount:
+		return 8
+	case legacyFuncSum, legacyFuncAvg:
+		return 16
+	case legacyFuncLastRow:
+		// Both forms reserve exactly the result width: the single-table row
+		// holds the final value, the fan-out partial the BINARY
+		// value+SFirstLastInfo struct (operand bytes + 16).
+		return c.Bytes
+	case legacyFuncMin, legacyFuncMax:
+		return c.ColBytes + 4
+	case legacyFuncFirst, legacyFuncLast, legacyFuncFirstDst, legacyFuncLastDst:
+		return c.ColBytes + 16
+	}
+	return 0
+}
+
 // DecodeLegacyProjectionRows unpacks the uncompressed vnode fetch payload
 // produced by doCopyQueryResultToMsg: per-column little-endian arrays, a
 // big-endian table count, and 20-byte STableIdInfo entries (uid, tid, next
 // key) for subscription resumption.
+//
+// Two data-region layouts exist on the 2.6.0.12 wire. A plain projection, a
+// single-table aggregate, and a count fan-out write each output column's
+// result value (Bytes per row). A super-table fan-out aggregate instead
+// writes each aggregate column's interResult (legacyAggInterBytes per row) —
+// sum's SSumInfo {sum, DATA_SET_FLAG}, avg's SAvgInfo {sum, num}, min/max's
+// value+DATA_SET_FLAG — so tscMergeSubqueryRes can merge per-vgroup partial
+// results (count's interResult happens to equal its result width, which is
+// why only sum-family fan-outs change the payload). No response header flag
+// marks the fan-out layout (probed live: the extend byte is 0 for every
+// fetch shape), so the decoder infers it from the payload: the standard
+// layout wins when its trailing table-info section parses and explains the
+// whole remainder; otherwise the interResult layout is accepted when it
+// parses exactly. The two candidates can only collide for a count-only
+// column set, where the offsets coincide and either layout is correct.
 func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([]LegacyTableRow, []LegacyTableIdKey, error) {
 	if rsp.Compressed != 0 {
 		return nil, nil, fmt.Errorf("proto: compressed legacy fetch payload (%d bytes) is not supported yet", rsp.CompLen)
@@ -432,15 +467,42 @@ func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([
 	}
 	sizes := make([]int, len(cols))
 	var need int
+	var aggExtraRow int
 	for i, c := range cols {
 		if c.Bytes <= 0 {
 			return nil, nil, fmt.Errorf("proto: legacy fetch column %d has %d bytes", c.ColID, c.Bytes)
 		}
 		sizes[i] = int(c.Bytes)
 		need += sizes[i] * rows
+		// A fan-out aggregate writes interBytes instead of Bytes per row.
+		// Functions the driver does not plan (unknown Fn → interBytes 0) and
+		// widths that shrink the region are ignored, keeping aggNeed >= need.
+		if c.Agg {
+			if ib := int(legacyAggInterBytes(c)); ib > sizes[i] {
+				aggExtraRow += ib - sizes[i]
+			}
+		}
 	}
-	if len(rsp.Data) < need+4 {
-		return nil, nil, fmt.Errorf("proto: legacy fetch payload %d bytes, want at least %d", len(rsp.Data), need+4)
+	aggNeed := need + rows*aggExtraRow
+
+	// Layout selection, payload-shape based (see the function comment).
+	aggLayout := false
+	if aggExtraRow > 0 && rows > 0 && aggNeed <= len(rsp.Data) {
+		n0, ok0 := legacyTableInfoCount(rsp.Data[need:])
+		stdExact := ok0 && len(rsp.Data)-need == 4+n0*legacyTableIdInfoLen
+		if !stdExact {
+			if n1, ok1 := legacyTableInfoCount(rsp.Data[aggNeed:]); ok1 &&
+				len(rsp.Data)-aggNeed == 4+n1*legacyTableIdInfoLen {
+				aggLayout = true
+			}
+		}
+	}
+	region := need
+	if aggLayout {
+		region = aggNeed
+	}
+	if len(rsp.Data) < region+4 {
+		return nil, nil, fmt.Errorf("proto: legacy fetch payload %d bytes, want at least %d", len(rsp.Data), region+4)
 	}
 	out := make([]LegacyTableRow, rows)
 	for r := range out {
@@ -449,15 +511,32 @@ func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([
 	cur := rsp.Data
 	for ci, c := range cols {
 		stride := sizes[ci] // a BINARY/NChar schema length already includes the 2-byte VARSTR header
+		if aggLayout && c.Agg {
+			if ib := int(legacyAggInterBytes(c)); ib > stride {
+				stride = ib
+			}
+		}
 		if len(cur) < stride*rows {
 			return nil, nil, fmt.Errorf("proto: legacy fetch column %d block short: %d bytes, want %d", c.ColID, len(cur), stride*rows)
 		}
 		if err := legacyColumnValues(cur[:stride*rows], c, stride, ci, rows, out); err != nil {
 			return nil, nil, err
 		}
+		// A fan-out partial result is NULL when the vnode left the
+		// DATA_SET_FLAG word that follows the value unset (sum's SSumInfo,
+		// min/max); the value itself is then zero, not the type's NULL
+		// pattern, so the flag decides.
+		if aggLayout && c.Agg && (c.Fn == legacyFuncSum || c.Fn == legacyFuncMin || c.Fn == legacyFuncMax) {
+			for r := 0; r < rows; r++ {
+				p := cur[r*stride:]
+				if int32(binary.LittleEndian.Uint32(p[int(c.Bytes):])) != legacyDataSetFlag {
+					out[r][ci] = nil
+				}
+			}
+		}
 		cur = cur[stride*rows:]
 	}
-	rest := rsp.Data[need:]
+	rest := rsp.Data[region:]
 	nTables := int(int32(binary.BigEndian.Uint32(rest[:4])))
 	if nTables < 0 || len(rest) < 4+nTables*legacyTableIdInfoLen {
 		return nil, nil, fmt.Errorf("proto: legacy fetch table info section has %d bytes for %d tables", len(rest)-4, nTables)
@@ -472,6 +551,21 @@ func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([
 		}
 	}
 	return out, tis, nil
+}
+
+// legacyTableInfoCount validates the leading table-info section header of a
+// fetch payload remainder: a non-negative big-endian table count whose
+// entries could fit in the remaining bytes. It never allocates; the caller
+// uses it to choose between the two data-region layouts.
+func legacyTableInfoCount(rest []byte) (nTables int, ok bool) {
+	if len(rest) < 4 {
+		return 0, false
+	}
+	nTables = int(int32(binary.BigEndian.Uint32(rest[:4])))
+	if nTables < 0 || len(rest) < 4+nTables*legacyTableIdInfoLen {
+		return 0, false
+	}
+	return nTables, true
 }
 
 // legacyColumnValues splits one column's little-endian contiguous block

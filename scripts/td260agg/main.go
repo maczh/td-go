@@ -56,6 +56,10 @@ func main() {
 		{"select last(vol) from m6", 1},
 		{"select first(note), last(note) from d10", 1},
 		{"select avg(cur), min(cur), max(cur) from m6", 1},
+		{"select last_row(cur) from d1", 1},
+		{"select last_row(vol) from m6", 1},
+		{"select last_row(cur), last_row(vol) from m6", 1},
+		{"select last_row(note) from d10", 1},
 		{"select ts, note from ms where note = '北京'", 1},
 		{"select note, cur from ms", 1},
 	} {
@@ -66,10 +70,12 @@ func main() {
 	}
 	// Forms the 2.6 C client rejects client-side must fail the same way.
 	for _, sql := range []string{
-		"select cur, count(*) from d1",           // mixed selectivity + plain column
-		"select count(*) from ms where note='x'", // agg + tagCond two-stage merge
-		"select min(note) from d10",              // min/max numeric-only (2.6 rejects non-numeric)
-		"select max(vol) from m6 where note='x'", // agg + tagCond two-stage merge
+		"select cur, count(*) from d1",               // mixed selectivity + plain column
+		"select count(*) from ms where note='x'",     // agg + tagCond two-stage merge
+		"select min(note) from d10",                  // min/max numeric-only (2.6 rejects non-numeric)
+		"select last_row(cur) from d1 where cur > 1", // 2.6 rewrites windowed last_row into last
+		"select last_row(cur), count(*) from m6",     // mixed last_row plan not captured
+		"select max(vol) from m6 where note='x'",     // agg + tagCond two-stage merge
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -153,6 +159,17 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return err
 		}
 		return wantFloat(got, 2, float64(float32(9.9)), 1e-9)
+	case "select last_row(cur) from d1":
+		return wantFloat(got, 0, float64(float32(1.1)), 1e-9)
+	case "select last_row(vol) from m6":
+		return wantInt(got, 0, 90)
+	case "select last_row(cur), last_row(vol) from m6":
+		if err := wantFloat(got, 0, float64(float32(9.9)), 1e-9); err != nil {
+			return err
+		}
+		return wantInt(got, 1, 90)
+	case "select last_row(note) from d10":
+		return wantStr(got, 0, "ab")
 	case "select count(*) from d1 where cur > 2":
 		if len(got) == 0 {
 			return nil

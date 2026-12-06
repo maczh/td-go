@@ -489,7 +489,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		for i := range partCols {
 			c := &partCols[i]
 			if c.Agg && (c.Fn == proto.LegacyFuncAvg || c.Fn == proto.LegacyFuncMin || c.Fn == proto.LegacyFuncMax ||
-				c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst) {
+				c.Fn == proto.LegacyFuncLastRow || c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst) {
 				c.Raw = true
 			}
 		}
@@ -613,7 +613,7 @@ func (ac *legacy2xAggAcc) add(v any) error {
 		if !ac.set || (ac.col.Fn == 3 && legacy2xCompare(x, ac.best) < 0) || (ac.col.Fn == 4 && legacy2xCompare(x, ac.best) > 0) {
 			ac.best, ac.set = x, true
 		}
-	case 25, 26: // FIRST_DST, LAST_DST: value + SFirstLastInfo partial
+	case 10, 25, 26: // LAST_ROW (stable partial), FIRST_DST, LAST_DST: value + SFirstLastInfo partial
 		if v == nil {
 			return nil
 		}
@@ -626,7 +626,7 @@ func (ac *legacy2xAggAcc) add(v any) error {
 			return nil
 		}
 		ts := int64(lo.Uint64(b[n+8:]))
-		if !ac.set || (ac.col.Fn == 25 && ts < ac.ts) || (ac.col.Fn == 26 && ts > ac.ts) {
+		if !ac.set || (ac.col.Fn == 25 && ts < ac.ts) || (ac.col.Fn == 26 && ts > ac.ts) || (ac.col.Fn == 10 && ts > ac.ts) {
 			ac.raw, ac.ts, ac.set = b[:n], ts, true
 		}
 	default:
@@ -649,7 +649,7 @@ func (ac *legacy2xAggAcc) finish() any {
 			return nil
 		}
 		return ac.best
-	case 25, 26:
+	case 10, 25, 26:
 		if !ac.set {
 			return nil
 		}
@@ -964,8 +964,12 @@ func legacyCondVal(col proto.LegacyField, f par.Field) (*proto.LegacyExprNode, e
 // min/max/first/last take the operand column type. On a super-table fan-out
 // the wire columns become the partial forms the vnodes emit: avg and min/max
 // switch to BINARY SAvgInfo / value+DATA_SET_FLAG payloads, first/last to the
-// FIRST_DST/LAST_DST forms carrying the SFirstLastInfo tail; the client then
-// merges the per-vgroup partial rows into the single final row.
+// FIRST_DST/LAST_DST forms carrying the SFirstLastInfo tail, and last_row
+// keeps funcId 10 with the same SFirstLastInfo-typed BINARY partial; the
+// client then merges the per-vgroup partial rows into the single final row.
+// last_row only plans its window-free form: the 2.6 parser rewrites
+// last_row-with-a-time-range-or-colCond into last (TD-14196), a conversion
+// this subset refuses instead of guessing the resulting plan.
 func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]proto.LegacyQueryCol, []Field, error) {
 	stable := meta.TableType == proto.LegacyTableSuper
 	cols := make([]proto.LegacyQueryCol, 0, len(stmt.Aggs))
@@ -1025,6 +1029,17 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 				res, resBytes = int16(proto.LegacyTypeBinary), int32(operand.Bytes)+4 // value + DATA_SET_FLAG
 			}
 			name = a.Func + "(" + a.Col + ")"
+		case "last_row":
+			if stmt.StartKey != nil || stmt.EndKey != nil || len(stmt.ColConds) > 0 {
+				return nil, nil, fmt.Errorf("td: last_row with a time range or column filter becomes last() in 2.6: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncLastRow
+			res, resBytes = int16(operand.Type), int32(operand.Bytes)
+			finT, finB = operand.Type, int32(operand.Bytes)
+			if stable {
+				res, resBytes = int16(proto.LegacyTypeBinary), int32(operand.Bytes)+16 // value + SFirstLastInfo
+			}
+			name = operand.Name
 		case "first", "last":
 			fn = 8
 			if a.Func == "last" {
@@ -1045,6 +1060,13 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes),
 		})
 		fields = append(fields, Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
+	}
+	for _, a := range stmt.Aggs {
+		for _, b := range stmt.Aggs {
+			if (a.Func == "last_row") != (b.Func == "last_row") {
+				return nil, nil, fmt.Errorf("td: mixing last_row with other selectivity functions has no captured 2.6 plan: %w", Err2xOutsideSubset)
+			}
+		}
 	}
 	return cols, fields, nil
 }

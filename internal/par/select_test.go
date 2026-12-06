@@ -54,6 +54,9 @@ func TestParseSimpleSelectAggs(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []AggItem{{Func: "avg", Col: "cur"}, {Func: "min", Col: "vol"}, {Func: "max", Col: "vol"}, {Func: "first", Col: "note"}, {Func: "last", Col: "note"}}
+	if _, err := ParseSimpleSelect("select last_row(cur) from t"); err != nil {
+		t.Fatalf("last_row rejected: %v", err)
+	}
 	if len(got.Aggs) != len(want) {
 		t.Fatalf("aggs = %+v", got.Aggs)
 	}

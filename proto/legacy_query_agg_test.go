@@ -196,3 +196,70 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 		}
 	}
 }
+
+// The captures below are SQueryTableMsg bodies of the 2.6.0.12 C client for
+// last_row (tcpdump of taos against the docker 2.6.0.12, testdata/
+// legacy_q_agg_lastrow_*.bin). last_row keeps funcId 10 on the super-table
+// fan-out (no FIRST_DST/LAST_DST transmutation, no DESC tVariant parameter,
+// no reverse scan), plans a single-stage STABLE_QUERY (queryType 0x10) and
+// ends its operator chain in OP_Merge(0) instead of an aggregate operator.
+// The stable result typing is the BINARY value+SFirstLastInfo partial
+// (operand bytes + 16); the single-table form returns the operand value.
+func TestEncodeLegacyQueryLastRowGoldens(t *testing.T) {
+	const d1UID, d1TID = uint64(1688849877061629), int32(1)
+	const m6UID = uint64(17489292474156338304)
+	const d10UID, d10TID = uint64(2251799847287836), int32(2)
+	for _, tc := range []struct {
+		file string
+		in   LegacyQueryInput
+	}{
+		{"testdata/legacy_q_agg_lastrow_child.bin", LegacyQueryInput{
+			VGroupId: 6, UID: d1UID, TID: d1TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 1, Type: 6, Bytes: 4, Agg: true, Fn: legacyFuncLastRow, ColType: 6, ColBytes: 4},
+			},
+			SQL: " select last_row(cur) from d1;",
+		}},
+		{"testdata/legacy_q_agg_lastrow_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 2, Type: 8, Bytes: 20, Agg: true, Fn: legacyFuncLastRow, ColType: 4, ColBytes: 4},
+			},
+			SQL: " select last_row(vol) from m6;",
+		}},
+		{"testdata/legacy_q_agg_lastrow_note_child.bin", LegacyQueryInput{
+			VGroupId: 8, UID: d10UID, TID: d10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 1, Type: 8, Bytes: 18, Agg: true, Fn: legacyFuncLastRow, ColType: 8, ColBytes: 18},
+			},
+			SQL: " select last_row(note) from d10;",
+		}},
+		{"testdata/legacy_q_agg_lastrow_mix_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 1, Type: 8, Bytes: 20, Agg: true, Fn: legacyFuncLastRow, ColType: 6, ColBytes: 4},
+				{ColID: 2, Type: 8, Bytes: 20, Agg: true, Fn: legacyFuncLastRow, ColType: 4, ColBytes: 4},
+			},
+			SQL: " select last_row(cur), last_row(vol) from m6;",
+		}},
+	} {
+		got, err := EncodeLegacyQuery(tc.in)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+		want, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: encoded %d bytes, capture has %d", tc.file, len(got), len(want))
+			continue
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Errorf("%s: byte %d: got %02x want %02x", tc.file, i, got[i], want[i])
+				break
+			}
+		}
+	}
+}
