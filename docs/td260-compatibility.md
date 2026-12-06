@@ -21,7 +21,7 @@
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
 - `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
   TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg 含 colCond/tagCond 表达式树下推、TSDB_FUNC_TAGPRJ
-  tag 投影与 count/sum/avg/stddev/spread/twa/min/max/first/last/last_row/top/bottom 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
+  tag 投影与 count/sum/avg/stddev/spread/twa/min/max/first/last/last_row/top/bottom 选择律函数 plan 与 diff/csum/mavg/elapsed 行函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
   LZ4 one-stage 解压)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
   金样字节级对齐并经真实服务端验证**；colCond/tagCond 金样取证要点：SBufferWriter 为 native-LE、
   节点=type+字段+子树+resultType/resultBytes 尾、VALUE 载荷恒 8B（BINARY 例外：i32 长度+原文、
@@ -67,6 +67,14 @@
   @26 timeWindowInterpo 置位（timeWindowInterpoRequired@tscUtil.c:558：计划含
   TWA/INTERP/ELAPSED 时 vnode 需插值窗边界行）；超级表 twa 被 2.6 C client 直接拒绝
   （"TWA/Diff/… are not allowed to apply to super table directly"），按越界拒绝；
+  行函数 diff(fn24)/csum(fn33)/mavg(fn34) 金样（row 4 组）：queryType 保持 0x08、simpleAgg 不置位、
+  tableScanOperator=OP_RowDataScan(3)、结果多行且首列为 ts —— C client
+  tscSQLParser.c:2999 为 diff/csum 自动前置 TS_DUMMY(fn17) ts 表达式（resColId=0、
+  interBytes=TSDB_KEYSIZE=8，mavg 形态为 0），行函数本体占编号 resColId=-5000，
+  interBytes diff=16（SDiffInfo{tval,compRatio}）、csum=8、mavg=64；diff 携 BIGINT 比率
+  参数（默认 0）、mavg 携 BIGINT 窗口参数；csum 结果恒 BIGINT8、mavg 恒 DOUBLE8、
+  diff 保持操作数类型；elapsed(fn37) 为 selectivity 单行形态（simpleAgg、interBytes=24
+  即 SSingleKeyResInfo、@26 timeWindowInterpo 置位、仅作用主时间戳列）；
   超级表 LIMIT 无 ORDER BY 为顺腿惰性形态（off2g limit 7 实测两腿）：queryType 保持 0x52
   （无 0x04 位）、每腿 limit=SQL limit−已收行数（vg6 腿 7、vg7 腿 3）、凑满即停；
   带 OFFSET 时首腿 limit/offset 原样下发由 vnode 应用（log 金样 limit 4 offset 3：
@@ -86,7 +94,7 @@
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
   纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last/last_row
-  聚合与单表 stddev/spread/twa（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
+  聚合与单表 stddev/spread/twa/行函数 diff/csum/mavg/elapsed（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
   NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证；avg/min/max/first/last（子表终值、超级表 fan-out 的 SAvgInfo 求和/
   计数、value+逗号哨兵取极值、SFirstLastInfo 时间戳定 first/last、avg+min+max 混选、
   last_row 带窗口/混 count 越界拒绝）、top/bottom（fn11/12：@22 topBotQuery 字节、TSDB_FUNC_TS(fn16)
@@ -95,8 +103,8 @@
   double；客户端按值全局取前 k、按值升序输出 (ts,value) 多行，与 CLI 基线 top(vol,2)=80,90、
   bottom(vol,2)=10,20、子表 top(cur,2) 单行 1.1 逐格一致；top 非数值、top/bottom 混选、
   top+ORDER BY/LIMIT 越界拒绝；tagCond 与 top/bottom 可单阶段同报文下推（q7 金样，
-  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 33 组查询对 CLI 基线
-  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002），2.6 的 tableType
+  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 37 组查询对 CLI 基线
+  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002、diff/csum/mavg 多行逐格、elapsed(ts)=9），2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 
 ## 结论一句话
