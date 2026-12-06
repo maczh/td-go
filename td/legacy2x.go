@@ -1237,6 +1237,7 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 		var finT uint8 = proto.LegacyTypeBigInt
 		var finB int32 = 8
 		var name string
+		var percentD float64
 		switch a.Func {
 		case "count":
 			fn = 0
@@ -1322,6 +1323,27 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			res, resBytes = int16(proto.LegacyTypeDouble), 8
 			finT, finB = proto.LegacyTypeDouble, 8
 			name = "elapsed(" + a.Col + ")"
+		case "percentile", "apercentile":
+			// tscSelectChecker: the 2.6 client rejects both functions for
+			// super table queries with "functions not support for super
+			// table query".
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects percentile functions on a super table query: %w", Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: %s over a %d column: %w", a.Func, operand.Type, Err2xOutsideSubset)
+			}
+			if !a.PercentSet {
+				return nil, nil, fmt.Errorf("td: %s needs a , <percent> argument: %w", a.Func, Err2xOutsideSubset)
+			}
+			if a.Func == "percentile" {
+				fn = proto.LegacyFuncPercentile
+			} else {
+				fn = proto.LegacyFuncAPerct
+			}
+			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
+			percentD = a.Percent
+			name = a.Func + "(" + a.Col + "," + strconv.FormatFloat(a.Percent, 'g', -1, 64) + ")"
 		case "spread":
 			// setExprInfoForFunctions only bars VAR and BOOL operands.
 			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||
@@ -1413,6 +1435,7 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 		cols = append(cols, proto.LegacyQueryCol{
 			ColID: operand.ColId, Type: res, Bytes: resBytes, Agg: !isRowFn, Fn: fn,
 			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes), ParamK: a.K,
+			ParamD: percentD,
 		})
 		fields = append(fields, Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
 		if isRowFn {

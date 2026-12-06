@@ -34,8 +34,12 @@ type SelectStatement struct {
 type AggItem struct {
 	Func string // lower-cased function name
 	Col  string // "*" or the operand column name
-	K    int64  // row count of top/bottom, valid when KSet
+	K    int64  // row count of top/bottom or mavg window, valid when KSet
 	KSet bool
+	// Percent is the (0, 100) bound of percentile/apercentile, valid when
+	// PercentSet.
+	Percent    float64
+	PercentSet bool
 }
 
 // CondOp is a stored-column comparison operator of a WHERE condition.
@@ -88,7 +92,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
-				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed":
+				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile":
 				default:
 					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
 						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
@@ -126,6 +130,26 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 					s.next()
 					if s.tok != tokNkRp {
 						return nil, s.err("expected ) after the mavg window")
+					}
+				} else if fn == "percentile" || fn == "apercentile" {
+					if arg == "*" {
+						return nil, s.err("percentile/apercentile needs a column argument")
+					}
+					if s.tok != tokNkComma {
+						return nil, s.err("percentile/apercentile needs a , <percent> argument")
+					}
+					s.next()
+					if s.tok != tokNkInteger && s.tok != tokNkFloat {
+						return nil, s.err("expected percentile number")
+					}
+					v, perr := strconv.ParseFloat(s.word(), 64)
+					if perr != nil || v <= 0 || v >= 100 {
+						return nil, s.err("percentile out of range (0, 100)")
+					}
+					item.Percent, item.PercentSet = v, true
+					s.next()
+					if s.tok != tokNkRp {
+						return nil, s.err("expected ) after the percentile")
 					}
 				} else if fn == "top" || fn == "bottom" {
 					if arg == "*" {

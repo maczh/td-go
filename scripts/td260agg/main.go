@@ -62,6 +62,10 @@ func main() {
 		{"select mavg(cur,3) from off10", 8},
 		{"select elapsed(ts) from off10", 1},
 		{"select twa(cur), count(*) from off10", 1},
+		{"select percentile(cur,50) from off10", 1},
+		{"select percentile(vol,50) from off10", 1},
+		{"select apercentile(cur,50) from off10", 1},
+		{"select percentile(cur,50), count(*) from off10", 1},
 		{"select spread(ts) from off10", 1},
 		{"select spread(cur) from off10", 1},
 		{"select spread(ts) from m6", 1},
@@ -101,10 +105,12 @@ func main() {
 		"select twa(cur) from m6",                    // 2.6 bars twa on a super table
 		"select diff(cur) from m6",                   // 2.6 bars row functions on a super table
 		"select csum(cur) from m6",
-		"select mavg(note,2) from d10", // non-numeric operand
-		"select spread(note) from d10", // spread bars var/bool operands (2.6 rejects)
-		"select stddev(cur) from m6",   // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
-		"select stddev(note) from d10", // stddev numeric-only
+		"select mavg(note,2) from d10",       // non-numeric operand
+		"select spread(note) from d10",       // spread bars var/bool operands (2.6 rejects)
+		"select stddev(cur) from m6",         // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(note) from d10",       // stddev numeric-only
+		"select percentile(cur,50) from m6",  // 2.6 bars percentile on super table queries
+		"select apercentile(cur,50) from m6", // same for apercentile
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -184,6 +190,17 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 		return nil
 	case "select elapsed(ts) from off10":
 		return wantFloat(got, 0, 9, 1e-9)
+	case "select percentile(cur,50) from off10":
+		return wantFloat(got, 0, 0.550000012, 1e-6)
+	case "select percentile(vol,50) from off10":
+		return wantFloat(got, 0, 5.5, 1e-9)
+	case "select apercentile(cur,50) from off10":
+		return wantFloat(got, 0, 0.5, 1e-9)
+	case "select percentile(cur,50), count(*) from off10":
+		if err := wantFloat(got, 0, 0.550000012, 1e-6); err != nil {
+			return err
+		}
+		return wantCount(got, 1, 10)
 	case "select twa(cur) from off10":
 		return wantFloat(got, 0, 0.5500000024007426, 1e-9)
 	case "select twa(cur), count(*) from off10":

@@ -223,6 +223,33 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			},
 			SQL: "select twa(cur), count(*) from tdgo_fan6.off10;",
 		}},
+		// Percentile(fn 6)/APercentile(fn 7): single/normal-table final form
+		// only, the 2.6 client rejects both for super table queries. DOUBLE
+		// result with the bound as a DOUBLE tVariant param; interBytes is
+		// SPerctInfo's 40 and apercentile's 1000-entry reservoir form 9304.
+		{"testdata/legacy_q_agg_percentile.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 1, Type: 7, Bytes: 8, Agg: true, Fn: legacyFuncPercentile, ColType: 6, ColBytes: 4, ParamD: 50}},
+			SQL:  "select percentile(cur,50) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_agg_percentile_int.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 2, Type: 7, Bytes: 8, Agg: true, Fn: legacyFuncPercentile, ColType: 4, ColBytes: 4, ParamD: 50}},
+			SQL:  "select percentile(vol,50) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_apercentile.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 1, Type: 7, Bytes: 8, Agg: true, Fn: legacyFuncAPerct, ColType: 6, ColBytes: 4, ParamD: 50}},
+			SQL:  "select apercentile(cur,50) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_agg_percentile_count.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 1, Type: 7, Bytes: 8, Agg: true, Fn: legacyFuncPercentile, ColType: 6, ColBytes: 4, ParamD: 50},
+				{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: 0, ColType: 9, ColBytes: 8},
+			},
+			SQL: "select percentile(cur,50), count(*) from tdgo_fan6.off10;",
+		}},
 		// Spread(fn 13): DOUBLE result, interBytes=24 (SSpreadInfo
 		// {min,max,hasResult}); the stable fan-out emits one BINARY 24
 		// partial per vnode. spread(ts) uses the ts operand (colId 0).
