@@ -7,12 +7,13 @@ import (
 )
 
 // LegacyQueryInput describes the minimal 2.x vnode projection query:
-// select <cols> from <table> [where ts range and/or column conditions]
+// select <cols> from <table> [where ts range and/or column/tag conditions]
 // [order] [limit/offset]. It mirrors the sections tscBuildQueryMsg serializes
-// for a single-table TSDB_FUNC_PRJ plan; anything beyond that (tags, group-by,
-// fill, tsBuf rows, UDFs, second-stage output) is fixed to the empty form.
-// Column conditions ride the colCond expr-tree blob between tableCols and the
-// expression blocks.
+// for a single-table TSDB_FUNC_PRJ plan plus the super-table tag sections;
+// anything beyond that (group-by, fill, tsBuf rows, UDFs, second-stage
+// output) is fixed to the empty form. Column conditions ride the colCond
+// expr-tree blob between tableCols and the expression blocks; tag columns and
+// their tagCond blob follow the STableIdInfo block.
 type LegacyQueryInput struct {
 	VGroupId int32
 	UID      uint64
@@ -47,14 +48,26 @@ type LegacyQueryInput struct {
 	// ColCond is the serialized condition tree (EncodeLegacyExprTree) pushed
 	// to the vnode; empty means no column filter.
 	ColCond []byte
+	// TagCols are the tag columns the C client lists in the numOfTags section
+	// (between the STableIdInfo block and the tagCond blob): every tag that is
+	// projected or filtered, in expression order.
+	TagCols []LegacyQueryCol
+	// TagCond is the expr-tree blob filtering on tag column ids; written
+	// after TagCols, empty means no tag filter.
+	TagCond []byte
 }
 
 // LegacyQueryCol is one projected column: the same entry is written to the
-// tableCols section and to the expression block.
+// tableCols section and to the expression block. Tag columns appear in the
+// expression (and tagCols) section only, selected with TSDB_COL_TAG, and a
+// negative ColID selects the tbname pseudo-column.
 type LegacyQueryCol struct {
 	ColID int16
 	Type  int16
 	Bytes int32
+	// Tag marks a super-table tag column: the expression becomes a TSDB_FUNC_
+	// TAGPRJ node with the tag flag, mirroring how the C client projects city.
+	Tag bool
 }
 
 const (
@@ -68,7 +81,7 @@ const (
 	legacyQueryTypeTablePrj  = 0x08 | 0x40        // TSDB_QUERY_TYPE_TABLE_QUERY|PROJECTION_QUERY
 	legacyQueryTypeStablePrj = 0x02 | 0x10 | 0x40 // SUBQUERY|STABLE_QUERY|PROJECTION_QUERY (fan-out per vgroup)
 	legacyFuncPrj            = 21                 // TSDB_FUNC_PRJ
-	legacyFuncTbname         = 22                 // TBNAME: the pseudo-column in stable projections
+	legacyFuncTagPrj         = 22                 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
 	legacyOpProject          = 7                  // OP_Project in the trailing operator array
 	legacyOpLimit            = 9                  // OP_Limit, required for the server to honor limit/offset
 )
@@ -85,7 +98,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	readCols := in.ReadCols
 	if readCols == nil {
-		readCols = in.Cols
+		// Tag columns are not part of the vnode read set.
+		for _, c := range in.Cols {
+			if !c.Tag {
+				readCols = append(readCols, c)
+			}
+		}
 	}
 	n := len(readCols)
 	// The output expression list is the projection plus the tbname
@@ -93,6 +111,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	exprs := in.Cols
 	if in.IncludeTbname {
 		exprs = append([]LegacyQueryCol{{ColID: -1, Type: int16(LegacyTypeBinary), Bytes: 195}}, in.Cols...)
+	}
+	hasTagExpr := false
+	for _, c := range in.Cols {
+		if c.Tag {
+			hasTagExpr = true
+		}
 	}
 	limit := in.Limit
 	if limit == 0 {
@@ -110,13 +134,15 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		numOps = 2
 	}
 	// section starts follow the client build cursor: tableCols, colCond,
-	// numOfOutput SSqlExpr blocks, one STableIdInfo, the operator array, SQL,
-	// TLVs.
+	// numOfOutput SSqlExpr blocks, one STableIdInfo, the tagCols section and
+	// tagCond blob (doSerializeTableInfo), the operator array, SQL, TLVs.
 	offCols := legacyQueryFixedLen
 	offCond := offCols + n*legacyColumnInfoLen
 	offExpr := offCond + len(in.ColCond)
 	offTableId := offExpr + len(exprs)*legacyExprBlockLen
-	offOperator := offTableId + legacyTableIdInfoLen
+	offTagCols := offTableId + legacyTableIdInfoLen
+	offTagCond := offTagCols + len(in.TagCols)*legacyColumnInfoLen
+	offOperator := offTagCond + len(in.TagCond)
 	offSQL := offOperator + 4*numOps
 	// tscBuildQueryMsg copies strlen(sql) bytes without a NUL terminator.
 	offTLV := offSQL + len(in.SQL)
@@ -134,8 +160,8 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if in.StableScan {
 		b[21] = 1 // stableQuery
 	}
-	if in.IncludeTbname {
-		b[25] = 1 // hasTagResults: tbname is a pseudo-tag in the output
+	if in.IncludeTbname || hasTagExpr {
+		b[25] = 1 // hasTagResults: tags are materialized per row in the output
 	}
 
 	skey, ekey := in.Skey, in.Ekey
@@ -161,6 +187,7 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// (sliding defaults to the whole window, primaryColId=0).
 	// tagCondLen@125 numOfGroupCols@133 orderByIdx@135
 	// groupOrderType@137 vgroupLimit@139 prjOrder@147: zero.
+	binary.BigEndian.PutUint32(b[125:], uint32(len(in.TagCond))) // tagCondLen
 	binary.BigEndian.PutUint32(b[129:], uint32(len(in.ColCond))) // colCondLen
 	be64(149, limit)
 	be64(157, in.Offset)
@@ -172,8 +199,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint16(b[169:], uint16(len(exprs))) // numOfOutput
 	// fillType@171 fillVal@173 secondStageOutput@181: zero (TSDB_FILL_NONE).
 	binary.BigEndian.PutUint32(b[185:], uint32(offOperator)) // tsBuf.tsOffset
-	// tsBuf len@189 blocks@193 order@197 and numOfTags@201: zero.
-	binary.BigEndian.PutUint32(b[205:], uint32(len(in.SQL))) // sqlstrLen
+	// tsBuf len@189 blocks@193 order@197: zero.
+	binary.BigEndian.PutUint32(b[201:], uint32(len(in.TagCols))) // numOfTags
+	binary.BigEndian.PutUint32(b[205:], uint32(len(in.SQL)))     // sqlstrLen
 	// prevResultLen@209: zero.
 	binary.BigEndian.PutUint32(b[213:], uint32(numOps)) // numOfOperator
 	binary.BigEndian.PutUint32(b[217:], 1)              // tableScanOperator: OP_TableScan
@@ -191,11 +219,21 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		o := offExpr + i*legacyExprBlockLen
 		// aliasName@0..64 and token@65..129 stay zero (the client leaves the
 		// calloc'ed SSqlExpr untouched except for the fields below).
-		if c.ColID < 0 { // tbname pseudo-column: TSDB_FUNC_TBNAME over a VARSTR
+		if c.ColID < 0 { // tbname pseudo-column: TSDB_FUNC_TAGPRJ over a VARSTR
 			be16(o+130, -1) // SColIndex.colId: -1 selects tbname
 			be16(o+132, -1) // SColIndex.colIndex
 			be16(o+134, 1)  // SColIndex.flag marks the pseudo-column
-			binary.BigEndian.PutUint16(b[o+664:], legacyFuncTbname)
+			binary.BigEndian.PutUint16(b[o+664:], legacyFuncTagPrj)
+		} else if c.Tag { // real tag column: TAGPRJ with the TSDB_COL_TAG flag
+			be16(o+130, c.ColID)
+			for ti, t := range in.TagCols {
+				if t.ColID == c.ColID {
+					be16(o+132, int16(ti)) // index in the tag schema
+					break
+				}
+			}
+			be16(o+134, 1) // TSDB_COL_TAG
+			binary.BigEndian.PutUint16(b[o+664:], legacyFuncTagPrj)
 		} else {
 			be16(o+130, c.ColID) // SColIndex.colId
 			be16(o+132, c.ColID) // SColIndex.colIndex: index in the table schema
@@ -216,6 +254,14 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint64(b[offTableId:], in.UID)
 	binary.BigEndian.PutUint32(b[offTableId+8:], uint32(in.TID))
 	be64(offTableId+12, skey) // subscription progress key: the scan start
+
+	for i, t := range in.TagCols {
+		o := offTagCols + i*legacyColumnInfoLen
+		be16(o, t.ColID)
+		be16(o+2, t.Type)
+		be16(o+4, int16(t.Bytes))
+	}
+	copy(b[offTagCond:], in.TagCond)
 
 	binary.BigEndian.PutUint32(b[offOperator:], legacyOpProject) // OP_Project
 	if numOps == 2 {

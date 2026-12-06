@@ -49,14 +49,16 @@ func main() {
 		{"select ts, cur from m6 where cur > 0 and vol >= 1 and vol <= 100", 9},
 		{"select * from d1 where cur > 0.5 and vol < 90", 1},
 		{"select ts, cur from d1 where ts >= 0 and cur > 0.5", 1},
+		// Tag conditions now ride the tagCond pushdown (see td260tag).
+		{"select ts, city from m6 where city = 'x'", 0},
 	} {
 		if err := run(ctx, c, tc.sql, tc.want); err != nil {
 			fmt.Fprintln(os.Stderr, "colCond failed:", err)
 			os.Exit(1)
 		}
 	}
-	// Tag conditions belong to the tagCond milestone and must fail cleanly.
-	for _, sql := range []string{"select ts, city from m6 where city = 'x'", "select ts from d1 where tbname = 'd1'"} {
+	// Forms still outside the native subset must fail cleanly.
+	for _, sql := range []string{"select ts from d1 where tbname = 'd1'"} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got %v, want rejection\n", sql, err)
 			os.Exit(1)

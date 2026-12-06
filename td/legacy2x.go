@@ -374,17 +374,26 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if err != nil {
 		return nil, err
 	}
-	colCond, extraCols, err := colCondOf(stmt, meta)
+	colCond, tagCond, extraCols, condTags, err := queryCondOf(stmt, meta)
 	if err != nil {
 		return nil, err
 	}
 	cols := make([]proto.LegacyQueryCol, len(selected))
 	fields := make([]Field, len(selected))
 	for i, col := range selected {
-		cols[i] = proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes)}
+		cols[i] = proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes), Tag: isTagCol(meta, col.ColId)}
 		fields[i] = Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)}
 	}
-	readCols := append(append([]proto.LegacyQueryCol{}, cols...), extraCols...)
+	tagCols := tagColsOf(cols, condTags)
+	var readCols []proto.LegacyQueryCol
+	if extraCols != nil {
+		for _, qc := range cols {
+			if !qc.Tag {
+				readCols = append(readCols, qc)
+			}
+		}
+		readCols = append(readCols, extraCols...)
+	}
 	if withTbname {
 		fields = append([]Field{{Name: "tbname", Type: types.Binary, Bytes: 195}}, fields...)
 	}
@@ -420,6 +429,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			// identical message per vgroup except the vgroup id.
 			body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
 				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, ReadCols: readCols, ColCond: colCond, SQL: sql,
+				TagCols: tagCols, TagCond: tagCond,
 				Skey: skey, Ekey: ekey, Order: order,
 				IncludeTbname: withTbname, StableScan: true,
 			})
@@ -435,6 +445,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	} else {
 		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
 			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, ReadCols: readCols, ColCond: colCond, SQL: sql,
+			TagCols: tagCols, TagCond: tagCond,
 			Skey: skey, Ekey: ekey, Order: order,
 			Limit: limitOf(stmt),
 		})
@@ -464,69 +475,134 @@ func limitOf(stmt *par.SelectStatement) int64 {
 	return 0
 }
 
-// colCondOf serializes the ANDed column conditions of a parsed SELECT into
-// the 2.x colCond expr tree, mirroring getColQueryCondExpr: comparisons go to
-// relational EXPR nodes joined left-deep by AND, literals keep their written
-// type (integers BIGINT, decimals DOUBLE, strings BINARY, bools BOOL), and
-// every referenced column joins the vnode read set even when the projection
+// queryCondOf serializes the ANDed WHERE conditions of a parsed SELECT into
+// the two 2.x expr-tree blobs the C client pushes down: getColQueryCondExpr
+// for stored columns (colCond) and the tag-qualifying tree for super-table
+// tags (tagCond, over the tag column ids). Each chain keeps its conditions in
+// SQL order, joined left-deep by AND; literals keep their written type
+// (integers BIGINT, decimals DOUBLE, strings BINARY, bools BOOL), and every
+// referenced stored column joins the vnode read set even when the projection
 // does not return it.
-func colCondOf(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]byte, []proto.LegacyQueryCol, error) {
+func queryCondOf(stmt *par.SelectStatement, meta proto.LegacyTableMeta) (colCond, tagCond []byte, extra []proto.LegacyQueryCol, condTags []proto.LegacyField, err error) {
 	if len(stmt.ColConds) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
-	var root *proto.LegacyExprNode
-	var extra []proto.LegacyQueryCol
+	var colRoot, tagRoot *proto.LegacyExprNode
 	for _, c := range stmt.ColConds {
-		field := -1
+		col, tag := -1, false
 		for i, cd := range meta.Columns {
 			if strings.EqualFold(cd.Name, c.Col) {
-				field = i
+				col, tag = i, false
 				break
 			}
 		}
-		if field < 0 {
-			for _, tg := range meta.Tags {
+		if col < 0 {
+			for i, tg := range meta.Tags {
 				if strings.EqualFold(tg.Name, c.Col) {
-					return nil, nil, fmt.Errorf("td: condition on tag %q needs the 2.x tagCond pushdown: %w", c.Col, Err2xOutsideSubset)
+					col, tag = i, true
+					break
 				}
 			}
-			return nil, nil, fmt.Errorf("td: condition column %q is not in the table schema: %w", c.Col, Err2xOutsideSubset)
 		}
-		col := meta.Columns[field]
+		if col < 0 {
+			return nil, nil, nil, nil, fmt.Errorf("td: condition column %q is not in the table schema: %w", c.Col, Err2xOutsideSubset)
+		}
+		var field proto.LegacyField
+		if tag {
+			field = meta.Tags[col]
+		} else {
+			field = meta.Columns[col]
+		}
 		op, err := legacyRelOp(c.Op)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
-		val, err := legacyCondVal(col, c.Val)
+		val, err := legacyCondVal(field, c.Val)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		node := &proto.LegacyExprNode{
 			Op:    op,
-			Left:  &proto.LegacyExprNode{Col: &proto.LegacyExprCol{ColID: col.ColId, Type: col.Type, Bytes: uint16(col.Bytes), Name: col.Name}},
+			Left:  &proto.LegacyExprNode{Col: &proto.LegacyExprCol{ColID: field.ColId, Type: field.Type, Bytes: uint16(field.Bytes), Name: field.Name}},
 			Right: val,
 		}
-		if root == nil {
-			root = node
+		root := &colRoot
+		if tag {
+			root = &tagRoot
+		}
+		if *root == nil {
+			*root = node
 		} else {
-			root = &proto.LegacyExprNode{Op: proto.LegacyRelationAnd, Left: root, Right: node}
+			*root = &proto.LegacyExprNode{Op: proto.LegacyRelationAnd, Left: *root, Right: node}
+		}
+		if tag {
+			known := false
+			for _, t := range condTags {
+				if t.ColId == field.ColId {
+					known = true
+				}
+			}
+			if !known {
+				condTags = append(condTags, field)
+			}
+			continue
 		}
 		inProj := false
 		for _, sc := range stmt.Columns {
-			if strings.EqualFold(sc, col.Name) {
+			if strings.EqualFold(sc, field.Name) {
 				inProj = true
 				break
 			}
 		}
-		if !stmt.AllColumns && !inProj && !containsColID(extra, col.ColId) {
-			extra = append(extra, proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes)})
+		if !stmt.AllColumns && !inProj && !containsColID(extra, field.ColId) {
+			extra = append(extra, proto.LegacyQueryCol{ColID: field.ColId, Type: int16(field.Type), Bytes: int32(field.Bytes)})
 		}
 	}
-	blob, err := proto.EncodeLegacyExprTree(root)
-	if err != nil {
-		return nil, nil, fmt.Errorf("td: 2.x colCond: %w", err)
+	if colRoot != nil {
+		if colCond, err = proto.EncodeLegacyExprTree(colRoot); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("td: 2.x colCond: %w", err)
+		}
 	}
-	return blob, extra, nil
+	if tagRoot != nil {
+		if tagCond, err = proto.EncodeLegacyExprTree(tagRoot); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("td: 2.x tagCond: %w", err)
+		}
+	}
+	return colCond, tagCond, extra, condTags, nil
+}
+
+// isTagCol reports whether a schema field id belongs to the tag section.
+func isTagCol(meta proto.LegacyTableMeta, colID int16) bool {
+	for _, tg := range meta.Tags {
+		if tg.ColId == colID {
+			return true
+		}
+	}
+	return false
+}
+
+// tagColsOf is the numOfTags section: every tag the query touches, projected
+// tags in expression order first, then tags only the tagCond filters on.
+func tagColsOf(cols []proto.LegacyQueryCol, condTags []proto.LegacyField) []proto.LegacyQueryCol {
+	var out []proto.LegacyQueryCol
+	for _, c := range cols {
+		if c.Tag {
+			out = append(out, proto.LegacyQueryCol{ColID: c.ColID, Type: c.Type, Bytes: c.Bytes})
+		}
+	}
+	for _, t := range condTags {
+		dup := false
+		for _, o := range out {
+			if o.ColID == t.ColId {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, proto.LegacyQueryCol{ColID: t.ColId, Type: int16(t.Type), Bytes: int32(t.Bytes)})
+		}
+	}
+	return out
 }
 
 func containsColID(cols []proto.LegacyQueryCol, id int16) bool {
@@ -613,6 +689,18 @@ func select2xColumns(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]p
 				out = append(out, col)
 				found = true
 				break
+			}
+		}
+		if !found {
+			for _, tg := range meta.Tags {
+				if strings.EqualFold(tg.Name, name) {
+					if tg.Type == proto.LegacyTypeNChar {
+						return nil, false, fmt.Errorf("td: NCHAR tag %q needs the C client's char-length colBytes: %w", name, Err2xOutsideSubset)
+					}
+					out = append(out, tg)
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
