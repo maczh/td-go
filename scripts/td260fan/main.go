@@ -66,6 +66,10 @@ func main() {
 		// vgroup 7.
 		{"select ts, cur from m6 limit 3", []int64{t985, t985 + 2, t985 + 4}},
 		{"select ts, cur from m6 limit 7", []int64{t985, t985 + 2, t985 + 4, t985 + 6, t985 + 11, t985 + 13, t985 + 15}},
+		// First leg applies limit+offset at the vnode (vg6 keeps d1..d4, so
+		// only d4 survives); the second leg takes the remaining rows.
+		{"select ts, cur from m6 limit 2 offset 3", []int64{t985 + 6, t985 + 11}},
+		{"select ts, cur from m6 limit 4 offset 3", []int64{t985 + 6, t985 + 11, t985 + 13, t985 + 15}},
 	} {
 		if err := runTs(ctx, c, tc.sql, tc.wantTss); err != nil {
 			fmt.Fprintln(os.Stderr, "ordered fan-out failed:", err)
@@ -89,9 +93,8 @@ func main() {
 	}
 	// Forms without a captured 2.6 wire plan stay refused.
 	for _, sql := range []string{
-		"select tbname, ts from m6 limit 3",       // LIMIT-only capture covers plain projections
-		"select cur from m6 order by ts",          // merge sort column absent from the projection
-		"select ts, cur from m6 limit 2 offset 3", // LIMIT-only + OFFSET form not captured
+		"select tbname, ts from m6 limit 3", // LIMIT-only capture covers plain projections
+		"select cur from m6 order by ts",    // merge sort column absent from the projection
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) {
 			fmt.Fprintf(os.Stderr, "%q: got %v, want Err2xOutsideSubset\n", sql, err)

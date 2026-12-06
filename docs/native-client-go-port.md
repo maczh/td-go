@@ -44,7 +44,8 @@ response types before handing data to a decoder.
 | CREATE/DROP/USE DB、CREATE/DROP/ALTER TABLE、TABLE_META、SHOW/RETRIEVE | `proto/legacy_ddl.go`、`legacy_show.go` | `scripts/td260ddl/` 全步骤 |
 | SUBMIT(1) SMemRow/块编码（含 NULL、BINARY、自动建子表 KV/TagData） | `proto/legacy_submit.go` | `scripts/td260insert/` 写后读回一致 |
 | QUERY(3/4) SQueryTableMsg 规划器（含 colCond/tagCond 表达式树 blob：EXPR/COL/VALUE 节点、native-LE、tableCols 追加过滤列、numOfTags 段 + TSDB_FUNC_TAGPRJ 投影、count/sum/avg/min/max/first/last/last_row/top/bottom 选择律函数 plan：simpleAgg@30、interBytes@672、OP_Aggregate/OP_MultiTableAggregate、超级表 FIRST→FIRST_DST(25)/LAST→LAST_DST(26) 转换、last 的 DESC tVariant 参数、needReverseScan@33↔OP_DataBlocksOptScan、NCHAR tagCond 字面量 UCS-4） | `proto/legacy_query_msg.go`、`legacy_expr.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B；5 组 colCond 报文金样：int/float/AND/BINARY/超级表 AND fan-out；5 组 tag 报文金样：子表 tag 投影/超级表 tbname+tag fan-out/tagCond ASCII/tagCond 中文/colCond+tagCond 混链；18 组聚合报文金样：子表 count/超级表 count fan-out/sum+count（派生 tableCols=[ts,cur]）/count+colCond；avg 子表 DOUBLE8 与 fan-out SAvgInfo BINARY16；min/max 子表原类型与 fan-out value+DATA_SET_FLAG(sizeof(',')==4)；first/last 子表 value+SFirstLastInfo 与 fan-out FIRST_DST/LAST_DST(BINARY, bytes+16)；last 单独 DESC 参数、first+last 混选、avg+min+max 混选；last_row 子表（FLOAT 终值、BINARY VARSTR 终值）与 fan-out（保持 fn10、BINARY bytes+16 SFirstLastInfo partial、双 last_row 混选）；top/bottom(fn11/12) 4 组金样：fan-out top、fan-out bottom、子表 top、fan-out top+tagCond（TSDB_FUNC_TS(fn16) 表达式置首且 resColId=0 不占 -5000 序号、BIGINT k tVariant param[0]、STopBotInfo BINARY partial=16+40k、@22 topBotQuery 字节）；4 组有序 fan-out 金样（ASC+LIMIT / DESC+LIMIT / DESC+LIMIT+OFFSET / ASC 无 LIMIT：OP_Order=25、queryType 0x56、limit+=offset 重写且 offset 清零）；
-1 组子表 LIMIT+OFFSET 金样（双值原样透传、算子链 [7,9]）；3 组 tbname 有序金样
+1 组子表 LIMIT+OFFSET 金样（双值原样透传、算子链 [7,9]）；2 组超级表 LIMIT+OFFSET 顺腿金样
+（首腿 limit/offset 原样、次腿剩余 limit）；3 组 tbname 有序金样
 （ASC+LIMIT / ASC 无 LIMIT / DESC+LIMIT：与无序 tbname 报文仅差算子数组、0x04 位与 limit）；3 组超级表 LIMIT-only 顺腿金样
 （limit 3 单腿、limit 7 双腿：vg6 limit=7、vg7 剩余 limit=3，queryType 0x52 无 0x04 位）；2 组 NCHAR tag 金样：tagCond='北京'/tag 前置投影） |
 | TABLES_META(87/88) 批量元数据 + 超级表 vgroup 清单（LZ4 one-stage 压缩响应、native-LE contLen/rawLen） | `proto/legacy_multimeta.go` | 金样解码字节闭合（fan6：vgroups 6/7/8 @ td260c1:6030），实服 `scripts/td260fan/` 端到端通过 |
@@ -69,8 +70,10 @@ k 路归并（Rows2x 合并模式：每 leg 一条 FETCH 队列、全局取最�
 与 numOfTags 段、tableCols 仅存储列，3 组金样确认），归并键仍是投影 ts 列。**超级表 LIMIT 无 ORDER BY 的顺腿形态**按
 tscBuildQueryMsg 金样复刻：C client 逐 vgroup 惰性发子查询（queryType 保持 0x52、无 0x04 位、
 算子链 [7,9]），每条只带剩余所需行数（limit=SQL limit−已收行数，金样 off2g：limit 7 时
-vg6 收 4 行后 vg7 的 limit 缩为 3），凑满即停。无金样形态仍拒绝：超级表 LIMIT 带 OFFSET、
-tbname+LIMIT（顺腿金样只覆盖普通投影）、排序列不在投影、超级表聚合+ORDER BY/LIMIT）、
+vg6 收 4 行后 vg7 的 limit 缩为 3），凑满即停；带 OFFSET 时首腿把 limit/offset 原样交给
+vnode（log 金样 limit 4 offset 3：vg6 腿 4/3、vg7 腿 3/0），后续腿 offset 归零只剩补行。
+无金样形态仍拒绝：tbname+LIMIT（顺腿金样只覆盖普通投影）、排序列不在投影、
+超级表聚合+ORDER BY/LIMIT）、
 `INSERT ... VALUES`（含
 `USING stable TAGS(...)` 自动建子表、`now`）、库表 DDL（`CREATE/DROP DATABASE`、
 `DROP TABLE`，建表走结构化 `CreateTable`）、**列条件（colCond）下推**（
@@ -124,9 +127,9 @@ avg+min+max 混选、last_row 子表/fan-out(9.9/90/note=ab)与双
 `scripts/td260fan/`：在无序 fan-out 基线（9 行 3 fetch）外另含 5 组跨 vgroup 有序归并查询
 （ASC+LIMIT、DESC+LIMIT、DESC+LIMIT+OFFSET、无 LIMIT 全 9 行 ASC、时间窗+DESC+LIMIT）、
 单表 LIMIT+OFFSET（off10 透传）、2 组超级表 LIMIT-only 顺腿（limit 3 单腿 1 fetch、
-limit 7 双腿）与 3 组 tbname 有序归并（全 9 行 d1..d9、ASC+LIMIT 4 行、DESC+LIMIT 3 行
-d9/d8/d7）共 11 组的 ts/tbname 序列与 taos CLI 基线逐行一致，另断言 3 组无金样形态
-（tbname+LIMIT、排序列不在投影、超级表 LIMIT+OFFSET）被拒。
+limit 7 双腿、limit 4 offset 3 双腿补行）与 3 组 tbname 有序归并（全 9 行 d1..d9、
+ASC+LIMIT 4 行、DESC+LIMIT 3 行 d9/d8/d7）共 13 组的 ts/tbname 序列与 taos CLI 基线
+逐行一致，另断言 2 组无金样形态（tbname+LIMIT、排序列不在投影）被拒。
 注意 2.6 的 tableType 枚举为 super=0/child=1/normal=2（taosdef.h），与 3.x 不同。
 ## 目标与约束
 

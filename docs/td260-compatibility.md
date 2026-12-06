@@ -54,7 +54,9 @@
   算子数组（[7]→[7,25,9]）、queryType 0x04 位与 limit 值，tbname 走 tag 侧表达式+numOfTags 段、
   tableCols 仍仅存储列；
   超级表 LIMIT 无 ORDER BY 为顺腿惰性形态（off2g limit 7 实测两腿）：queryType 保持 0x52
-  （无 0x04 位）、每腿 limit=SQL limit−已收行数（vg6 腿 7、vg7 腿 3）、凑满即停
+  （无 0x04 位）、每腿 limit=SQL limit−已收行数（vg6 腿 7、vg7 腿 3）、凑满即停；
+  带 OFFSET 时首腿 limit/offset 原样下发由 vnode 应用（log 金样 limit 4 offset 3：
+  vg6 腿 4/3、vg7 腿 3/0），后续腿 offset 归零
 - `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
   `scripts/td260api/` 实服验收；超级表投影 fan-out（逐 vgroup 一份 SQueryTableMsg + 顺序
   FETCH）以 `scripts/td260fan/` 在 3-vgroup 库 `tdgo_fan6` 上端到端验证；超级表
@@ -63,9 +65,9 @@
   OFFSET/LIMIT，以 `scripts/td260fan/` 5 组有序查询（ASC+LIMIT、DESC+LIMIT、
   DESC+LIMIT+OFFSET、无 LIMIT 全 9 行、时间窗+DESC+LIMIT）对 CLI 基线逐行验证；子表
   LIMIT+OFFSET 透传（off10 单腿 1 fetch）与超级表 LIMIT 无 ORDER BY 的顺腿剩余-limit 形态
-  （limit 3 单腿、limit 7 双腿）与 3 组 tbname 有序归并（全 9 行、ASC+LIMIT、DESC+LIMIT
-  d9/d8/d7）同样对 CLI 基线逐行验证，而超级表 LIMIT+OFFSET、tbname+LIMIT（顺腿金样仅覆盖
-  普通投影）、排序列不在投影仍按越界拒绝；列条件
+  （limit 3 单腿、limit 7 双腿、limit 4 offset 3 双腿补行）与 3 组 tbname 有序归并
+  （全 9 行、ASC+LIMIT、DESC+LIMIT d9/d8/d7）同样对 CLI 基线逐行验证，而 tbname+LIMIT
+  （顺腿金样仅覆盖普通投影）、排序列不在投影仍按越界拒绝；列条件
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
   纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last/last_row
@@ -179,8 +181,8 @@ docker run -d --name td-go-td260 --hostname td260 \
   `go run ./scripts/td260api/ -bulk`（公开 API 全步骤，含 `USING ... TAGS` 与
   10000 行跨 4 个结果块的 FETCH 流式读回）→ `go run ./scripts/td260meta/`（子表 TABLE_META 线格式）→
   `go run ./scripts/td260fan/`（超级表 fan-out 投影与跨 vgroup ORDER BY/LIMIT/OFFSET 全局
-  归并：5 组有序 + 单表 LIMIT+OFFSET + 2 组超级表 LIMIT 顺腿 + 3 组 tbname 有序对 CLI
-  基线逐行，另 3 组无金样形态越界拒绝）
+  归并：5 组有序 + 单表 LIMIT+OFFSET + 3 组超级表 LIMIT 顺腿（含 LIMIT+OFFSET 补行）+
+  3 组 tbname 有序对 CLI 基线逐行，另 2 组无金样形态越界拒绝）
 - 驱动侧 WS 尝试：`go run ./scripts/td260probe/`（3.x 默认路径 `/ws` 直接 404；
   `/rest/ws` 桩握手行为见上方连接矩阵，由 `td260protocols` 覆盖）
 - 容器清理：`docker rm -f td-go-td260`

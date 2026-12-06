@@ -464,12 +464,14 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			return nil, fmt.Errorf("td: mnode returned no vgroup list for %q", full)
 		}
 		if len(stmt.Aggs) == 0 && !stmt.OrderBy && stmt.LimitSet {
-			// tscBuildQueryMsg sequential form (captured: m6 limit 3 and 7):
-			// the client queries the vgroups one by one, each vnode getting
-			// only the rows still missing from the SQL limit, and stops as
-			// soon as the limit is satisfied. OFFSET, tbname and the tag
-			// sections are not part of the captured form.
-			if stmt.OffsetSet || withTbname || len(tagCols) > 0 || len(tagCond) > 0 {
+			// tscBuildQueryMsg sequential form (captured: m6 limit 3/7 and
+			// limit 4 offset 3): the client queries the vgroups one by one.
+			// The first vnode receives the SQL limit and offset verbatim;
+			// each later leg gets only the rows still missing from the SQL
+			// limit with the offset dropped (the vnode already applied it),
+			// and dispatch stops as soon as the limit is satisfied. tbname
+			// and the tag sections are not part of the captured form.
+			if withTbname || len(tagCols) > 0 || len(tagCond) > 0 {
 				return nil, fmt.Errorf("td: super table LIMIT-only is captured for plain projections only: %w", Err2xOutsideSubset)
 			}
 			vgs := make([]int32, 0, len(vgroups))
@@ -482,7 +484,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 				seq: &legacy2xSeq{
 					in: proto.LegacyQueryInput{UID: meta.Uid, Cols: cols, FilterCols: extraCols,
 						ColCond: colCond, SQL: sql, Skey: skey, Ekey: ekey, Order: order, StableScan: true},
-					vgs: vgs, limit: stmt.Limit,
+					vgs: vgs, limit: stmt.Limit, firstOffset: stmt.Offset,
 				},
 			}, nil
 		}
@@ -1466,14 +1468,17 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 // are issued one at a time, each with only the rows still missing from the
 // SQL limit, mirroring how tscBuildQueryMsg shrinks the per-leg limit.
 type legacy2xSeq struct {
-	in      proto.LegacyQueryInput
-	vgs     []int32
-	next    int
-	vgroup  int32
-	qhandle uint64
-	legDone bool
-	limit   int64
-	emitted int64
+	in proto.LegacyQueryInput
+	// firstOffset is the SQL OFFSET the first leg's vnode applies; later
+	// legs run with the offset already consumed.
+	firstOffset int64
+	vgs         []int32
+	next        int
+	vgroup      int32
+	qhandle     uint64
+	legDone     bool
+	limit       int64
+	emitted     int64
 }
 
 func (r *Rows2x) nextSeq(ctx context.Context) bool {
@@ -1518,6 +1523,8 @@ func (r *Rows2x) nextSeq(ctx context.Context) bool {
 		in := s.in
 		in.VGroupId = vg
 		in.Limit = s.limit - s.emitted
+		in.Offset = s.firstOffset
+		s.firstOffset = 0
 		body, err := proto.EncodeLegacyQuery(in)
 		if err != nil {
 			r.err = err
