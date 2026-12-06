@@ -73,6 +73,24 @@ type LegacyQueryInput struct {
 	// Aggregate marks a selectivity-function plan: the queryType loses
 	// PROJECTION_QUERY and gains STABLE_SUBQUERY on the fan-out form.
 	Aggregate bool
+	// Window carries the INTERVAL/SESSION time-window attributes; nil means
+	// the plan has no window. In 2.6 the second INTERVAL argument is the
+	// offset and SLIDING is a separate clause (sliding defaults to interval).
+	Window *LegacyQueryWindow
+}
+
+// LegacyQueryWindow mirrors SInterval plus the SSessionWindow tail of
+// SQueryTableMsg. Interval/Sliding/Offset are tick counts for the database
+// precision and their Unit bytes the trailing duration letters ('s', 'm', …);
+// a session query sets only SessionGap and leaves the interval side zero.
+type LegacyQueryWindow struct {
+	Interval     int64
+	IntervalUnit byte
+	Sliding      int64
+	SlidingUnit  byte
+	Offset       int64
+	OffsetUnit   byte
+	SessionGap   int64
 }
 
 // LegacyQueryCol is one projected column: the same entry is written to the
@@ -217,6 +235,8 @@ const (
 	legacyOpRowDataScan       = 3  // OP_RowDataScan, the tableScanOperator for row-function plans
 	legacyOpLimit             = 9  // OP_Limit, required for the server to honor limit/offset
 	legacyOpOrder             = 25 // OP_Order, the fan-out per-vnode presort for the client merge
+	legacyOpTimeWindow        = 11 // OP_TimeWindow, the single operator of an INTERVAL plan
+	legacyOpSessionWindow     = 12 // OP_SessionWindow, the single operator of a SESSION plan
 	// legacyDataSetFlag is 2.x's DATA_SET_FLAG (sizeof ','): the vnode writes
 	// it beside an aggregate partial result to mark the value as set
 	// (non-NULL). Observed live in the stable fan-out interResult regions of
@@ -351,20 +371,21 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if in.TimeWindowInterpo {
 		b[26] = 1 // timeWindowInterpo: the plan interpolates the window edge rows
 	}
-	if in.Aggregate {
+	if in.Aggregate && in.Window == nil {
 		b[30] = 1 // simpleAgg: the plan is selectivity functions only
-		// tscNeedReverseScan: last() wants the DESC block order, first() the
-		// opposite one when the query already scans DESC.
-		for _, c := range in.Cols {
-			if !c.Agg {
-				continue
-			}
-			if (c.Fn == legacyFuncLast || c.Fn == legacyFuncLastDst) && in.Order != 2 {
-				b[33] = 1
-			}
-			if (c.Fn == legacyFuncFirst || c.Fn == legacyFuncFirstDst) && in.Order == 2 {
-				b[33] = 1
-			}
+	}
+	// tscNeedReverseScan applies to windowed plans too (captured ivg3/rq2):
+	// last() wants the DESC block order, first() the opposite one when the
+	// query already scans DESC.
+	for _, c := range in.Cols {
+		if !c.Agg {
+			continue
+		}
+		if (c.Fn == legacyFuncLast || c.Fn == legacyFuncLastDst) && in.Order != 2 {
+			b[33] = 1
+		}
+		if (c.Fn == legacyFuncFirst || c.Fn == legacyFuncFirstDst) && in.Order == 2 {
+			b[33] = 1
 		}
 	}
 	skey, ekey := in.Skey, in.Ekey
@@ -386,8 +407,22 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	be16(73, in.OrderColId)
 	be16(75, int16(n))
 	binary.BigEndian.PutUint32(b[77:], uint32(in.TzOffsetSeconds)) // SInterval.tz
-	// interval units/intervals @81..108 and sliding window @109..124 stay zero
-	// (sliding defaults to the whole window, primaryColId=0).
+	if w := in.Window; w != nil {
+		// SInterval sits @77..108: tz i32, then the three unit chars @81..83
+		// (padding @84) and interval/sliding/offset i64s @85/93/101; the
+		// SSessionWindow tail follows at gap @109 and primaryColId @117.
+		b[81] = w.IntervalUnit
+		b[82] = w.SlidingUnit
+		b[83] = w.OffsetUnit
+		be64(85, w.Interval)
+		be64(93, w.Sliding)
+		be64(101, w.Offset)
+		be64(109, w.SessionGap)
+		// sw.primaryColId = PRIMARYKEY_TIMESTAMP_COL_INDEX = 0 stays zero.
+	} else {
+		// interval units/intervals @81..108 and sliding window @109..124 stay
+		// zero (sliding defaults to the whole window, primaryColId=0).
+	}
 	// tagCondLen@125 numOfGroupCols@133 orderByIdx@135
 	// groupOrderType@137 vgroupLimit@139 prjOrder@147: zero.
 	binary.BigEndian.PutUint32(b[125:], uint32(len(in.TagCond))) // tagCondLen
@@ -594,7 +629,13 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 
 	binary.BigEndian.PutUint64(b[offTableId:], in.UID)
 	binary.BigEndian.PutUint32(b[offTableId+8:], uint32(in.TID))
-	be64(offTableId+12, skey) // subscription progress key: the scan start
+	// A windowed scan starts at the beginning of the table regardless of the
+	// WHERE range (captured ivg/q1: key stays INT64_MIN with a colCond).
+	tableKey := skey
+	if in.Window != nil {
+		tableKey = -1 << 63
+	}
+	be64(offTableId+12, tableKey) // subscription progress key: the scan start
 
 	for i, t := range in.TagCols {
 		o := offTagCols + i*legacyColumnInfoLen
@@ -606,7 +647,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 
 	// A selectivity-function plan replaces OP_Project with the aggregate
 	// operator: OP_Aggregate for a single table, OP_MultiTableAggregate for
-	// the per-vgroup fan-out the mnode merges.
+	// the per-vgroup fan-out the mnode merges. A time-window plan replaces it
+	// with the single window operator instead (captured ivg/ivg3: interval →
+	// [OP_TimeWindow], session → [OP_SessionWindow], no OP_Order/OP_Limit).
 	op := uint32(legacyOpProject)
 	if in.Aggregate {
 		op = legacyOpAggregate
@@ -614,11 +657,17 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			op = legacyOpMultiTableAgg
 		}
 	}
+	if in.Window != nil {
+		op = uint32(legacyOpTimeWindow)
+		if in.Window.SessionGap > 0 {
+			op = uint32(legacyOpSessionWindow)
+		}
+	}
 	binary.BigEndian.PutUint32(b[offOperator:], op)
 	if opOrder {
 		binary.BigEndian.PutUint32(b[offOperator+4:], legacyOpOrder) // OP_Order
 	}
-	if in.Limit > 0 || in.Offset > 0 {
+	if in.Window == nil && (in.Limit > 0 || in.Offset > 0) {
 		binary.BigEndian.PutUint32(b[offOperator+4*numOps-4:], legacyOpLimit) // OP_Limit
 	}
 

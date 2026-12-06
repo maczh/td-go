@@ -342,6 +342,70 @@ func nowTicks(precision uint8) int64 {
 	return time.Now().UnixMilli()
 }
 
+// legacyDurationTicks reproduces the 2.6 getDuration (os/src/detail/osTime.c:
+// 429): a run of digits followed by a unit letter converts to tick counts of
+// the database precision. 'n'/'y' stay calendar months/years (the C keeps the
+// raw number and the planner decides), every other unit first lands in
+// milliseconds and is then converted like convertTimePrecision.
+func legacyDurationTicks(dur string, precision types.Precision) (int64, byte, error) {
+	if len(dur) < 2 {
+		return 0, 0, fmt.Errorf("duration %q needs digits and a unit letter", dur)
+	}
+	unit := dur[len(dur)-1]
+	n, err := strconv.ParseInt(dur[:len(dur)-1], 10, 64)
+	if err != nil || n < 0 {
+		return 0, 0, fmt.Errorf("bad duration %q", dur)
+	}
+	switch unit {
+	case 'n', 'y':
+		return n, unit, nil
+	case 'a':
+		return n, unit, nil
+	case 'u':
+		return legacyConvertTicks(n, types.Micro, precision), unit, nil
+	case 'b':
+		return legacyConvertTicks(n, types.Nano, precision), unit, nil
+	case 's':
+		n *= 1000
+	case 'm':
+		n *= 60000
+	case 'h':
+		n *= 3600000
+	case 'd':
+		n *= 86400000
+	case 'w':
+		n *= 604800000
+	default:
+		return 0, 0, fmt.Errorf("invalid duration unit %q", string(unit))
+	}
+	return legacyConvertTicks(n, types.Milli, precision), unit, nil
+}
+
+// legacyConvertTicks is the C convertTimePrecision: integer division (C
+// truncation) between milli/micro/nano.
+func legacyConvertTicks(v int64, from, to types.Precision) int64 {
+	if from == to {
+		return v
+	}
+	switch to {
+	case types.Milli:
+		if from == types.Micro {
+			return v / 1000
+		}
+		return v / 1000000
+	case types.Micro:
+		if from == types.Milli {
+			return v * 1000
+		}
+		return v / 1000
+	default: // Nano
+		if from == types.Milli {
+			return v * 1000000
+		}
+		return v * 1000
+	}
+}
+
 // CreateTable issues CM_CREATE_TABLE for a normal table. 2.x CREATE TABLE SQL
 // has no parser in this driver yet, so schema-based creation is structured.
 func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.LegacyField) error {
@@ -385,6 +449,98 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) {
 		return nil, fmt.Errorf("td: the 2.6 client rejects mixing selectivity functions with plain columns: %w", Err2xOutsideSubset)
 	}
+	// INTERVAL/SESSION windows: the captured 2.6 goldens cover the single
+	// normal/child-table plan with selectivity functions only (count, sum,
+	// avg, min, max, first, last, twa). Every other windowed shape takes a
+	// different operator/tsBuf plan with no wire golden to verify against.
+	windowed := stmt.IntervalSet || stmt.SessionGap != ""
+	var win *proto.LegacyQueryWindow
+	if windowed {
+		if stable {
+			return nil, fmt.Errorf("td: a windowed super table query fans out through the mnode merge with no captured 2.6 plan: %w", Err2xOutsideSubset)
+		}
+		if len(stmt.Aggs) == 0 {
+			return nil, fmt.Errorf("td: a window over projected columns keeps the tsBuf scan plan outside the native subset: %w", Err2xOutsideSubset)
+		}
+		if stmt.OrderBy || stmt.LimitSet || stmt.OffsetSet {
+			return nil, fmt.Errorf("td: a window query with ORDER BY/LIMIT has no captured 2.6 plan: %w", Err2xOutsideSubset)
+		}
+		if stmt.StartKey != nil || stmt.EndKey != nil {
+			return nil, fmt.Errorf("td: a window query with a ts condition has no captured 2.6 plan: %w", Err2xOutsideSubset)
+		}
+		for _, a := range stmt.Aggs {
+			switch a.Func {
+			case "count", "sum", "avg", "min", "max", "first", "last", "twa":
+			default:
+				return nil, fmt.Errorf("td: window query with aggregate %q has no captured 2.6 plan: %w", a.Func, Err2xOutsideSubset)
+			}
+		}
+		win = &proto.LegacyQueryWindow{}
+		if stmt.SessionGap != "" {
+			gap, unit, derr := legacyDurationTicks(stmt.SessionGap, types.Precision(meta.Precision))
+			if derr != nil {
+				return nil, fmt.Errorf("td: %w in session gap: %w", derr, Err2xOutsideSubset)
+			}
+			if unit == 'n' || unit == 'y' {
+				return nil, fmt.Errorf("td: a session gap needs a fixed time window: %w", Err2xOutsideSubset)
+			}
+			if gap == 0 {
+				return nil, fmt.Errorf("td: the session gap converts to zero ticks: %w", Err2xOutsideSubset)
+			}
+			win.SessionGap = gap
+		} else {
+			iv, unit, derr := legacyDurationTicks(stmt.Interval, types.Precision(meta.Precision))
+			if derr != nil {
+				return nil, fmt.Errorf("td: %w in interval: %w", derr, Err2xOutsideSubset)
+			}
+			if unit == 'n' || unit == 'y' {
+				return nil, fmt.Errorf("td: a natural month/year interval has no captured 2.6 plan: %w", Err2xOutsideSubset)
+			}
+			if iv <= 0 {
+				return nil, fmt.Errorf("td: interval value is too small: %w", Err2xOutsideSubset)
+			}
+			if legacyConvertTicks(iv, types.Precision(meta.Precision), types.Micro) < 1 {
+				return nil, fmt.Errorf("td: interval cannot be less than 1 us: %w", Err2xOutsideSubset)
+			}
+			win.Interval, win.IntervalUnit = iv, unit
+			if stmt.IntervalOffset != "" {
+				of, ou, oerr := legacyDurationTicks(stmt.IntervalOffset, types.Precision(meta.Precision))
+				if oerr != nil {
+					return nil, fmt.Errorf("td: %w in interval offset: %w", oerr, Err2xOutsideSubset)
+				}
+				if ou == 'n' || ou == 'y' {
+					return nil, fmt.Errorf("td: a natural month/year offset has no captured 2.6 plan: %w", Err2xOutsideSubset)
+				}
+				if of >= iv {
+					return nil, fmt.Errorf("td: interval offset should be shorter than interval: %w", Err2xOutsideSubset)
+				}
+				win.Offset, win.OffsetUnit = of, ou
+			} else {
+				win.OffsetUnit = unit
+			}
+			if stmt.Sliding != "" {
+				sl, su, serr := legacyDurationTicks(stmt.Sliding, types.Precision(meta.Precision))
+				if serr != nil {
+					return nil, fmt.Errorf("td: %w in sliding: %w", serr, Err2xOutsideSubset)
+				}
+				if su == 'n' || su == 'y' {
+					return nil, fmt.Errorf("td: sliding is not supported with a natural month/year interval: %w", Err2xOutsideSubset)
+				}
+				if sl < legacyConvertTicks(10, types.Milli, types.Precision(meta.Precision)) {
+					return nil, fmt.Errorf("td: sliding value is too small: %w", Err2xOutsideSubset)
+				}
+				if sl > iv {
+					return nil, fmt.Errorf("td: sliding value no larger than the interval value: %w", Err2xOutsideSubset)
+				}
+				if iv/sl > 100 {
+					return nil, fmt.Errorf("td: sliding value cannot be less than 1%% of the interval value: %w", Err2xOutsideSubset)
+				}
+				win.Sliding, win.SlidingUnit = sl, su
+			} else {
+				win.Sliding, win.SlidingUnit = iv, unit
+			}
+		}
+	}
 	var withTbname bool
 	var cols []proto.LegacyQueryCol
 	var fields []Field
@@ -392,6 +548,14 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		cols, fields, err = select2xAggs(stmt, meta)
 		if err != nil {
 			return nil, err
+		}
+		if windowed {
+			// addPrimaryTsColumnForTimeWindowQuery: every windowed plan gains
+			// the TS func16 output expression (the window start ts) as its
+			// first column.
+			cols = append([]proto.LegacyQueryCol{{ColID: 0, Type: int16(proto.LegacyTypeTime), Bytes: 8,
+				Agg: true, Fn: proto.LegacyFuncTs, ColType: int16(proto.LegacyTypeTime), ColBytes: 8}}, cols...)
+			fields = append([]Field{{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8}}, fields...)
 		}
 	} else {
 		var selected []proto.LegacyField
@@ -528,7 +692,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0 && !rowScan, RowScan: rowScan,
 			Skey: skey, Ekey: ekey, Order: order,
-			Limit: limitOf(stmt), Offset: stmt.Offset, TimeWindowInterpo: twInterpo,
+			Limit: limitOf(stmt), Offset: stmt.Offset, TimeWindowInterpo: twInterpo, Window: win,
 		})
 		if err != nil {
 			return nil, err
@@ -1269,7 +1433,12 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 				return nil, nil, fmt.Errorf("td: the 2.6 client rejects twa on a super table directly: %w", Err2xOutsideSubset)
 			}
 			if operand.Type != proto.LegacyTypeFloat && operand.Type != proto.LegacyTypeDouble {
-				return nil, nil, fmt.Errorf("td: twa over a %d column: %w", operand.Type, Err2xOutsideSubset)
+				// The captured window golden (ivg3/rq1) plans twa over an INT
+				// operand with a DOUBLE result; the non-window integer form has
+				// no wire golden.
+				if !(stmt.IntervalSet || stmt.SessionGap != "") || !numeric {
+					return nil, nil, fmt.Errorf("td: twa over a %d column: %w", operand.Type, Err2xOutsideSubset)
+				}
 			}
 			fn = proto.LegacyFuncTwa
 			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble

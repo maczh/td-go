@@ -25,6 +25,16 @@ type SelectStatement struct {
 	LimitSet   bool
 	Offset     int64
 	OffsetSet  bool
+	// IntervalSet marks an INTERVAL clause; Interval/IntervalOffset hold the
+	// two duration literals (in 2.6 the second argument is the offset, not
+	// the sliding). Sliding is the optional SLIDING clause literal.
+	IntervalSet    bool
+	Interval       string
+	IntervalOffset string
+	Sliding        string
+	// SessionGap marks a SESSION(ts, <dur>) clause, mutually exclusive with
+	// INTERVAL in the 2.6 grammar.
+	SessionGap string
 
 	startSet, endSet bool
 }
@@ -351,6 +361,36 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			s.next()
 		}
 	}
+	if s.tok == tokSession {
+		if err := stmt.parseSession(s); err != nil {
+			return nil, err
+		}
+	} else if s.tok == tokInterval {
+		if err := stmt.parseInterval(s); err != nil {
+			return nil, err
+		}
+	}
+	if s.tok == tokSliding {
+		// The 2.6 grammar rejects SLIDING without INTERVAL outright.
+		if !stmt.IntervalSet {
+			return nil, s.err("SLIDING requires an INTERVAL clause")
+		}
+		s.next()
+		if s.tok != tokNkLp {
+			return nil, s.err("expected ( after SLIDING")
+		}
+		s.next()
+		d, err := s.duration()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Sliding = d
+		s.next()
+		if s.tok != tokNkRp {
+			return nil, s.err("expected ) after the sliding duration")
+		}
+		s.next()
+	}
 	if s.tok == tokOrder {
 		stmt.OrderBy = true
 		s.next()
@@ -505,4 +545,88 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 	}
 	stmt.ColConds = append(stmt.ColConds, ColCond{Col: name, Op: op, Val: f})
 	return nil
+}
+
+// parseInterval consumes `INTERVAL(<dur>[, <dur>])`. The second argument of
+// the 2.6 grammar is the window offset (tscSQLParser.c parseIntervalOffset
+// reads it into intervalAttr.offset), not a sliding override.
+func (stmt *SelectStatement) parseInterval(s *scanner) error {
+	s.next()
+	if s.tok != tokNkLp {
+		return s.err("expected ( after INTERVAL")
+	}
+	s.next()
+	d, err := s.duration()
+	if err != nil {
+		return err
+	}
+	stmt.Interval, stmt.IntervalSet = d, true
+	s.next()
+	if s.tok == tokNkComma {
+		s.next()
+		off, err := s.duration()
+		if err != nil {
+			return s.err("expected an offset duration like 1s")
+		}
+		stmt.IntervalOffset = off
+		s.next()
+	}
+	if s.tok != tokNkRp {
+		return s.err("expected ) after the interval durations")
+	}
+	s.next()
+	return nil
+}
+
+// parseSession consumes `SESSION(ts, <dur>)`: only the primary timestamp
+// column carries sessions, matching validateSessionNode.
+func (stmt *SelectStatement) parseSession(s *scanner) error {
+	s.next()
+	if s.tok != tokNkLp {
+		return s.err("expected ( after SESSION")
+	}
+	s.next()
+	name, ok := s.name()
+	if !ok || !strings.EqualFold(name, "ts") {
+		return s.err("SESSION only supports the ts column")
+	}
+	s.next()
+	if s.tok != tokNkComma {
+		return s.err("SESSION needs a , <gap> argument")
+	}
+	s.next()
+	d, err := s.duration()
+	if err != nil {
+		return s.err("expected a gap duration like 2s")
+	}
+	stmt.SessionGap = d
+	s.next()
+	if s.tok != tokNkRp {
+		return s.err("expected ) after the session gap")
+	}
+	s.next()
+	return nil
+}
+
+// duration reads one `2s` style time literal: decimal digits followed by a
+// unit letter, the TK_NK_VARIABLE shape the tokenizer gives them.
+func (s *scanner) duration() (string, error) {
+	if s.tok != tokNkVariable {
+		return "", s.err("expected a duration literal like 2s")
+	}
+	w := strings.ToLower(s.word())
+	if len(w) < 2 {
+		return "", s.err("duration needs digits and a unit letter")
+	}
+	for i := 0; i < len(w)-1; i++ {
+		if w[i] < '0' || w[i] > '9' {
+			return "", s.err("duration digits expected")
+		}
+	}
+	switch w[len(w)-1] {
+	case 'a', 'u', 'b', 's', 'm', 'h', 'd', 'w', 'y', 'n':
+	default:
+		return "", s.err("unknown duration unit")
+	}
+	return w, nil
 }

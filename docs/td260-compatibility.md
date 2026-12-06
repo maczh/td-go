@@ -148,8 +148,8 @@
   double；客户端按值全局取前 k、按值升序输出 (ts,value) 多行，与 CLI 基线 top(vol,2)=80,90、
   bottom(vol,2)=10,20、子表 top(cur,2) 单行 1.1 逐格一致；top 非数值、top/bottom 混选、
   top+ORDER BY/LIMIT 越界拒绝；tagCond 与 top/bottom 可单阶段同报文下推（q7 金样，
-  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 61 组查询对 CLI 基线
-  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002、diff/csum/mavg 多行逐格、elapsed(ts)=9、percentile(cur,50)=0.550000012、apercentile(cur,50)=0.5、hyperloglog(cur/vol/ts)=10、hyperloglog(note)=1、mode(cur)=1.1、mode(note)=ab、mode(vol)=NULL、leastsquares(cur,0,1)={slop:0.100000, intercept:0.100000}、leastsquares(vol,1,2)={slop:0.500000, intercept:0.500000}、d1 单行 -nan、rate(cur)=99.999999834、irate(cur)=100.000023842、derivative(cur,1e9,1)/derivative(vol,2e9,0) 各 9 行 ~100/~2000、statecount(cur,ge,0.5)/statecount(vol,ge,5) 各 10 行 -1×4 后 1..6、stateduration 同形态尾 0×6），2.6 的 tableType
+  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 70 组查询对 CLI 基线
+  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002、diff/csum/mavg 多行逐格、elapsed(ts)=9、percentile(cur,50)=0.550000012、apercentile(cur,50)=0.5、hyperloglog(cur/vol/ts)=10、hyperloglog(note)=1、mode(cur)=1.1、mode(note)=ab、mode(vol)=NULL、leastsquares(cur,0,1)={slop:0.100000, intercept:0.100000}、leastsquares(vol,1,2)={slop:0.500000, intercept:0.500000}、d1 单行 -nan、rate(cur)=99.999999834、irate(cur)=100.000023842、derivative(cur,1e9,1)/derivative(vol,2e9,0) 各 9 行 ~100/~2000、statecount(cur,ge,0.5)/statecount(vol,ge,5) 各 10 行 -1×4 后 1..6、stateduration 同形态尾 0×6、INTERVAL/SESSION 窗口 9 形态 interval(2s)/interval(3s,1s)/sliding(1s)/v>3 混 colCond/first+last interval(3s)/first+last sliding/六聚合含 twa 1.9995…9.5/session(ts,2s)=10/session(ts,500a) 10×1），窗口报文规则按 10 组金样取证：simpleAgg@30 清零、SInterval 三值+单位字符写入（session 仅 gap@109 且 SInterval 侧清零）、算子数组单 OP_TimeWindow(11)/OP_SessionWindow(12)、STableIdInfo key 强制 INT64_MIN、fn16 TS 前置表达式自动附计划、INTERVAL 第二参数是 offset 而非 sliding；客户端复刻 C 校验（offset>=interval、interval<=0 含 100b 零刻度、µs<tsMinInterval、sliding<10ms 换算 tick、sliding>interval、interval/sliding>100、n/y 单位、session 0 间距/非 ts 列）并拒绝超级表入窗与窗口+LIMIT/ORDER BY/ts 条件/列投影/非白名单函数，2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 
 ## 结论一句话
@@ -157,7 +157,7 @@
 **TDengine 2.6 可经由本驱动 2.x native 栈（`td.Client2x`）或 REST 通道连接**：native 路径
 按 SRpcHead + MD5 摘要直连 taosd:6030，实测覆盖 CONNECT、心跳保活、库表 DDL、INSERT（含
 `USING ... TAGS` 自动建子表）、单表投影 SELECT（时间窗、ORDER BY ts、LIMIT/OFFSET）与超级表投影
-fan-out 的跨 vgroup `ORDER BY`/`LIMIT`/`OFFSET` 全局归并、超级表 LIMIT 顺腿（剩余-limit）形态；
+fan-out 的跨 vgroup `ORDER BY`/`LIMIT`/`OFFSET` 全局归并、超级表 LIMIT 顺腿（剩余-limit）形态、普通表/子表 `INTERVAL`/`SESSION` 窗口聚合（含 offset/SLIDING/colCond 混选）；
 2.6 的 taosadapter 仅有 2.x 自有 WS 桩（握手可过、查询不响应），3.x 帧也不被 2.6 taosd 接受。
 
 ## 部署

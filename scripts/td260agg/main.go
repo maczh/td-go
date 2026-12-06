@@ -105,6 +105,17 @@ func main() {
 		{"select top(vol,2) from m6 where city='h'", 1},
 		{"select ts, note from ms where note = '北京'", 1},
 		{"select note, cur from ms", 1},
+		// INTERVAL/SESSION window plans on win10 (ts 08:15:50.000+1s x10,
+		// v = 1..10); expected rows match the taos CLI baselines.
+		{"select count(*) from win10 interval(2s)", 5},
+		{"select count(*) from win10 interval(3s,1s)", 4},
+		{"select count(*) from win10 interval(2s) sliding(1s)", 11},
+		{"select count(*) from win10 where v > 3 interval(2s)", 4},
+		{"select first(v), last(v) from win10 interval(3s)", 4},
+		{"select first(v), last(v) from win10 interval(3s) sliding(1s)", 12},
+		{"select count(v), sum(v), avg(v), min(v), max(v), twa(v) from win10 interval(2s)", 5},
+		{"select count(*) from win10 session(ts,2s)", 1},
+		{"select count(*) from win10 session(ts,500a)", 10},
 	} {
 		if err := run(ctx, c, tc.sql, tc.want); err != nil {
 			fmt.Fprintln(os.Stderr, "agg failed:", err)
@@ -126,24 +137,34 @@ func main() {
 		"select twa(cur) from m6",                    // 2.6 bars twa on a super table
 		"select diff(cur) from m6",                   // 2.6 bars row functions on a super table
 		"select csum(cur) from m6",
-		"select mavg(note,2) from d10",                       // non-numeric operand
-		"select spread(note) from d10",                       // spread bars var/bool operands (2.6 rejects)
-		"select stddev(cur) from m6",                         // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
-		"select stddev(note) from d10",                       // stddev numeric-only
-		"select percentile(cur,50) from m6",                  // 2.6 bars percentile on super table queries
-		"select apercentile(cur,50) from m6",                 // same for apercentile
-		"select hyperloglog(cur) from m6",                    // stable hll takes the 0x16 multi-round BINARY-partial plan
-		"select mode(vol) from m6",                           // stable mode takes the 0x16 multi-round BINARY-partial plan
-		"select mode(ts) from off10",                         // 2.6 bars mode over the primary timestamp
-		"select leastsquares(cur,0,1) from m6",               // 2.6 bars leastsquares on super table queries
-		"select rate(cur) from m6",                           // stable rate takes the 0x16 multi-round BINARY-partial plan
-		"select irate(cur) from m6",                          // same for irate
-		"select derivative(cur,1000000000,1) from m6",        // 2.6 bars derivative on a super table directly
-		"select rate(note) from d10",                         // rate/irate/derivative are numeric-only
-		"select derivative(cur,1000000,1) from off10",        // under one second of ticks (tscSQLParser msg10)
-		"select statecount(cur,ge,0.5) from m6",              // 2.6 bars state functions on a super table
-		"select statecount(note,ge,5) from d10",              // state functions are numeric-only
-		"select statecount(cur,ge,0.5), count(*) from off10", // row functions have no mixed-aggregate plan
+		"select mavg(note,2) from d10",                                      // non-numeric operand
+		"select spread(note) from d10",                                      // spread bars var/bool operands (2.6 rejects)
+		"select stddev(cur) from m6",                                        // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(note) from d10",                                      // stddev numeric-only
+		"select percentile(cur,50) from m6",                                 // 2.6 bars percentile on super table queries
+		"select apercentile(cur,50) from m6",                                // same for apercentile
+		"select hyperloglog(cur) from m6",                                   // stable hll takes the 0x16 multi-round BINARY-partial plan
+		"select mode(vol) from m6",                                          // stable mode takes the 0x16 multi-round BINARY-partial plan
+		"select mode(ts) from off10",                                        // 2.6 bars mode over the primary timestamp
+		"select leastsquares(cur,0,1) from m6",                              // 2.6 bars leastsquares on super table queries
+		"select rate(cur) from m6",                                          // stable rate takes the 0x16 multi-round BINARY-partial plan
+		"select irate(cur) from m6",                                         // same for irate
+		"select derivative(cur,1000000000,1) from m6",                       // 2.6 bars derivative on a super table directly
+		"select rate(note) from d10",                                        // rate/irate/derivative are numeric-only
+		"select derivative(cur,1000000,1) from off10",                       // under one second of ticks (tscSQLParser msg10)
+		"select statecount(cur,ge,0.5) from m6",                             // 2.6 bars state functions on a super table
+		"select statecount(note,ge,5) from d10",                             // state functions are numeric-only
+		"select statecount(cur,ge,0.5), count(*) from off10",                // row functions have no mixed-aggregate plan
+		"select count(*) from win10 interval(2s,3s)",                        // offset not shorter than interval (parseIntervalOffset msg2)
+		"select count(*) from win10 interval(100b)",                         // nano gap converts to zero ms ticks
+		"select count(*) from win10 interval(2n)",                           // natural month interval has no captured plan
+		"select count(*) from win10 interval(2y) sliding(1s)",               // sliding bars natural months
+		"select count(*) from m6 interval(2s)",                              // windowed super table fan-out has no captured plan
+		"select count(*) from win10 interval(2s) limit 2",                   // window + limit operator sequence has no captured plan
+		"select count(*) from win10 interval(2s) order by ts desc",          // window + order has no captured plan
+		"select count(*) from win10 where ts >= 1796544950000 interval(2s)", // window + ts bound has no captured plan
+		"select ts, v from win10 interval(2s)",                              // window over projected columns keeps the tsBuf plan
+		"select top(v,2) from win10 interval(2s)",                           // window + top has no captured plan
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -475,6 +496,148 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return err
 		}
 		return wantFloat(got, 1, 1.5, 1e-9)
+	}
+	// Window plan value checks against the CLI baselines. win10 starts at
+	// 1796544950000 ms (08:15:50.000) with v = 1..10 one row per second.
+	const win0 = int64(1796544950000)
+	wantRow := func(r int, ts int64) error {
+		if v, ok := got[r][0].(int64); !ok || v != ts {
+			return fmt.Errorf("row %d ts = %v, want %d", r, got[r][0], ts)
+		}
+		return nil
+	}
+	switch sql {
+	case "select count(*) from win10 interval(2s)":
+		for r := range got {
+			if err := wantRow(r, win0+int64(2000*r)); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 1, 2); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select count(*) from win10 interval(3s,1s)":
+		wantC := []int64{2, 3, 3, 2}
+		for r := range got {
+			if err := wantRow(r, win0-1000+int64(3000*r)); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 1, wantC[r]); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select count(*) from win10 interval(2s) sliding(1s)":
+		for r := range got {
+			if err := wantRow(r, win0-1000+int64(1000*r)); err != nil {
+				return err
+			}
+			want := int64(2)
+			if r == 0 || r == 10 {
+				want = 1
+			}
+			if err := wantCellInt(got, r, 1, want); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select count(*) from win10 where v > 3 interval(2s)":
+		wantC := []int64{1, 2, 2, 2}
+		for r := range got {
+			if err := wantRow(r, win0+2000+int64(2000*r)); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 1, wantC[r]); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select first(v), last(v) from win10 interval(3s)":
+		for r := range got {
+			if err := wantRow(r, win0-2000+int64(3000*r)); err != nil {
+				return err
+			}
+			// 窗口 [48+3r, 51+3r) 内 ts 50..59：首行 r=0 落在 50(v1)，其余落在 48+3r(v=3r-1)
+			f := int64(3*r - 1)
+			if r == 0 {
+				f = 1
+			}
+			if err := wantCellInt(got, r, 1, f); err != nil {
+				return err
+			}
+			l := int64(3*r + 1)
+			if l > 10 {
+				l = 10
+			}
+			if err := wantCellInt(got, r, 2, l); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select first(v), last(v) from win10 interval(3s) sliding(1s)":
+		for r := range got {
+			if err := wantRow(r, win0-2000+int64(1000*r)); err != nil {
+				return err
+			}
+			f := int64(r - 1)
+			if f < 1 {
+				f = 1
+			}
+			l := int64(r + 1)
+			if l > 10 {
+				l = 10
+			}
+			if err := wantCellInt(got, r, 1, f); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 2, l); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select count(v), sum(v), avg(v), min(v), max(v), twa(v) from win10 interval(2s)":
+		// 与 taos CLI 基线一致：末窗 [58,60) 的 twa 恰为 (9+10)/2，其余窗因积分止于 2s-0.5ms 而略偏移
+		wantTwa := []float64{1.9995, 3.9995, 5.9995, 7.9995, 9.5}
+		for r := range got {
+			if err := wantRow(r, win0+int64(2000*r)); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 1, 2); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 2, int64(4*r+3)); err != nil {
+				return err
+			}
+			if err := wantCellFloat(got, r, 3, float64(4*r+3)/2, 1e-9); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 4, int64(2*r+1)); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 5, int64(2*r+2)); err != nil {
+				return err
+			}
+			if err := wantCellFloat(got, r, 6, wantTwa[r], 1e-4); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select count(*) from win10 session(ts,2s)":
+		if err := wantRow(0, win0); err != nil {
+			return err
+		}
+		return wantCellInt(got, 0, 1, 10)
+	case "select count(*) from win10 session(ts,500a)":
+		for r := range got {
+			if err := wantRow(r, win0+int64(1000*r)); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 1, 1); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	return nil
 }

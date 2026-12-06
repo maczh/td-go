@@ -283,3 +283,48 @@ func TestParseSimpleSelectOrderLimitOffset(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSimpleSelectWindow(t *testing.T) {
+	for _, tc := range []struct {
+		sql                                    string
+		interval, off, sliding, sessionGapText string
+	}{
+		{"select count(*) from t interval(2s)", "2s", "", "", ""},
+		{"select count(*) from t interval(3s,1s)", "3s", "1s", "", ""},
+		{"select count(*) from t interval(2s) sliding(1s)", "2s", "", "1s", ""},
+		{"select count(*) from t where v > 3 interval(2s)", "2s", "", "", ""},
+		{"select count(*) from t session(ts,2s)", "", "", "", "2s"},
+		{"select count(*) from t session(ts,500a)", "", "", "", "500a"},
+		{"SELECT count(v) FROM t INTERVAL(100b)", "100b", "", "", ""},
+	} {
+		stmt, err := ParseSimpleSelect(tc.sql)
+		if err != nil {
+			t.Errorf("%q: %v", tc.sql, err)
+			continue
+		}
+		if stmt.Interval != tc.interval || stmt.IntervalOffset != tc.off ||
+			stmt.Sliding != tc.sliding || stmt.SessionGap != tc.sessionGapText ||
+			stmt.IntervalSet != (tc.interval != "") {
+			t.Errorf("%q: interval=%q off=%q sliding=%q session=%q", tc.sql,
+				stmt.Interval, stmt.IntervalOffset, stmt.Sliding, stmt.SessionGap)
+		}
+	}
+	for _, bad := range []string{
+		"select count(*) from t sliding(1s)",
+		"select count(*) from t session(ts,2000)",
+		"select count(*) from t session(v,2s)",
+		"select count(*) from t session(ts)",
+		"select count(*) from t session(ts,2s,3s)",
+		"select count(*) from t interval(2x)",
+		"select count(*) from t interval(ab)",
+		"select count(*) from t interval(1000)",
+		"select count(*) from t interval(2s fill none)",
+		"select count(*) from t interval(2s) interval(3s)",
+		"select count(*) from t interval(2s) sliding",
+		"select count(*) from t interval(2s) sliding(1s) extra",
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q parsed, want syntax error", bad)
+		}
+	}
+}
