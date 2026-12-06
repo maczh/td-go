@@ -44,8 +44,11 @@ func (e *LegacyRPCError) Error() string {
 	return fmt.Sprintf("proto: legacy rpc error 0x%08x", uint32(e.Code))
 }
 
-// ProbeLegacy establishes the server-side RPC connection state used by the 2.x
-// C client before CONNECT. The probe body is the four-byte code field.
+// ProbeLegacy sends the 2.6.0.12 PROBE_CONN liveness message. The C client
+// uses it while a query is in flight (rpcSendProbe), not before CONNECT: on a
+// fresh connection the server-side conn has no chandle yet, so the probe
+// response fails to send (observed live as "failed to send, msgLen:88
+// written:-1") and the client just times out.
 func (c *LegacyConn) ProbeLegacy(ctx context.Context) error {
 	_, _, err := c.Do(ctx, LegacyRequest{MsgType: legacyProbeMsg, Body: make([]byte, 4)})
 	if err == nil {
@@ -54,14 +57,9 @@ func (c *LegacyConn) ProbeLegacy(ctx context.Context) error {
 	return err
 }
 
-// ConnectLegacy performs the TDengine 2.x client handshake in the same order as
-// the C client: establish the RPC peer state, then authenticate CONNECT.
+// ConnectLegacy performs the TDengine 2.x client handshake: the authenticated
+// CONNECT message, exactly as taosConnectImpl sends it on the fresh socket.
 func (c *LegacyConn) ConnectLegacy(ctx context.Context, req LegacyConnectReq) (LegacyConnectRsp, error) {
-	if !c.probed {
-		if err := c.ProbeLegacy(ctx); err != nil {
-			return LegacyConnectRsp{}, err
-		}
-	}
 	_, body, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgConnect, Body: EncodeLegacyConnectReq(req)})
 	if err != nil {
 		return LegacyConnectRsp{}, err
@@ -140,10 +138,10 @@ func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader
 	copy(h.User[:], c.user)
 	var frame []byte
 	// rpcAddAuthPart: while the link is not yet secured, every request carries an
-	// SRpcDigest (network-order timestamp + MD5(secret||head+cont+ts||secret)).
-	// The probe handshake never authenticates, matching the C probe path which
-	// bypasses rpcAddAuthPart.
-	if c.password != "" && !c.secured && req.MsgType != legacyProbeMsg {
+	// SRpcDigest (network-order timestamp + MD5(secret||head+cont+ts||secret)),
+	// including the PROBE_CONN handshake: a probe sent without a digest is
+	// dropped by 2.6.0.12 (observed as an immediate server-side close).
+	if c.password != "" && !c.secured {
 		h.SPI = 1
 		h.MsgLen += legacyDigestLen
 		head := EncodeLegacyRPCHeader(h)
@@ -265,6 +263,122 @@ func (c *LegacyConn) FetchLegacy(ctx context.Context, qhandle uint64, free bool)
 		return LegacyRetrieveRsp{}, err
 	}
 	return DecodeLegacyRetrieveRsp(body)
+}
+
+// retrieveLegacy fetches the next block of an mnode-side result (SHOW) via
+// CM_RETRIEVE, mirroring tscBuildRetrieveFromMgmtMsg.
+func (c *LegacyConn) retrieveLegacy(ctx context.Context, qhandle uint64, free bool) (LegacyRetrieveRsp, error) {
+	var flag uint16
+	if free {
+		flag = 1
+	}
+	_, body, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgRetrieve, Body: EncodeLegacyRetrieveReq(LegacyRetrieveReq{ContLen: LegacyRetrieveReqLen, QHandle: qhandle, Free: flag})})
+	if err != nil {
+		return LegacyRetrieveRsp{}, err
+	}
+	return DecodeLegacyRetrieveRsp(body)
+}
+
+// CreateDB issues CM_CREATE_DB(61). Full names are "acctId.dbName"; zero
+// option fields mean "server default".
+func (c *LegacyConn) CreateDB(ctx context.Context, req LegacyCreateDBReq) error {
+	if !c.Connected() {
+		return ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyCreateDB(req)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.Do(ctx, LegacyRequest{MsgType: LegacyMsgCreateDb, Body: body})
+	return err
+}
+
+// DropDB issues CM_DROP_DB(65).
+func (c *LegacyConn) DropDB(ctx context.Context, db string, ignoreNotExists bool) error {
+	if !c.Connected() {
+		return ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyDropDB(db, ignoreNotExists)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.Do(ctx, LegacyRequest{MsgType: LegacyMsgDropDb, Body: body})
+	return err
+}
+
+// UseDB issues CM_USE_DB(69). The 2.x server tracks the session default
+// database, so later unqualified names resolve against it.
+func (c *LegacyConn) UseDB(ctx context.Context, db string) error {
+	if !c.Connected() {
+		return ErrLegacyNotConnected
+	}
+	_, _, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgUseDb, Body: LegacyUseDB(db)})
+	return err
+}
+
+// CreateTable issues CM_CREATE_TABLE(75) for a normal or super table. Tags are
+// the trailing schema fields, as tscBuildCreateTableMsg serializes them.
+func (c *LegacyConn) CreateTable(ctx context.Context, table string, cols, tags []LegacyField, ignoreExists bool, sql string) error {
+	if !c.Connected() {
+		return ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyCreateTable(table, cols, tags, ignoreExists, sql)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.Do(ctx, LegacyRequest{MsgType: LegacyMsgCreateTb, Body: body})
+	return err
+}
+
+// DropTable issues CM_DROP_TABLE(77).
+func (c *LegacyConn) DropTable(ctx context.Context, table string, isSuper, ignoreNotExists bool) error {
+	if !c.Connected() {
+		return ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyDropTable(table, isSuper, ignoreNotExists)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.Do(ctx, LegacyRequest{MsgType: LegacyMsgDropTb, Body: body})
+	return err
+}
+
+// AlterTable issues CM_ALTER_TABLE(79).
+func (c *LegacyConn) AlterTable(ctx context.Context, table, db string, op uint16, fields []LegacyField, tagVals []byte) error {
+	if !c.Connected() {
+		return ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyAlterTable(table, db, op, fields, tagVals)
+	if err != nil {
+		return err
+	}
+	_, _, err = c.Do(ctx, LegacyRequest{MsgType: LegacyMsgAlterTb, Body: body})
+	return err
+}
+
+// Show issues CM_SHOW(91) and returns the result schema and handle; rows are
+// drained with ShowRows.
+func (c *LegacyConn) Show(ctx context.Context, showType uint8, db, pattern string) (LegacyShowRsp, error) {
+	if !c.Connected() {
+		return LegacyShowRsp{}, ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyShow(showType, db, pattern)
+	if err != nil {
+		return LegacyShowRsp{}, err
+	}
+	_, rsp, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgShow, Body: body})
+	if err != nil {
+		return LegacyShowRsp{}, err
+	}
+	return DecodeLegacyShowRsp(rsp)
+}
+
+// ShowRows drains one CM_RETRIEVE(93) batch for a Show handle.
+func (c *LegacyConn) ShowRows(ctx context.Context, qhandle uint64) (LegacyRetrieveRsp, error) {
+	if !c.Connected() {
+		return LegacyRetrieveRsp{}, ErrLegacyNotConnected
+	}
+	return c.retrieveLegacy(ctx, qhandle, false)
 }
 
 // QueryLegacy sends a caller-encoded SQueryTableMsg and returns its query
