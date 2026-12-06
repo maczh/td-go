@@ -43,7 +43,7 @@ response types before handing data to a decoder.
 | CONNECT(43/44) | `proto/legacy_connect.go` | 实服 acctID/版本正确返回 |
 | CREATE/DROP/USE DB、CREATE/DROP/ALTER TABLE、TABLE_META、SHOW/RETRIEVE | `proto/legacy_ddl.go`、`legacy_show.go` | `scripts/td260ddl/` 全步骤 |
 | SUBMIT(1) SMemRow/块编码（含 NULL、BINARY、自动建子表 KV/TagData） | `proto/legacy_submit.go` | `scripts/td260insert/` 写后读回一致 |
-| QUERY(3/4) SQueryTableMsg 规划器 | `proto/legacy_query_msg.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B 三组独立金样） |
+| QUERY(3/4) SQueryTableMsg 规划器（含 colCond 表达式树 blob：EXPR/COL/VALUE 节点、native-LE、tableCols 追加过滤列） | `proto/legacy_query_msg.go`、`legacy_expr.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B；另有 5 组 colCond 报文金样：int/float/AND/BINARY/超级表 AND fan-out） |
 | TABLES_META(87/88) 批量元数据 + 超级表 vgroup 清单（LZ4 one-stage 压缩响应、native-LE contLen/rawLen） | `proto/legacy_multimeta.go` | 金样解码字节闭合（fan6：vgroups 6/7/8 @ td260c1:6030），实服 `scripts/td260fan/` 端到端通过 |
 | FETCH(5/6) SRetrieveTableRsp 结果块（LE 列存、VARSTR/NChar、NULL 哨兵、STableIdInfo 续扫键） | `proto/legacy_query.go`、`legacy_query_msg.go` | 实服多块、空值、BINARY、边界窗全部读回正确 |
 | HEARTBEAT(103/104) | `proto/legacy_heartbeat.go` | 会话保活、HB 后继续出数 |
@@ -59,8 +59,13 @@ SQueryTableMsg（queryType=SUBQUERY|STABLE_QUERY|PROJECTION、tid=0、stableQuer
 C client 的全局归并（`ORDER BY`/`LIMIT` 跨 vgroup）未移植，此类语句直接拒绝）、
 `INSERT ... VALUES`（含
 `USING stable TAGS(...)` 自动建子表、`now`）、库表 DDL（`CREATE/DROP DATABASE`、
-`DROP TABLE`，建表走结构化 `CreateTable`）。超级表聚合、tag 过滤、列条件（colCond）下推、
+`DROP TABLE`，建表走结构化 `CreateTable`）、**列条件（colCond）下推**（
+`WHERE col <op> 字面量` 的 AND 链——比较符 `< > = <= >=`，字面量整数→BIGINT、
+小数→DOUBLE、字符串→BINARY（限 BINARY 列）、布尔→BOOL；与时间窗混用时 ts 条件仍走
+skey/ekey；过滤列不在投影时自动追加进 tableCols；`!=`、tag 列、NCHAR 列等
+未取证形态返回 `Err2xOutsideSubset`）。超级表聚合、tag 过滤（tagCond）、
 `INTERVAL/SESSION/STATE_WINDOW`、FETCH 的 LZ4 压缩载荷与服务端 `free` 提前释放尚未移植。
+实服验收 `scripts/td260col/`：9 组 colCond 查询与 taos CLI 基线逐行一致（含 fan-out 6 行 3 fetch）。
 注意 2.6 的 tableType 枚举为 super=0/child=1/normal=2（taosdef.h），与 3.x 不同。
 ## 目标与约束
 

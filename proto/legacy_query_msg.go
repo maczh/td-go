@@ -7,10 +7,12 @@ import (
 )
 
 // LegacyQueryInput describes the minimal 2.x vnode projection query:
-// select <cols> from <table> [where ts range] [order] [limit/offset].
-// It mirrors the sections tscBuildQueryMsg serializes for a single-table
-// TSDB_FUNC_PRJ plan; anything beyond that (tags, group-by, fill, tsBuf rows,
-// column conditions, UDFs, second-stage output) is fixed to the empty form.
+// select <cols> from <table> [where ts range and/or column conditions]
+// [order] [limit/offset]. It mirrors the sections tscBuildQueryMsg serializes
+// for a single-table TSDB_FUNC_PRJ plan; anything beyond that (tags, group-by,
+// fill, tsBuf rows, UDFs, second-stage output) is fixed to the empty form.
+// Column conditions ride the colCond expr-tree blob between tableCols and the
+// expression blocks.
 type LegacyQueryInput struct {
 	VGroupId int32
 	UID      uint64
@@ -38,6 +40,13 @@ type LegacyQueryInput struct {
 	// vnode receives SUBQUERY|STABLE_QUERY in queryType instead of the
 	// single-table TABLE_QUERY form.
 	StableScan bool
+	// ReadCols is the tableCols section: every column the vnode must load,
+	// which is the projection plus any column only the ColCond filter
+	// references. Nil means the projection alone.
+	ReadCols []LegacyQueryCol
+	// ColCond is the serialized condition tree (EncodeLegacyExprTree) pushed
+	// to the vnode; empty means no column filter.
+	ColCond []byte
 }
 
 // LegacyQueryCol is one projected column: the same entry is written to the
@@ -74,9 +83,13 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if len(in.SQL) > 1<<20 {
 		return nil, fmt.Errorf("proto: legacy query sql too long: %d", len(in.SQL))
 	}
-	n := len(in.Cols)
-	// The output expression list is tableCols plus the tbname pseudo-column
-	// (super-table scans only); tableCols keeps the real columns alone.
+	readCols := in.ReadCols
+	if readCols == nil {
+		readCols = in.Cols
+	}
+	n := len(readCols)
+	// The output expression list is the projection plus the tbname
+	// pseudo-column (super-table scans only); tableCols is the read set.
 	exprs := in.Cols
 	if in.IncludeTbname {
 		exprs = append([]LegacyQueryCol{{ColID: -1, Type: int16(LegacyTypeBinary), Bytes: 195}}, in.Cols...)
@@ -96,10 +109,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if in.Limit > 0 || in.Offset > 0 {
 		numOps = 2
 	}
-	// section starts follow the client build cursor: tableCols, colCond (empty),
-	// numOfOutput SSqlExpr blocks, one STableIdInfo, the operator array, SQL, TLVs.
+	// section starts follow the client build cursor: tableCols, colCond,
+	// numOfOutput SSqlExpr blocks, one STableIdInfo, the operator array, SQL,
+	// TLVs.
 	offCols := legacyQueryFixedLen
-	offExpr := offCols + n*legacyColumnInfoLen
+	offCond := offCols + n*legacyColumnInfoLen
+	offExpr := offCond + len(in.ColCond)
 	offTableId := offExpr + len(exprs)*legacyExprBlockLen
 	offOperator := offTableId + legacyTableIdInfoLen
 	offSQL := offOperator + 4*numOps
@@ -144,8 +159,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint32(b[77:], uint32(in.TzOffsetSeconds)) // SInterval.tz
 	// interval units/intervals @81..108 and sliding window @109..124 stay zero
 	// (sliding defaults to the whole window, primaryColId=0).
-	// tagCondLen@125 colCondLen@129 numOfGroupCols@133 orderByIdx@135
+	// tagCondLen@125 numOfGroupCols@133 orderByIdx@135
 	// groupOrderType@137 vgroupLimit@139 prjOrder@147: zero.
+	binary.BigEndian.PutUint32(b[129:], uint32(len(in.ColCond))) // colCondLen
 	be64(149, limit)
 	be64(157, in.Offset)
 	qType := uint32(legacyQueryTypeTablePrj)
@@ -163,12 +179,13 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint32(b[217:], 1)              // tableScanOperator: OP_TableScan
 	// udfNum@221 udfContentOffset@225 udfContentLen@229: zero.
 
-	for i, c := range in.Cols {
+	for i, c := range readCols {
 		o := offCols + i*legacyColumnInfoLen
 		be16(o, c.ColID)
 		be16(o+2, c.Type)
 		be16(o+4, int16(c.Bytes))
 	}
+	copy(b[offCond:], in.ColCond)
 
 	for i, c := range exprs {
 		o := offExpr + i*legacyExprBlockLen

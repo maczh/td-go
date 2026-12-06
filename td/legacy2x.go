@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -373,12 +374,17 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if err != nil {
 		return nil, err
 	}
+	colCond, extraCols, err := colCondOf(stmt, meta)
+	if err != nil {
+		return nil, err
+	}
 	cols := make([]proto.LegacyQueryCol, len(selected))
 	fields := make([]Field, len(selected))
 	for i, col := range selected {
 		cols[i] = proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes)}
 		fields[i] = Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)}
 	}
+	readCols := append(append([]proto.LegacyQueryCol{}, cols...), extraCols...)
 	if withTbname {
 		fields = append([]Field{{Name: "tbname", Type: types.Binary, Bytes: 195}}, fields...)
 	}
@@ -413,7 +419,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			// tscBuildQueryMsg for a subgroup: the stable uid with tid 0, one
 			// identical message per vgroup except the vgroup id.
 			body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
-				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, SQL: sql,
+				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, ReadCols: readCols, ColCond: colCond, SQL: sql,
 				Skey: skey, Ekey: ekey, Order: order,
 				IncludeTbname: withTbname, StableScan: true,
 			})
@@ -428,7 +434,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		}
 	} else {
 		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
-			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, SQL: sql,
+			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, ReadCols: readCols, ColCond: colCond, SQL: sql,
 			Skey: skey, Ekey: ekey, Order: order,
 			Limit: limitOf(stmt),
 		})
@@ -456,6 +462,130 @@ func limitOf(stmt *par.SelectStatement) int64 {
 		return stmt.Limit
 	}
 	return 0
+}
+
+// colCondOf serializes the ANDed column conditions of a parsed SELECT into
+// the 2.x colCond expr tree, mirroring getColQueryCondExpr: comparisons go to
+// relational EXPR nodes joined left-deep by AND, literals keep their written
+// type (integers BIGINT, decimals DOUBLE, strings BINARY, bools BOOL), and
+// every referenced column joins the vnode read set even when the projection
+// does not return it.
+func colCondOf(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]byte, []proto.LegacyQueryCol, error) {
+	if len(stmt.ColConds) == 0 {
+		return nil, nil, nil
+	}
+	var root *proto.LegacyExprNode
+	var extra []proto.LegacyQueryCol
+	for _, c := range stmt.ColConds {
+		field := -1
+		for i, cd := range meta.Columns {
+			if strings.EqualFold(cd.Name, c.Col) {
+				field = i
+				break
+			}
+		}
+		if field < 0 {
+			for _, tg := range meta.Tags {
+				if strings.EqualFold(tg.Name, c.Col) {
+					return nil, nil, fmt.Errorf("td: condition on tag %q needs the 2.x tagCond pushdown: %w", c.Col, Err2xOutsideSubset)
+				}
+			}
+			return nil, nil, fmt.Errorf("td: condition column %q is not in the table schema: %w", c.Col, Err2xOutsideSubset)
+		}
+		col := meta.Columns[field]
+		op, err := legacyRelOp(c.Op)
+		if err != nil {
+			return nil, nil, err
+		}
+		val, err := legacyCondVal(col, c.Val)
+		if err != nil {
+			return nil, nil, err
+		}
+		node := &proto.LegacyExprNode{
+			Op:    op,
+			Left:  &proto.LegacyExprNode{Col: &proto.LegacyExprCol{ColID: col.ColId, Type: col.Type, Bytes: uint16(col.Bytes), Name: col.Name}},
+			Right: val,
+		}
+		if root == nil {
+			root = node
+		} else {
+			root = &proto.LegacyExprNode{Op: proto.LegacyRelationAnd, Left: root, Right: node}
+		}
+		inProj := false
+		for _, sc := range stmt.Columns {
+			if strings.EqualFold(sc, col.Name) {
+				inProj = true
+				break
+			}
+		}
+		if !stmt.AllColumns && !inProj && !containsColID(extra, col.ColId) {
+			extra = append(extra, proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes)})
+		}
+	}
+	blob, err := proto.EncodeLegacyExprTree(root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("td: 2.x colCond: %w", err)
+	}
+	return blob, extra, nil
+}
+
+func containsColID(cols []proto.LegacyQueryCol, id int16) bool {
+	for _, c := range cols {
+		if c.ColID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func legacyRelOp(op par.CondOp) (uint8, error) {
+	switch op {
+	case par.CondLt:
+		return proto.LegacyRelLess, nil
+	case par.CondGt:
+		return proto.LegacyRelGreater, nil
+	case par.CondEq:
+		return proto.LegacyRelEqual, nil
+	case par.CondLe:
+		return proto.LegacyRelLessEqual, nil
+	case par.CondGe:
+		return proto.LegacyRelGreaterEq, nil
+	}
+	return 0, fmt.Errorf("td: condition operator %d: %w", op, Err2xOutsideSubset)
+}
+
+func legacyCondVal(col proto.LegacyField, f par.Field) (*proto.LegacyExprNode, error) {
+	variant := &proto.LegacyExprVal{}
+	switch f.Kind {
+	case par.FieldInt:
+		n, err := strconv.ParseInt(f.Text, 0, 64)
+		if err != nil {
+			return nil, fmt.Errorf("td: integer condition value %q: %w", f.Text, err)
+		}
+		variant.NType, variant.I64 = uint32(proto.LegacyTypeBigInt), n
+	case par.FieldFloat:
+		v, err := strconv.ParseFloat(f.Text, 64)
+		if err != nil {
+			return nil, fmt.Errorf("td: float condition value %q: %w", f.Text, err)
+		}
+		variant.NType, variant.I64 = uint32(proto.LegacyTypeDouble), int64(math.Float64bits(v))
+	case par.FieldStr:
+		if col.Type != proto.LegacyTypeBinary {
+			return nil, fmt.Errorf("td: string condition on a %d column: %w", col.Type, Err2xOutsideSubset)
+		}
+		variant.NType, variant.Text = uint32(proto.LegacyTypeBinary), f.Text
+	case par.FieldBool:
+		if col.Type != proto.LegacyTypeBool {
+			return nil, fmt.Errorf("td: bool condition on a %d column: %w", col.Type, Err2xOutsideSubset)
+		}
+		variant.NType = uint32(proto.LegacyTypeBool)
+		if f.Text == "true" {
+			variant.I64 = 1
+		}
+	default:
+		return nil, fmt.Errorf("td: condition value kind %d: %w", f.Kind, Err2xOutsideSubset)
+	}
+	return &proto.LegacyExprNode{Val: variant}, nil
 }
 
 // select2xColumns resolves the projection against the table schema. SELECT *

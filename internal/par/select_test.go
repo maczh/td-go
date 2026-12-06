@@ -31,10 +31,26 @@ func TestParseSimpleSelect(t *testing.T) {
 }
 
 func TestParseSimpleSelectRejectsUnplannedClauses(t *testing.T) {
-	for _, sql := range []string{"select ts from t where sample > 1", "select count(*) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
+	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select count(*) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
 		if _, err := ParseSimpleSelect(sql); err == nil {
 			t.Errorf("%q was accepted without a plan node", sql)
 		}
+	}
+}
+
+func TestParseSimpleSelectColConds(t *testing.T) {
+	got, err := ParseSimpleSelect("select ts, cur from t where cur > 2.5 and vol < 90")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.ColConds) != 2 {
+		t.Fatalf("got %+v", got.ColConds)
+	}
+	if got.ColConds[0] != (ColCond{Col: "cur", Op: CondGt, Val: Field{Kind: FieldFloat, Text: "2.5"}}) {
+		t.Errorf("first cond = %+v", got.ColConds[0])
+	}
+	if got.ColConds[1] != (ColCond{Col: "vol", Op: CondLt, Val: Field{Kind: FieldInt, Text: "90"}}) {
+		t.Errorf("second cond = %+v", got.ColConds[1])
 	}
 }
 

@@ -3,6 +3,7 @@ package par
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/maczh/td-go/v2/errs"
 )
@@ -16,9 +17,32 @@ type SelectStatement struct {
 	AllColumns bool
 	StartKey   *int64
 	EndKey     *int64
+	ColConds   []ColCond
 	OrderDesc  bool
 	Limit      int64
 	LimitSet   bool
+
+	startSet, endSet bool
+}
+
+// CondOp is a stored-column comparison operator of a WHERE condition.
+type CondOp uint8
+
+const (
+	CondLt CondOp = iota + 1
+	CondGt
+	CondEq
+	CondLe
+	CondGe
+	CondNe
+)
+
+// ColCond is one `column <op> literal` condition. Conditions joined by AND
+// form a chain; the driver serializes the whole chain as one expr tree.
+type ColCond struct {
+	Col string
+	Op  CondOp
+	Val Field
 }
 
 func IsSelectStatement(sql string) bool {
@@ -76,52 +100,12 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 	}
 	if s.tok == tokWhere {
 		s.next()
-		name, ok := s.name()
-		if !ok || name != "ts" {
-			return nil, s.err("WHERE only supports ts")
-		}
-		s.next()
-		if s.tok != tokNkGe && s.tok != tokNkGt {
-			return nil, s.err("expected timestamp lower bound")
-		}
-		inclusive := s.tok == tokNkGe
-		s.next()
-		n, err := strconv.ParseInt(s.word(), 10, 64)
-		if err != nil {
-			return nil, s.err("expected timestamp integer")
-		}
-		if s.tok != tokNkInteger {
-			return nil, s.err("expected timestamp integer")
-		}
-		stmt.StartKey = new(int64)
-		*stmt.StartKey = n
-		if !inclusive {
-			*stmt.StartKey++
-		}
-		s.next()
-		if s.tok == tokAnd {
-			s.next()
-			name, ok = s.name()
-			if !ok || name != "ts" {
-				return nil, s.err("WHERE only supports ts")
+		for {
+			if err := stmt.parseWhereCond(s); err != nil {
+				return nil, err
 			}
-			s.next()
-			inclusive = s.tok == tokNkLe
-			if s.tok != tokNkLe && s.tok != tokNkLt {
-				return nil, s.err("expected timestamp upper bound")
-			}
-			s.next()
-			if s.tok != tokNkInteger {
-				return nil, s.err("expected timestamp integer")
-			}
-			n, err = strconv.ParseInt(s.word(), 10, 64)
-			if err != nil {
-				return nil, s.err("expected timestamp integer")
-			}
-			stmt.EndKey = new(int64)
-			*stmt.EndKey = n
-			if !inclusive {
-				*stmt.EndKey--
+			if s.tok != tokAnd {
+				break
 			}
 			s.next()
 		}
@@ -167,4 +151,87 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 		return nil, fmt.Errorf("%w: SELECT needs at least one column", errs.TscSqlSyntaxError)
 	}
 	return stmt, nil
+}
+
+// parseWhereCond consumes one ANDed WHERE condition: a ts bound goes to the
+// scan window, every other `column <op> literal` to the ColConds chain the
+// driver pushes down as the 2.x colCond expr tree.
+func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
+	name, ok := s.name()
+	if !ok {
+		return s.err("expected a column name in WHERE")
+	}
+	s.next()
+	var op CondOp
+	switch s.tok {
+	case tokNkLt:
+		op = CondLt
+	case tokNkGt:
+		op = CondGt
+	case tokNkEq:
+		op = CondEq
+	case tokNkLe:
+		op = CondLe
+	case tokNkGe:
+		op = CondGe
+	case tokNkNe, tokNkBangNe:
+		op = CondNe
+	default:
+		return s.err("expected a comparison operator in WHERE")
+	}
+	s.next()
+	f, err := s.field()
+	if err != nil {
+		return err
+	}
+	s.next()
+	if strings.EqualFold(name, "ts") {
+		if f.Kind != FieldInt {
+			return s.err("expected timestamp integer")
+		}
+		n, perr := strconv.ParseInt(f.Text, 10, 64)
+		if perr != nil {
+			return s.err("expected timestamp integer")
+		}
+		switch op {
+		case CondGe, CondGt, CondEq:
+			if stmt.startSet {
+				return s.err("duplicate ts lower bound")
+			}
+			lo := n
+			if op == CondGt {
+				lo++
+			}
+			stmt.StartKey = &lo
+			stmt.startSet = true
+			if op == CondEq {
+				hi := n
+				stmt.EndKey = &hi
+				stmt.endSet = true
+			}
+		case CondLe, CondLt:
+			if stmt.endSet {
+				return s.err("duplicate ts upper bound")
+			}
+			hi := n
+			if op == CondLt {
+				hi--
+			}
+			stmt.EndKey = &hi
+			stmt.endSet = true
+		default:
+			return s.err("ts does not support that operator")
+		}
+		return nil
+	}
+	if op == CondNe {
+		return s.err("column != needs a plan node outside the native subset")
+	}
+	switch f.Kind {
+	case FieldInt, FieldFloat, FieldStr, FieldBool:
+	default:
+		return s.err("WHERE value needs an integer, float, string, or bool literal")
+	}
+	stmt.ColConds = append(stmt.ColConds, ColCond{Col: name, Op: op, Val: f})
+	return nil
 }
