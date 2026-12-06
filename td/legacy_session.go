@@ -48,9 +48,9 @@ func (s *legacySession) query(ctx context.Context, body []byte) (proto.LegacyQue
 	return s.conn.QueryLegacy(ctx, body)
 }
 
-func (s *legacySession) fetch(ctx context.Context, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
+func (s *legacySession) fetch(ctx context.Context, vgroup int32, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
 	if s == nil || s.conn == nil {
 		return proto.LegacyRetrieveRsp{}, fmt.Errorf("td: TDengine 2.x native session is closed")
 	}
-	return s.conn.FetchLegacy(ctx, handle, free)
+	return s.conn.FetchLegacy(ctx, vgroup, handle, free)
 }

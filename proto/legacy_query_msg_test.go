@@ -1,0 +1,133 @@
+package proto
+
+import (
+	"bytes"
+	"os"
+	"testing"
+)
+
+// TestEncodeLegacyQueryGolden pins EncodeLegacyQuery against a tcpdump capture
+// of the 2.6.0.12 C client running `select * from tdgo_ins.d3;` (tdgo_ins is a
+// stable with child table d3: ts TIMESTAMP, current FLOAT, voltage INT).
+func TestEncodeLegacyQueryGolden(t *testing.T) {
+	golden, err := os.ReadFile("testdata/legacy_query_select.bin")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	got, err := EncodeLegacyQuery(LegacyQueryInput{
+		VGroupId: 32,
+		UID:      9007199288384338,
+		TID:      2,
+		Cols: []LegacyQueryCol{
+			{ColID: 0, Type: 9, Bytes: 8}, // ts TIMESTAMP
+			{ColID: 1, Type: 6, Bytes: 4}, // current FLOAT
+			{ColID: 2, Type: 4, Bytes: 4}, // voltage INT
+		},
+		SQL:   "select * from tdgo_ins.d3;",
+		Order: 1,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !bytes.Equal(got, golden) {
+		for i := range golden {
+			if i >= len(got) || got[i] != golden[i] {
+				t.Fatalf("first byte mismatch at %d: got 0x%02x want 0x%02x (len got=%d golden=%d)",
+					i, got[i], golden[i], len(got), len(golden))
+			}
+		}
+		t.Fatalf("length mismatch: got %d want %d", len(got), len(golden))
+	}
+}
+
+// TestEncodeLegacyQueryDescGolden pins the ORDER BY ts DESC + LIMIT wire form:
+// the ts window is handed to the vnode swapped (skey=+Inf, ekey=-Inf), the
+// STableIdInfo key is the swapped scan start, and the operator array grows an
+// OP_Limit entry (without it the 2.6 server ignores the limit field).
+// Captured from `select ts, voltage from tdgo_ins.t1 order by ts desc limit 2;`.
+func TestEncodeLegacyQueryDescGolden(t *testing.T) {
+	golden, err := os.ReadFile("testdata/legacy_query_desc_limit.bin")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	got, err := EncodeLegacyQuery(LegacyQueryInput{
+		VGroupId: 32,
+		UID:      9007199271606709,
+		TID:      1,
+		Cols: []LegacyQueryCol{
+			{ColID: 0, Type: 9, Bytes: 8}, // ts TIMESTAMP
+			{ColID: 2, Type: 4, Bytes: 4}, // voltage INT
+		},
+		SQL:   "select ts, voltage from tdgo_ins.t1 order by ts desc limit 2;",
+		Order: 2,
+		Limit: 2,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !bytes.Equal(got, golden) {
+		for i := range golden {
+			if i >= len(got) || got[i] != golden[i] {
+				t.Fatalf("first byte mismatch at %d: got 0x%02x want 0x%02x (len got=%d golden=%d)",
+					i, got[i], golden[i], len(got), len(golden))
+			}
+		}
+		t.Fatalf("length mismatch: got %d want %d", len(got), len(golden))
+	}
+}
+
+// TestDecodeLegacyFetchGolden decodes the captured FETCH_RSP(6) for the golden
+// query (one row: current=9.9, voltage=210) including the trailing
+// STableIdInfo resume key.
+func TestDecodeLegacyFetchGolden(t *testing.T) {
+	raw, err := os.ReadFile("testdata/legacy_fetch_rsp.bin")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	rsp, err := DecodeLegacyRetrieveRsp(raw)
+	if err != nil {
+		t.Fatalf("decode rsp: %v", err)
+	}
+	if rsp.Rows != 1 || rsp.Completed != 1 || rsp.Compressed != 0 {
+		t.Fatalf("rsp header = rows %d completed %d compressed %d", rsp.Rows, rsp.Completed, rsp.Compressed)
+	}
+	if rsp.Precision != 0 {
+		t.Fatalf("precision = %d, want 0 (ms)", rsp.Precision)
+	}
+	cols := []LegacyQueryCol{{ColID: 0, Type: 9, Bytes: 8}, {ColID: 1, Type: 6, Bytes: 4}, {ColID: 2, Type: 4, Bytes: 4}}
+	rows, tis, err := DecodeLegacyProjectionRows(rsp, cols)
+	if err != nil {
+		t.Fatalf("decode rows: %v", err)
+	}
+	if len(rows) != 1 || len(tis) != 1 {
+		t.Fatalf("got %d rows, %d table infos", len(rows), len(tis))
+	}
+	if got, ok := rows[0][1].(float32); !ok || got != 9.9 {
+		t.Fatalf("current = %v, want 9.9", rows[0][1])
+	}
+	if got, ok := rows[0][2].(int32); !ok || got != 210 {
+		t.Fatalf("voltage = %v, want 210", rows[0][2])
+	}
+	ts, ok := rows[0][0].(int64)
+	if !ok || ts <= 0 {
+		t.Fatalf("ts = %v", rows[0][0])
+	}
+	if tis[0].UID != 9007199288384338 || tis[0].TID != 2 || tis[0].Key != ts+1 {
+		t.Fatalf("table info = %+v, want uid 9007199288384338 tid 2 key ts+1", tis[0])
+	}
+}
+
+// TestDecodeLegacyQueryRspGolden pins the QUERY_RSP(4) handle decode.
+func TestDecodeLegacyQueryRspGolden(t *testing.T) {
+	raw, err := os.ReadFile("testdata/legacy_query_rsp.bin")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	rsp, err := DecodeLegacyQueryRsp(raw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if rsp.QHandle != 19002109142122506 {
+		t.Fatalf("qhandle = %d", rsp.QHandle)
+	}
+}

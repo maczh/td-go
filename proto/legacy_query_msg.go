@@ -1,0 +1,323 @@
+package proto
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+)
+
+// LegacyQueryInput describes the minimal 2.x vnode projection query:
+// select <cols> from <table> [where ts range] [order] [limit/offset].
+// It mirrors the sections tscBuildQueryMsg serializes for a single-table
+// TSDB_FUNC_PRJ plan; anything beyond that (tags, group-by, fill, tsBuf rows,
+// column conditions, UDFs, second-stage output) is fixed to the empty form.
+type LegacyQueryInput struct {
+	VGroupId int32
+	UID      uint64
+	TID      int32
+	Cols     []LegacyQueryCol
+	SQL      string
+
+	// Skey/Ekey bound the scan window; zero means the full (-INT64_MAX..INT64_MAX] range.
+	Skey int64
+	Ekey int64
+	// TzOffsetSeconds is the SInterval.tz timezone offset the C client embeds.
+	TzOffsetSeconds int32
+	// Order is the wire order flag (TSDB_ORDER_ASC=1, TSDB_ORDER_DESC=2);
+	// OrderColId selects the ts column (0).
+	Order      int16
+	OrderColId int16
+	// Limit/Offset are the SQL semantics: 0 means "no limit" (wire -1).
+	Limit  int64
+	Offset int64
+}
+
+// LegacyQueryCol is one projected column: the same entry is written to the
+// tableCols section and to the expression block.
+type LegacyQueryCol struct {
+	ColID int16
+	Type  int16
+	Bytes int32
+}
+
+const (
+	// legacyQueryFixedLen is SQueryTableMsg.tableCols per the 2.6.0.12 DWARF.
+	legacyQueryFixedLen     = 233
+	legacyColumnInfoLen     = 18  // wire SColumnInfo: colId, type, bytes (u16 BE each), then zero flist
+	legacyExprBlockLen      = 752 // wire sizeof(SSqlExpr)
+	legacyTableIdInfoLen    = 20  // wire STableIdInfo: uid(8) tid(4) key(8)
+	legacyQueryTLVLen       = 16  // META_VERSION TLV (10B) + END_MARK TLV (6B)
+	legacyQueryVer          = "2.6.0.12"
+	legacyQueryTypeTablePrj = 0x08 | 0x40 // TSDB_QUERY_TYPE_TABLE_QUERY|PROJECTION_QUERY
+	legacyFuncPrj           = 21          // TSDB_FUNC_PRJ
+	legacyOpProject         = 7           // OP_Project in the trailing operator array
+	legacyOpLimit           = 9           // OP_Limit, required for the server to honor limit/offset
+)
+
+// EncodeLegacyQuery serializes an SQueryTableMsg exactly as the 2.6.0.12 C
+// client does on the wire (verified byte-for-byte against a tcpdump capture of
+// `select * from tdgo_ins.d3;`, see testdata/legacy_query_select.bin).
+func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
+	if len(in.Cols) == 0 {
+		return nil, fmt.Errorf("proto: legacy query needs at least one column")
+	}
+	if len(in.SQL) > 1<<20 {
+		return nil, fmt.Errorf("proto: legacy query sql too long: %d", len(in.SQL))
+	}
+	n := len(in.Cols)
+	limit := in.Limit
+	if limit == 0 {
+		limit = -1
+	}
+	// createExecOperatorPlan for a plain projection: OP_Project, plus OP_Limit
+	// when a limit/offset is set.
+	numOps := 1
+	if in.Limit > 0 || in.Offset > 0 {
+		numOps = 2
+	}
+	// section starts follow the client build cursor: tableCols, colCond (empty),
+	// numOfOutput SSqlExpr blocks, one STableIdInfo, the operator array, SQL, TLVs.
+	offCols := legacyQueryFixedLen
+	offExpr := offCols + n*legacyColumnInfoLen
+	offTableId := offExpr + n*legacyExprBlockLen
+	offOperator := offTableId + legacyTableIdInfoLen
+	offSQL := offOperator + 4*numOps
+	// tscBuildQueryMsg copies strlen(sql) bytes without a NUL terminator.
+	offTLV := offSQL + len(in.SQL)
+	total := offTLV + legacyQueryTLVLen
+
+	b := make([]byte, total)
+	be16 := func(o int, v int16) { binary.BigEndian.PutUint16(b[o:], uint16(v)) }
+	be32 := func(o int, v int64) { binary.BigEndian.PutUint32(b[o:], uint32(v)) }
+	be64 := func(o int, v int64) { binary.BigEndian.PutUint64(b[o:], uint64(v)) }
+
+	binary.BigEndian.PutUint32(b[0:], uint32(total)) // SMsgHead.len
+	binary.BigEndian.PutUint32(b[4:], uint32(in.VGroupId))
+	b[8] = 1 // extend: enables the schema-version TLV tail
+	copy(b[9:21], legacyQueryVer)
+
+	skey, ekey := in.Skey, in.Ekey
+	if skey == 0 {
+		skey = -1 << 63
+	}
+	if ekey == 0 {
+		ekey = 1<<63 - 1
+	}
+	if in.Order == 2 { // TSDB_ORDER_DESC: tsc hands the vnode (high, low]
+		skey, ekey = ekey, skey
+	}
+	be64(35, skey)
+	be64(43, ekey)
+	be64(51, -1<<63) // range: interval-only window, inactive
+	be64(59, -1<<63)
+	be32(67, 1) // numOfTables
+	be16(71, in.Order)
+	be16(73, in.OrderColId)
+	be16(75, int16(n))
+	binary.BigEndian.PutUint32(b[77:], uint32(in.TzOffsetSeconds)) // SInterval.tz
+	// interval units/intervals @81..108 and sliding window @109..124 stay zero
+	// (sliding defaults to the whole window, primaryColId=0).
+	// tagCondLen@125 colCondLen@129 numOfGroupCols@133 orderByIdx@135
+	// groupOrderType@137 vgroupLimit@139 prjOrder@147: zero.
+	be64(149, limit)
+	be64(157, in.Offset)
+	binary.BigEndian.PutUint32(b[165:], legacyQueryTypeTablePrj)
+	be16(169, int16(n)) // numOfOutput
+	// fillType@171 fillVal@173 secondStageOutput@181: zero (TSDB_FILL_NONE).
+	binary.BigEndian.PutUint32(b[185:], uint32(offOperator)) // tsBuf.tsOffset
+	// tsBuf len@189 blocks@193 order@197 and numOfTags@201: zero.
+	binary.BigEndian.PutUint32(b[205:], uint32(len(in.SQL))) // sqlstrLen
+	// prevResultLen@209: zero.
+	binary.BigEndian.PutUint32(b[213:], uint32(numOps)) // numOfOperator
+	binary.BigEndian.PutUint32(b[217:], 1)              // tableScanOperator: OP_TableScan
+	// udfNum@221 udfContentOffset@225 udfContentLen@229: zero.
+
+	for i, c := range in.Cols {
+		o := offCols + i*legacyColumnInfoLen
+		be16(o, c.ColID)
+		be16(o+2, c.Type)
+		be16(o+4, int16(c.Bytes))
+	}
+
+	for i, c := range in.Cols {
+		o := offExpr + i*legacyExprBlockLen
+		// aliasName@0..64 and token@65..129 stay zero (the client leaves the
+		// calloc'ed SSqlExpr untouched except for the fields below).
+		be16(o+130, c.ColID) // SColIndex.colId
+		be16(o+132, c.ColID) // SColIndex.colIndex: index in the table schema
+		be16(o+134, 0)       // SColIndex.flag: TSDB_COL_NORMAL
+		binary.BigEndian.PutUint64(b[o+656:], in.UID)
+		binary.BigEndian.PutUint16(b[o+664:], legacyFuncPrj)
+		binary.BigEndian.PutUint16(b[o+666:], uint16(c.Type))  // resType
+		binary.BigEndian.PutUint16(b[o+668:], uint16(c.Bytes)) // resBytes
+		// interBytes@672 stays zero on the wire.
+		binary.BigEndian.PutUint16(b[o+676:], uint16(c.Type))  // colType
+		binary.BigEndian.PutUint16(b[o+678:], uint16(c.Bytes)) // colBytes
+		// numOfParams@680, param[3]@688..735, offset@736: zero.
+		binary.BigEndian.PutUint16(b[o+740:], uint16(int16(-5000-i))) // resColId
+		// flist.numOfFilters@742 = 0, filterInfo@744: zero.
+	}
+
+	binary.BigEndian.PutUint64(b[offTableId:], in.UID)
+	binary.BigEndian.PutUint32(b[offTableId+8:], uint32(in.TID))
+	be64(offTableId+12, skey) // subscription progress key: the scan start
+
+	binary.BigEndian.PutUint32(b[offOperator:], legacyOpProject) // OP_Project
+	if numOps == 2 {
+		binary.BigEndian.PutUint32(b[offOperator+4:], legacyOpLimit) // OP_Limit
+	}
+
+	copy(b[offSQL:], in.SQL)
+	tlv := b[offTLV:]
+	binary.BigEndian.PutUint16(tlv[0:], 1)       // TLV_TYPE_META_VERSION
+	binary.BigEndian.PutUint32(tlv[2:], 4)       // len: sversion + tversion
+	binary.BigEndian.PutUint16(tlv[6:], 0)       // sversion
+	binary.BigEndian.PutUint16(tlv[8:], 0)       // tversion
+	binary.BigEndian.PutUint16(tlv[10:], 0xFFFF) // TLV_TYPE_END_MARK
+	binary.BigEndian.PutUint32(tlv[12:], 0)      // len
+	return b, nil
+}
+
+// LegacyTableRow is one decoded projection row: values follow the column
+// order of the query (ts, then projected columns).
+type LegacyTableRow []any
+
+// LegacyTableIdKey is the STableIdInfo block returned with each vnode fetch:
+// the resume key (last returned ts + 1) per table.
+type LegacyTableIdKey struct {
+	UID uint64
+	TID int32
+	Key int64
+}
+
+// DecodeLegacyProjectionRows unpacks the uncompressed vnode fetch payload
+// produced by doCopyQueryResultToMsg: per-column little-endian arrays, a
+// big-endian table count, and 20-byte STableIdInfo entries (uid, tid, next
+// key) for subscription resumption.
+func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([]LegacyTableRow, []LegacyTableIdKey, error) {
+	if rsp.Compressed != 0 {
+		return nil, nil, fmt.Errorf("proto: compressed legacy fetch payload (%d bytes) is not supported yet", rsp.CompLen)
+	}
+	rows := int(rsp.Rows)
+	if rows < 0 {
+		return nil, nil, fmt.Errorf("proto: negative legacy row count %d", rsp.Rows)
+	}
+	sizes := make([]int, len(cols))
+	var need int
+	for i, c := range cols {
+		if c.Bytes <= 0 {
+			return nil, nil, fmt.Errorf("proto: legacy fetch column %d has %d bytes", c.ColID, c.Bytes)
+		}
+		sizes[i] = int(c.Bytes)
+		need += sizes[i] * rows
+	}
+	if len(rsp.Data) < need+4 {
+		return nil, nil, fmt.Errorf("proto: legacy fetch payload %d bytes, want at least %d", len(rsp.Data), need+4)
+	}
+	out := make([]LegacyTableRow, rows)
+	for r := range out {
+		out[r] = make(LegacyTableRow, len(cols))
+	}
+	cur := rsp.Data
+	for ci, c := range cols {
+		stride := sizes[ci] // a BINARY/NChar schema length already includes the 2-byte VARSTR header
+		if len(cur) < stride*rows {
+			return nil, nil, fmt.Errorf("proto: legacy fetch column %d block short: %d bytes, want %d", c.ColID, len(cur), stride*rows)
+		}
+		if err := legacyColumnValues(cur[:stride*rows], c.Type, stride, ci, rows, out); err != nil {
+			return nil, nil, err
+		}
+		cur = cur[stride*rows:]
+	}
+	rest := rsp.Data[need:]
+	nTables := int(int32(binary.BigEndian.Uint32(rest[:4])))
+	if nTables < 0 || len(rest) < 4+nTables*legacyTableIdInfoLen {
+		return nil, nil, fmt.Errorf("proto: legacy fetch table info section has %d bytes for %d tables", len(rest)-4, nTables)
+	}
+	tis := make([]LegacyTableIdKey, nTables)
+	for i := range tis {
+		o := 4 + i*legacyTableIdInfoLen
+		tis[i] = LegacyTableIdKey{
+			UID: binary.BigEndian.Uint64(rest[o:]),
+			TID: int32(binary.BigEndian.Uint32(rest[o+8:])),
+			Key: int64(binary.BigEndian.Uint64(rest[o+12:])),
+		}
+	}
+	return out, tis, nil
+}
+
+// legacyColumnValues splits one column's little-endian contiguous block
+// (stride = the schema length per row, VARSTR header included) into slot ci
+// of each row. Fixed-type NULLs are the type's minimum value, VARSTR NULLs a
+// 0x8000 length, mirroring tDataNullValueTypes and varDataLen in 2.6.
+func legacyColumnValues(blk []byte, typ int16, stride, ci, rows int, out []LegacyTableRow) error {
+	lo := binary.LittleEndian
+	for r := 0; r < rows; r++ {
+		p := blk[r*stride:]
+		var v any
+		switch uint8(typ) {
+		case LegacyTypeBool:
+			if p[0] == 0x02 {
+				v = nil
+			} else {
+				v = p[0] != 0
+			}
+		case LegacyTypeTinyInt:
+			if x := int8(p[0]); x == math.MinInt8 {
+				v = nil
+			} else {
+				v = x
+			}
+		case LegacyTypeSmallInt:
+			if x := int16(lo.Uint16(p)); x == math.MinInt16 {
+				v = nil
+			} else {
+				v = x
+			}
+		case LegacyTypeInt:
+			if x := int32(lo.Uint32(p)); x == math.MinInt32 {
+				v = nil
+			} else {
+				v = x
+			}
+		case LegacyTypeBigInt, LegacyTypeTime:
+			if x := int64(lo.Uint64(p)); x == math.MinInt64 {
+				v = nil
+			} else {
+				v = x
+			}
+		case LegacyTypeFloat:
+			if bits := lo.Uint32(p); bits == 0x80000000 {
+				v = nil
+			} else {
+				v = math.Float32frombits(bits)
+			}
+		case LegacyTypeDouble:
+			if bits := lo.Uint64(p); bits == 0x8000000000000000 {
+				v = nil
+			} else {
+				v = math.Float64frombits(bits)
+			}
+		case LegacyTypeBinary, LegacyTypeNChar, LegacyTypeJSON:
+			ln := int(int16(lo.Uint16(p)))
+			switch {
+			case ln == math.MinInt16:
+				v = nil
+			case ln < 0 || ln > stride-2:
+				return fmt.Errorf("proto: legacy fetch var column %d bad length %d (stride %d)", ci, ln, stride)
+			case uint8(typ) == LegacyTypeNChar:
+				runes := make([]rune, 0, ln/4)
+				for i := 0; i+4 <= ln; i += 4 {
+					runes = append(runes, rune(lo.Uint32(p[2+i:])))
+				}
+				v = string(runes)
+			default:
+				v = string(p[2 : 2+ln])
+			}
+		default:
+			return fmt.Errorf("proto: legacy fetch unknown column type %d", typ)
+		}
+		out[r][ci] = v
+	}
+	return nil
+}

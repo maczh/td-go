@@ -249,16 +249,19 @@ func hmacEqual(a, b []byte) bool {
 	return v == 0
 }
 
-// FetchLegacy requests the next result block for a 2.x query handle.
-func (c *LegacyConn) FetchLegacy(ctx context.Context, qhandle uint64, free bool) (LegacyRetrieveRsp, error) {
+// FetchLegacy requests the next result block for a 2.x query handle. The
+// tscBuildFetchMsg wire sets extend=1 and the free slot to the query type
+// (0x48 for a projection query); the vnode only destroys the handle when free
+// decodes to exactly 1 (TSDB_QUERY_TYPE_FREE_RESOURCE, vnodeRead.c).
+func (c *LegacyConn) FetchLegacy(ctx context.Context, vgroup int32, qhandle uint64, free bool) (LegacyRetrieveRsp, error) {
 	if !c.Connected() {
 		return LegacyRetrieveRsp{}, ErrLegacyNotConnected
 	}
-	var flag uint16
+	flag := uint16(legacyQueryTypeTablePrj)
 	if free {
 		flag = 1
 	}
-	_, body, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgFetch, Body: EncodeLegacyRetrieveReq(LegacyRetrieveReq{ContLen: LegacyRetrieveReqLen, QHandle: qhandle, Free: flag})})
+	_, body, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgFetch, Body: EncodeLegacyRetrieveReq(LegacyRetrieveReq{ContLen: LegacyRetrieveReqLen, VGroup: uint32(vgroup), Extend: 1, QHandle: qhandle, Free: flag})})
 	if err != nil {
 		return LegacyRetrieveRsp{}, err
 	}
