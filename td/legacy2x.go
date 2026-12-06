@@ -1216,6 +1216,16 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 				res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
 			}
 			name = "sum(" + a.Col + ")"
+		case "stddev":
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: stddev over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			if stable {
+				return nil, nil, fmt.Errorf("td: super table stddev needs the 2.x tscMultiRoundQuery merge: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncStddev
+			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
+			name = "stddev(" + a.Col + ")"
 		case "avg":
 			fn = 2
 			if !numeric {

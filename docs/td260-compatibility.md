@@ -21,7 +21,7 @@
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
 - `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
   TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg 含 colCond/tagCond 表达式树下推、TSDB_FUNC_TAGPRJ
-  tag 投影与 count/sum/avg/min/max/first/last/last_row/top/bottom 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
+  tag 投影与 count/sum/avg/stddev/min/max/first/last/last_row/top/bottom 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
   LZ4 one-stage 解压)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
   金样字节级对齐并经真实服务端验证**；colCond/tagCond 金样取证要点：SBufferWriter 为 native-LE、
   节点=type+字段+子树+resultType/resultBytes 尾、VALUE 载荷恒 8B（BINARY 例外：i32 长度+原文、
@@ -53,6 +53,10 @@
   tbname 有序 fan-out 金样（ASC+LIMIT / ASC 无 LIMIT / DESC+LIMIT）：与无序 tbname 报文仅差
   算子数组（[7]→[7,25,9]）、queryType 0x04 位与 limit 值，tbname 走 tag 侧表达式+numOfTags 段、
   tableCols 仍仅存储列；
+  单表 stddev(fn5) 金样（std/std2 3 组）：resType=DOUBLE、interBytes=32
+  （sizeof(SStddevInfo){avg,num,res,stage}，qAggMain.c:111）、可与 count 同报文混选、
+  `ts < X` 在解析层折为 ekey=X−1；超级表 stddev 计划为 tscMultiRoundQuery 多轮两阶段
+  （首轮各 vnode 回 SStddevdstInfo partial 再二次执行，tscUtil.c:2758），超出本子集按越界拒绝；
   超级表 LIMIT 无 ORDER BY 为顺腿惰性形态（off2g limit 7 实测两腿）：queryType 保持 0x52
   （无 0x04 位）、每腿 limit=SQL limit−已收行数（vg6 腿 7、vg7 腿 3）、凑满即停；
   带 OFFSET 时首腿 limit/offset 原样下发由 vnode 应用（log 金样 limit 4 offset 3：
@@ -72,7 +76,7 @@
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
   纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last/last_row
-  聚合（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
+  聚合与单表 stddev（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
   NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证；avg/min/max/first/last（子表终值、超级表 fan-out 的 SAvgInfo 求和/
   计数、value+逗号哨兵取极值、SFirstLastInfo 时间戳定 first/last、avg+min+max 混选、
   last_row 带窗口/混 count 越界拒绝）、top/bottom（fn11/12：@22 topBotQuery 字节、TSDB_FUNC_TS(fn16)
@@ -81,7 +85,7 @@
   double；客户端按值全局取前 k、按值升序输出 (ts,value) 多行，与 CLI 基线 top(vol,2)=80,90、
   bottom(vol,2)=10,20、子表 top(cur,2) 单行 1.1 逐格一致；top 非数值、top/bottom 混选、
   top+ORDER BY/LIMIT 越界拒绝；tagCond 与 top/bottom 可单阶段同报文下推（q7 金样，
-  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 24 组查询对 CLI 基线
+  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 27 组查询对 CLI 基线
   逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab），2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 

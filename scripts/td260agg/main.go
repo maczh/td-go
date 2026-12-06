@@ -56,6 +56,9 @@ func main() {
 		{"select last(vol) from m6", 1},
 		{"select first(note), last(note) from d10", 1},
 		{"select avg(cur), min(cur), max(cur) from m6", 1},
+		{"select stddev(cur) from off10", 1},
+		{"select stddev(cur), count(*) from off10", 1},
+		{"select stddev(cur) from off10 where ts >= 1796544950003 and ts < 1796544950008", 1},
 		{"select last_row(cur) from d1", 1},
 		{"select last_row(vol) from m6", 1},
 		{"select last_row(cur), last_row(vol) from m6", 1},
@@ -85,6 +88,8 @@ func main() {
 		"select top(vol,2), bottom(vol,2) from m6",   // 2.6 cannot mix up selectivity functions
 		"select count(*), top(vol,2) from m6",        // same
 		"select top(vol,2) from m6 order by ts desc", // top/bottom global merge outside this subset
+		"select stddev(cur) from m6",                 // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(note) from d10",               // stddev numeric-only
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -132,6 +137,15 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return err
 		}
 		return wantCount(got, 1, 1)
+	case "select stddev(cur) from off10":
+		return wantFloat(got, 0, 0.2872281283062649, 1e-9)
+	case "select stddev(cur), count(*) from off10":
+		if err := wantFloat(got, 0, 0.2872281283062649, 1e-9); err != nil {
+			return err
+		}
+		return wantCount(got, 1, 10)
+	case "select stddev(cur) from off10 where ts >= 1796544950003 and ts < 1796544950008":
+		return wantFloat(got, 0, 0.14142135623731, 1e-9)
 	case "select avg(cur) from d1":
 		return wantFloat(got, 0, 1.100000024, 1e-8)
 	case "select avg(cur) from m6":

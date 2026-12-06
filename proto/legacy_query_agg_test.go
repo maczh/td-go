@@ -110,6 +110,7 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 	const d1UID, d1TID = uint64(1688849877061629), int32(1)
 	const m6UID = uint64(17489292474156338304)
 	const d10UID, d10TID = uint64(2251799847287836), int32(2)
+	const off10UID, off10TID = uint64(2251799880916913), int32(4)
 	curCol := func(ty int16, bytes int32, fn int16) LegacyQueryCol {
 		return LegacyQueryCol{ColID: 1, Type: ty, Bytes: bytes, Agg: true, Fn: fn, ColType: 6, ColBytes: 4}
 	}
@@ -174,6 +175,27 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 				curCol(8, 16, legacyFuncAvg), curCol(8, 8, legacyFuncMin), curCol(8, 8, legacyFuncMax),
 			},
 			SQL: "select avg(cur), min(cur), max(cur) from tdgo_fan6.m6;",
+		}},
+		// Single-table stddev(fn 5): DOUBLE result with the 32-byte
+		// SStddevInfo interBytes; the ts < X bound arrives as X-1.
+		{"testdata/legacy_q_agg_stddev_child.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(7, 8, legacyFuncStddev)},
+			SQL:  "select stddev(cur) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_agg_stddev_count.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				curCol(7, 8, legacyFuncStddev),
+				{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: 0, ColType: 9, ColBytes: 8},
+			},
+			SQL: "select stddev(cur), count(*) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_agg_stddev_window.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(7, 8, legacyFuncStddev)},
+			Skey: 1796544950003, Ekey: 1796544950007,
+			SQL: "select stddev(cur) from tdgo_fan6.off10 where ts >= 1796544950003 and ts < 1796544950008;",
 		}},
 	} {
 		got, err := EncodeLegacyQuery(tc.in)
