@@ -109,6 +109,17 @@
   should be greater than 1 Second"），ignore 标志仅 0/1，两参以两个 BIGINT tVariant
   （16B 步长 @688/@704）下发；aAggs[DERIVATIVE].stableFuncId=INVALID，2.6 客户端直接
   拒绝其上超级表；
+  state_count/state_duration(fn42/43) 金样（stg6 q0..q3，cur FLOAT 与 vol INT 两种操作数、
+  DOUBLE 与 BIGINT 两种阈值字面量）：行函数形态（simpleAgg 不置位、scanOp@217=3、算子数组
+  [7] OP_Project、nOut=3），前置两条 TSDB_FUNC_PRJ(fn21) 表达式取代 diff 族的 TS_DUMMY——
+  ts 投影 resColId=0/inter=8，操作数投影占 -5000 中间序号且 inter=0；state 表达式结果
+  BIGINT(5)8、interBytes=8 即 sizeof(SStateInfo)、resColId=-5001；操作符为 BINARY(8)
+  tVariant（nLen=操作符长、union 全零），其字符串附在最后一个表达式块之后、STableIdInfo
+  段之前且无 NUL；阈值按字面量种类取 DOUBLE(7)8 或 BIGINT(5)8 tVariant（0.5→3fe0…、
+  5→…0005），stateduration 另附第三个 BIGINT 参数=1 秒对应 tick 数（TSDB_TICK_PER_SECOND
+  (NANO) ÷ 精度因子：ms 库 1000、µs 1e6、ns 1e9）；受 msg1 数值护栏（statecount(note) 报
+  unsupported column types）；aAggs 的 stableFuncId=INVALID，2.6 客户端直接拒绝其上超级表；
+  stateduration 第四参数单位形态无可破译金样，解析层按越界拒绝；
   超级表 LIMIT 无 ORDER BY 为顺腿惰性形态（off2g limit 7 实测两腿）：queryType 保持 0x52
   （无 0x04 位）、每腿 limit=SQL limit−已收行数（vg6 腿 7、vg7 腿 3）、凑满即停；
   带 OFFSET 时首腿 limit/offset 原样下发由 vnode 应用（log 金样 limit 4 offset 3：
@@ -128,7 +139,7 @@
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
   纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last/last_row
-  聚合与单表 stddev/spread/twa/percentile/apercentile/hyperloglog/mode/leastsquares/rate/irate/行函数 diff/csum/mavg/elapsed/derivative（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
+  聚合与单表 stddev/spread/twa/percentile/apercentile/hyperloglog/mode/leastsquares/rate/irate/行函数 diff/csum/mavg/elapsed/derivative/statecount/stateduration（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max/双 last_row 混合、count+colCond 空结果 0 行、
   NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证；avg/min/max/first/last（子表终值、超级表 fan-out 的 SAvgInfo 求和/
   计数、value+逗号哨兵取极值、SFirstLastInfo 时间戳定 first/last、avg+min+max 混选、
   last_row 带窗口/混 count 越界拒绝）、top/bottom（fn11/12：@22 topBotQuery 字节、TSDB_FUNC_TS(fn16)
@@ -137,8 +148,8 @@
   double；客户端按值全局取前 k、按值升序输出 (ts,value) 多行，与 CLI 基线 top(vol,2)=80,90、
   bottom(vol,2)=10,20、子表 top(cur,2) 单行 1.1 逐格一致；top 非数值、top/bottom 混选、
   top+ORDER BY/LIMIT 越界拒绝；tagCond 与 top/bottom 可单阶段同报文下推（q7 金样，
-  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 52 组查询对 CLI 基线
-  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002、diff/csum/mavg 多行逐格、elapsed(ts)=9、percentile(cur,50)=0.550000012、apercentile(cur,50)=0.5、hyperloglog(cur/vol/ts)=10、hyperloglog(note)=1、mode(cur)=1.1、mode(note)=ab、mode(vol)=NULL、leastsquares(cur,0,1)={slop:0.100000, intercept:0.100000}、leastsquares(vol,1,2)={slop:0.500000, intercept:0.500000}、d1 单行 -nan、rate(cur)=99.999999834、irate(cur)=100.000023842、derivative(cur,1e9,1)/derivative(vol,2e9,0) 各 9 行 ~100/~2000），2.6 的 tableType
+  city='h' 实服基线=80），其余聚合 + tagCond 仍按两阶段越界拒绝）同样以 `scripts/td260agg/` 61 组查询对 CLI 基线
+  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab、单表 twa(cur)=0.550000002、diff/csum/mavg 多行逐格、elapsed(ts)=9、percentile(cur,50)=0.550000012、apercentile(cur,50)=0.5、hyperloglog(cur/vol/ts)=10、hyperloglog(note)=1、mode(cur)=1.1、mode(note)=ab、mode(vol)=NULL、leastsquares(cur,0,1)={slop:0.100000, intercept:0.100000}、leastsquares(vol,1,2)={slop:0.500000, intercept:0.500000}、d1 单行 -nan、rate(cur)=99.999999834、irate(cur)=100.000023842、derivative(cur,1e9,1)/derivative(vol,2e9,0) 各 9 行 ~100/~2000、statecount(cur,ge,0.5)/statecount(vol,ge,5) 各 10 行 -1×4 后 1..6、stateduration 同形态尾 0×6），2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 
 ## 结论一句话

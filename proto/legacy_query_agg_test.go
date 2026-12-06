@@ -358,6 +358,89 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			Skey: 1796544950003, Ekey: 1796544950007,
 			SQL: "select stddev(cur) from tdgo_fan6.off10 where ts >= 1796544950003 and ts < 1796544950008;",
 		}},
+		// Rate(fn 29)/IRate(fn 30): selectivity single-row DOUBLE on child
+		// tables (stables take the 0x16 multi-round partial). irate adds the
+		// raw database precision as its single BIGINT tVariant param.
+		{"testdata/legacy_q_rate.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(7, 8, legacyFuncRate)},
+			SQL:  "select rate(cur) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_irate.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 1, Type: 7, Bytes: 8, Agg: true, Fn: legacyFuncIRate, ColType: 6, ColBytes: 4, ParamK: 0}},
+			SQL:  "select irate(cur) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_rate_count.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				curCol(7, 8, legacyFuncRate),
+				{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: 0, ColType: 9, ColBytes: 8},
+			},
+			SQL: "select rate(cur), count(*) from tdgo_fan6.off10;",
+		}},
+		// Derivative(fn 32): the diff-family row shape (TS_DUMMY ts expr + row
+		// scan) with the client tick-converted delta and the ignore-change flag
+		// as two BIGINT params (delta input is microseconds; the ms database
+		// turns 1000000000us into 1000 ticks).
+		{"testdata/legacy_q_derivative.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncTsDummy, ColType: 9, ColBytes: 8, RowInterBytes: 8},
+				{ColID: 1, Type: 7, Bytes: 8, Fn: legacyFuncDerivative, ColType: 6, ColBytes: 4, ParamK: 1000, ParamK2: 1},
+			},
+			SQL: "select derivative(cur,1000000000,1) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_derivative_vol.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncTsDummy, ColType: 9, ColBytes: 8, RowInterBytes: 8},
+				{ColID: 2, Type: 7, Bytes: 8, Fn: legacyFuncDerivative, ColType: 4, ColBytes: 4, ParamK: 2000, ParamK2: 0},
+			},
+			SQL: "select derivative(vol,2000000000,0) from tdgo_fan6.off10;",
+		}},
+		// StateCount(fn 42)/StateDuration(fn 43): the row-scan plan prefixes two
+		// TSDB_FUNC_PRJ expressions (ts with resColId 0, the operand as a
+		// numbered intermediate) instead of the diff-family TS_DUMMY, carries
+		// the operator as a BINARY tVariant whose string rides after the expr
+		// blocks, the threshold as BIGINT/DOUBLE per literal kind, and
+		// stateduration a third BIGINT unit-tick param (1s of ms ticks).
+		{"testdata/legacy_q_statecount.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncPrj, ColType: 9, ColBytes: 8, RowInterBytes: 8, ResColZero: true},
+				{ColID: 1, Type: 6, Bytes: 4, Fn: legacyFuncPrj, ColType: 6, ColBytes: 4},
+				{ColID: 1, Type: 5, Bytes: 8, Fn: legacyFuncStateCount, ColType: 6, ColBytes: 4, StateOper: "ge", StateThreshF: 0.5},
+			},
+			SQL: "select statecount(cur,ge,0.5) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_stateduration.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncPrj, ColType: 9, ColBytes: 8, RowInterBytes: 8, ResColZero: true},
+				{ColID: 1, Type: 6, Bytes: 4, Fn: legacyFuncPrj, ColType: 6, ColBytes: 4},
+				{ColID: 1, Type: 5, Bytes: 8, Fn: legacyFuncStateDuration, ColType: 6, ColBytes: 4, StateOper: "ge", StateThreshF: 0.5, StateUnitTicks: 1000},
+			},
+			SQL: "select stateduration(cur,ge,0.5) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_statecount_vol.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncPrj, ColType: 9, ColBytes: 8, RowInterBytes: 8, ResColZero: true},
+				{ColID: 2, Type: 4, Bytes: 4, Fn: legacyFuncPrj, ColType: 4, ColBytes: 4},
+				{ColID: 2, Type: 5, Bytes: 8, Fn: legacyFuncStateCount, ColType: 4, ColBytes: 4, StateOper: "ge", StateThreshI: 5, StateThreshInt: true},
+			},
+			SQL: "select statecount(vol,ge,5) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_stateduration_vol.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncPrj, ColType: 9, ColBytes: 8, RowInterBytes: 8, ResColZero: true},
+				{ColID: 2, Type: 4, Bytes: 4, Fn: legacyFuncPrj, ColType: 4, ColBytes: 4},
+				{ColID: 2, Type: 5, Bytes: 8, Fn: legacyFuncStateDuration, ColType: 4, ColBytes: 4, StateOper: "ge", StateThreshI: 5, StateThreshInt: true, StateUnitTicks: 1000},
+			},
+			SQL: "select stateduration(vol,ge,5) from tdgo_fan6.off10;",
+		}},
 	} {
 		got, err := EncodeLegacyQuery(tc.in)
 		if err != nil {

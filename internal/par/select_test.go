@@ -156,6 +156,39 @@ func TestParseSimpleSelectRateDerivative(t *testing.T) {
 	}
 }
 
+func TestParseSimpleSelectStateFuncs(t *testing.T) {
+	got, err := ParseSimpleSelect("select statecount(cur,ge,0.5), stateduration(vol, GE, 5) from off10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AggItem{
+		{Func: "statecount", Col: "cur", StateOper: "ge", StateThreshF: 0.5, StateSet: true, StateArgs: "ge,0.5"},
+		{Func: "stateduration", Col: "vol", StateOper: "ge", StateThreshI: 5, StateThreshInt: true, StateSet: true, StateArgs: "ge,5"},
+	}
+	if len(got.Aggs) != len(want) {
+		t.Fatalf("aggs = %+v", got.Aggs)
+	}
+	for i := range want {
+		if got.Aggs[i] != want[i] {
+			t.Fatalf("aggs %d = %+v, want %+v", i, got.Aggs[i], want[i])
+		}
+	}
+	for _, bad := range []string{
+		"select statecount(cur) from t",
+		"select statecount(cur,ge) from t",
+		"select statecount(cur,ge,0.5,2) from t",
+		"select statecount(cur,xx,0.5) from t",
+		"select statecount(cur,'ge',0.5) from t",
+		"select statecount(cur,ge,abc) from t",
+		"select statecount(*) from t",
+		"select stateduration(vol,ge,5,1s) from t",
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
 func TestParseSimpleSelectColConds(t *testing.T) {
 	got, err := ParseSimpleSelect("select ts, cur from t where cur > 2.5 and vol < 90")
 	if err != nil {

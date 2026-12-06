@@ -1239,6 +1239,7 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 		var name string
 		var percentD, percentD2 float64
 		var paramK, paramK2 int64
+		var stateUnit int64
 		switch a.Func {
 		case "count":
 			fn = 0
@@ -1447,6 +1448,38 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			paramK = tick
 			paramK2 = a.IgnoreChange
 			name = "derivative(" + a.Col + "," + a.DerivArgs + ")"
+		case "statecount", "stateduration":
+			// fn42/43 are row functions the 2.6 client bars on super tables
+			// (aAggs stableFuncId INVALID); the plan prefixes two TSDB_FUNC_
+			// PRJ expressions instead of the diff-family TS_DUMMY.
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects state functions on a super table directly: %w", Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: %s over a %d column: %w", a.Func, operand.Type, Err2xOutsideSubset)
+			}
+			if !a.StateSet {
+				return nil, nil, fmt.Errorf("td: %s needs a , <oper>, <threshold> pair: %w", a.Func, Err2xOutsideSubset)
+			}
+			if a.Func == "statecount" {
+				fn = proto.LegacyFuncStateCount
+			} else {
+				fn = proto.LegacyFuncStateDuration
+				// tscSQLParser.c:3134: the default unit is one second of
+				// database ticks (TSDB_TICK_PER_SECOND(NANO) divided by the
+				// precision factor).
+				switch meta.Precision {
+				case 0:
+					stateUnit = 1_000
+				case 1:
+					stateUnit = 1_000_000
+				case 2:
+					stateUnit = 1_000_000_000
+				}
+			}
+			res, resBytes = int16(proto.LegacyTypeBigInt), 8
+			finT, finB = proto.LegacyTypeBigInt, 8
+			name = a.Func + "(" + a.Col + "," + a.StateArgs + ")"
 		case "spread":
 			// setExprInfoForFunctions only bars VAR and BOOL operands.
 			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||
@@ -1525,6 +1558,26 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			name = a.Func + "(" + a.Col + "," + strconv.FormatInt(a.K, 10) + ")"
 		default:
 			return nil, nil, fmt.Errorf("td: aggregate %q has no 2.x plan mapping: %w", a.Func, Err2xOutsideSubset)
+		}
+		if fn == proto.LegacyFuncStateCount || fn == proto.LegacyFuncStateDuration {
+			// tscSQLParser.c:3010: the state plan prepends a ts projection
+			// (resColId 0, interBytes 8) and an operand projection (numbered
+			// intermediate) instead of the TS_DUMMY the diff family uses.
+			anyRowFn = true
+			cols = append(cols,
+				proto.LegacyQueryCol{ColID: 0, Type: int16(proto.LegacyTypeTime), Bytes: 8, Fn: proto.LegacyFuncPrj,
+					ColType: int16(proto.LegacyTypeTime), ColBytes: 8, RowInterBytes: 8, ResColZero: true},
+				proto.LegacyQueryCol{ColID: operand.ColId, Type: int16(operand.Type), Bytes: int32(operand.Bytes), Fn: proto.LegacyFuncPrj,
+					ColType: int16(operand.Type), ColBytes: int32(operand.Bytes)},
+				proto.LegacyQueryCol{ColID: operand.ColId, Type: res, Bytes: 8, Fn: fn,
+					ColType: int16(operand.Type), ColBytes: int32(operand.Bytes),
+					StateOper: a.StateOper, StateThreshI: a.StateThreshI, StateThreshF: a.StateThreshF,
+					StateThreshInt: a.StateThreshInt, StateUnitTicks: stateUnit})
+			fields = append(fields,
+				Field{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8},
+				Field{Name: operand.Name, Type: legacyTypeOf(operand.Type), Bytes: int64(operand.Bytes)},
+				Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
+			continue
 		}
 		if fn == proto.LegacyFuncTop || fn == proto.LegacyFuncBottom {
 			// The 2.6 top/bottom plan materializes an explicit TS expression

@@ -108,6 +108,21 @@ type LegacyQueryCol struct {
 	// ParamK2 is derivative's second BIGINT tVariant: the ignore-change flag
 	// (0/1) stored after the delta.
 	ParamK2 int64
+	// StateOper is state_count/state_duration's comparison-operator BINARY
+	// tVariant (param[0], "ge" ...): nType 8, nLen = len, zero union; the C
+	// client appends the raw string bytes after the last expression block.
+	StateOper string
+	// StateThresh is the state function's threshold param[1]: a BIGINT tVariant
+	// when StateThreshInt, otherwise a DOUBLE one (mirroring the SQL literal).
+	StateThreshI   int64
+	StateThreshF   float64
+	StateThreshInt bool
+	// StateUnitTicks is state_duration's third BIGINT param: the default
+	// duration unit in database ticks.
+	StateUnitTicks int64
+	// ResColZero pins the expression's resColId to 0: the state plan's ts
+	// projection is a real output field, not a numbered intermediate.
+	ResColZero bool
 	// Raw makes a Binary/NChar fetch cell decode to the stride bytes verbatim
 	// instead of a VARSTR string: the super-table fan-out partials of
 	// avg/min/max/first/last carry SAvgInfo, value+DATA_SET_FLAG and
@@ -142,6 +157,9 @@ const (
 	LegacyFuncRate            = legacyFuncRate
 	LegacyFuncIRate           = legacyFuncIRate
 	LegacyFuncDerivative      = legacyFuncDerivative
+	LegacyFuncStateCount      = legacyFuncStateCount
+	LegacyFuncStateDuration   = legacyFuncStateDuration
+	LegacyFuncPrj             = legacyFuncPrj
 	LegacyFuncDiff            = legacyFuncDiff
 	LegacyFuncCsum            = legacyFuncCsum
 	LegacyFuncMavg            = legacyFuncMavg
@@ -183,6 +201,8 @@ const (
 	legacyFuncRate            = 29 // TSDB_FUNC_RATE: selectivity single-row DOUBLE on sub/normal tables; stables take the 0x16 multi-round
 	legacyFuncIRate           = 30 // TSDB_FUNC_IRATE: same with the precision BIGINT param
 	legacyFuncDerivative      = 32 // TSDB_FUNC_DERIVATIVE: row function, delta+ignore BIGINT params
+	legacyFuncStateCount      = 42 // TSDB_FUNC_STATE_COUNT: row function, two PRJ exprs prepended
+	legacyFuncStateDuration   = 43 // TSDB_FUNC_STATE_DURATION: same with the unit-tick BIGINT param
 	legacyFuncDiff            = 24 // TSDB_FUNC_DIFF: row function, one output per input row
 	legacyFuncCsum            = 33 // TSDB_FUNC_CSUM: row function
 	legacyFuncMavg            = 34 // TSDB_FUNC_MAVG: row function with an int window param
@@ -292,7 +312,16 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	offCols := legacyQueryFixedLen
 	offCond := offCols + n*legacyColumnInfoLen
 	offExpr := offCond + len(in.ColCond)
-	offTableId := offExpr + len(exprs)*legacyExprBlockLen
+	// tscAdjustSqlExpr moves each state function's BINARY operator string to
+	// the end of the expression region (captured stg6/q0: "ge" right before
+	// the STableIdInfo block).
+	stateOperLen := 0
+	for _, c := range exprs {
+		if !c.Agg && (c.Fn == legacyFuncStateCount || c.Fn == legacyFuncStateDuration) {
+			stateOperLen += len(c.StateOper)
+		}
+	}
+	offTableId := offExpr + len(exprs)*legacyExprBlockLen + stateOperLen
 	offTagCols := offTableId + legacyTableIdInfoLen
 	offTagCond := offTagCols + len(in.TagCols)*legacyColumnInfoLen
 	offOperator := offTagCond + len(in.TagCond)
@@ -500,6 +529,33 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			binary.BigEndian.PutUint32(b[o+708:], 8) // nLen
 			binary.BigEndian.PutUint64(b[o+712:], uint64(c.ParamK2))
 		}
+		// state_count/state_duration carry the operator as a BINARY tVariant
+		// (zero union; the string rides after the expression blocks), the
+		// threshold as BIGINT or DOUBLE per literal kind, and stateduration a
+		// third BIGINT unit-tick param (captured stg6/q0..q3).
+		if !c.Agg && (c.Fn == legacyFuncStateCount || c.Fn == legacyFuncStateDuration) {
+			numP := 2
+			if c.Fn == legacyFuncStateDuration {
+				numP = 3
+			}
+			binary.BigEndian.PutUint16(b[o+680:], uint16(numP))
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeBinary))
+			binary.BigEndian.PutUint32(b[o+692:], uint32(len(c.StateOper)))
+			if c.StateThreshInt {
+				binary.BigEndian.PutUint32(b[o+704:], uint32(LegacyTypeBigInt))
+				binary.BigEndian.PutUint32(b[o+708:], 8) // nLen
+				binary.BigEndian.PutUint64(b[o+712:], uint64(c.StateThreshI))
+			} else {
+				binary.BigEndian.PutUint32(b[o+704:], uint32(LegacyTypeDouble))
+				binary.BigEndian.PutUint32(b[o+708:], 8) // nLen
+				binary.BigEndian.PutUint64(b[o+712:], math.Float64bits(c.StateThreshF))
+			}
+			if numP == 3 {
+				binary.BigEndian.PutUint32(b[o+720:], uint32(LegacyTypeBigInt))
+				binary.BigEndian.PutUint32(b[o+724:], 8) // nLen
+				binary.BigEndian.PutUint64(b[o+728:], uint64(c.StateUnitTicks))
+			}
+		}
 		// diff carries its ratio argument (default 0) and mavg the window
 		// count as a BIGINT tVariant (captured q0/q2).
 		if !c.Agg && (c.Fn == legacyFuncDiff || c.Fn == legacyFuncMavg || c.Fn == legacyFuncElapsed) {
@@ -517,15 +573,23 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 		// getNewResColId numbers intermediate columns from -5000 per
 		// selectivity expression; the top/bottom TS expression is a real
-		// output field (the result ts column) and keeps resColId 0.
+		// output field (the result ts column) and keeps resColId 0, as does
+		// the state plan's ts projection.
 		resCol := int16(-5000 - resColSeq)
-		if c.Fn == legacyFuncTs || c.Fn == legacyFuncTsDummy {
+		if c.Fn == legacyFuncTs || c.Fn == legacyFuncTsDummy || c.ResColZero {
 			resCol = 0 // the ts output column is a real field, not an intermediate
 		} else {
 			resColSeq++
 		}
 		binary.BigEndian.PutUint16(b[o+740:], uint16(resCol)) // resColId
 		// flist.numOfFilters@742 = 0, filterInfo@744: zero.
+	}
+	// The state operator strings are appended after the expression blocks.
+	operOff := offExpr + len(exprs)*legacyExprBlockLen
+	for _, c := range exprs {
+		if !c.Agg && (c.Fn == legacyFuncStateCount || c.Fn == legacyFuncStateDuration) && c.StateOper != "" {
+			operOff += copy(b[operOff:], c.StateOper)
+		}
 	}
 
 	binary.BigEndian.PutUint64(b[offTableId:], in.UID)
@@ -590,6 +654,12 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 	switch c.Fn {
 	case legacyFuncTsDummy:
 		return c.RowInterBytes
+	case legacyFuncPrj:
+		// The state plan's ts projection carries interBytes 8 (the operand
+		// projection 0), per the explicit tscExprAppend interSize (stg6/q0).
+		return c.RowInterBytes
+	case legacyFuncStateCount, legacyFuncStateDuration:
+		return 8 // sizeof(SStateInfo) {countPrev; durationStart} (stg6/q0)
 	case legacyFuncDiff:
 		return 16 // sizeof(SDiffInfo){tval, compRatio}
 	case legacyFuncCsum:

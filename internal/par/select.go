@@ -53,6 +53,16 @@ type AggItem struct {
 	IgnoreChange int64
 	DeltaSet     bool
 	DerivArgs    string
+	// StateOper/StateThresh* are statecount/stateduration's arguments: the
+	// comparison operator word and the numeric threshold (integer or float
+	// literal kind is preserved for the tVariant encoding), valid when
+	// StateSet; StateArgs keeps the source text for the result column title.
+	StateOper      string
+	StateThreshI   int64
+	StateThreshF   float64
+	StateThreshInt bool
+	StateSet       bool
+	StateArgs      string
 }
 
 // CondOp is a stored-column comparison operator of a WHERE condition.
@@ -105,7 +115,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
-				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile", "hyperloglog", "mode", "leastsquares", "rate", "irate", "derivative":
+				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile", "hyperloglog", "mode", "leastsquares", "rate", "irate", "derivative", "statecount", "stateduration":
 				default:
 					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
 						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
@@ -245,6 +255,57 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 					}
 					item.Delta, item.IgnoreChange, item.DeltaSet = nums[0], nums[1], true
 					item.DerivArgs = words[0] + "," + words[1]
+				} else if fn == "statecount" || fn == "stateduration" {
+					// tscSQLParser.c:3106: the operator is a bare TK_ID word
+					// (isValidStateOper), the threshold an int/float literal;
+					// stateduration's 4th unit argument has no captured golden.
+					if arg == "*" {
+						return nil, s.err("statecount/stateduration needs a column argument")
+					}
+					if s.tok != tokNkComma {
+						return nil, s.err("statecount/stateduration needs a , <oper>, <threshold> pair")
+					}
+					s.next()
+					oper, ok := s.name()
+					if !ok {
+						return nil, s.err("expected state comparison operator")
+					}
+					oper = strings.ToLower(oper)
+					switch oper {
+					case "lt", "gt", "le", "ge", "ne", "eq":
+					default:
+						return nil, s.err("state operator must be lt/gt/le/ge/ne/eq")
+					}
+					s.next()
+					if s.tok != tokNkComma {
+						return nil, s.err("expected , between the state operator and threshold")
+					}
+					s.next()
+					if s.tok != tokNkInteger && s.tok != tokNkFloat {
+						return nil, s.err("expected state threshold number")
+					}
+					threshWord := s.word()
+					isInt := s.tok == tokNkInteger
+					var ierr error
+					var ferr error
+					if isInt {
+						item.StateThreshI, ierr = strconv.ParseInt(threshWord, 10, 64)
+					} else {
+						item.StateThreshF, ferr = strconv.ParseFloat(threshWord, 64)
+					}
+					if ierr != nil || ferr != nil {
+						return nil, s.err("bad state threshold")
+					}
+					item.StateOper, item.StateThreshInt = oper, isInt
+					s.next()
+					if s.tok == tokNkComma {
+						return nil, s.err("the stateduration unit argument has no captured 2.6 golden")
+					}
+					if s.tok != tokNkRp {
+						return nil, s.err("expected ) after the state arguments")
+					}
+					item.StateSet = true
+					item.StateArgs = oper + "," + threshWord
 				} else if s.tok != tokNkRp {
 					return nil, s.err("expected ) after the function argument")
 				}

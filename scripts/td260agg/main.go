@@ -83,6 +83,10 @@ func main() {
 		{"select rate(cur), count(*) from off10", 1},
 		{"select derivative(cur,1000000000,1) from off10", 9},
 		{"select derivative(vol,2000000000,0) from off10", 9},
+		{"select statecount(cur,ge,0.5) from off10", 10},
+		{"select stateduration(cur,ge,0.5) from off10", 10},
+		{"select statecount(vol,ge,5) from off10", 10},
+		{"select stateduration(vol,ge,5) from off10", 10},
 		{"select spread(ts) from off10", 1},
 		{"select spread(cur) from off10", 1},
 		{"select spread(ts) from m6", 1},
@@ -122,21 +126,24 @@ func main() {
 		"select twa(cur) from m6",                    // 2.6 bars twa on a super table
 		"select diff(cur) from m6",                   // 2.6 bars row functions on a super table
 		"select csum(cur) from m6",
-		"select mavg(note,2) from d10",                // non-numeric operand
-		"select spread(note) from d10",                // spread bars var/bool operands (2.6 rejects)
-		"select stddev(cur) from m6",                  // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
-		"select stddev(note) from d10",                // stddev numeric-only
-		"select percentile(cur,50) from m6",           // 2.6 bars percentile on super table queries
-		"select apercentile(cur,50) from m6",          // same for apercentile
-		"select hyperloglog(cur) from m6",             // stable hll takes the 0x16 multi-round BINARY-partial plan
-		"select mode(vol) from m6",                    // stable mode takes the 0x16 multi-round BINARY-partial plan
-		"select mode(ts) from off10",                  // 2.6 bars mode over the primary timestamp
-		"select leastsquares(cur,0,1) from m6",        // 2.6 bars leastsquares on super table queries
-		"select rate(cur) from m6",                    // stable rate takes the 0x16 multi-round BINARY-partial plan
-		"select irate(cur) from m6",                   // same for irate
-		"select derivative(cur,1000000000,1) from m6", // 2.6 bars derivative on a super table directly
-		"select rate(note) from d10",                  // rate/irate/derivative are numeric-only
-		"select derivative(cur,1000000,1) from off10", // under one second of ticks (tscSQLParser msg10)
+		"select mavg(note,2) from d10",                       // non-numeric operand
+		"select spread(note) from d10",                       // spread bars var/bool operands (2.6 rejects)
+		"select stddev(cur) from m6",                         // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(note) from d10",                       // stddev numeric-only
+		"select percentile(cur,50) from m6",                  // 2.6 bars percentile on super table queries
+		"select apercentile(cur,50) from m6",                 // same for apercentile
+		"select hyperloglog(cur) from m6",                    // stable hll takes the 0x16 multi-round BINARY-partial plan
+		"select mode(vol) from m6",                           // stable mode takes the 0x16 multi-round BINARY-partial plan
+		"select mode(ts) from off10",                         // 2.6 bars mode over the primary timestamp
+		"select leastsquares(cur,0,1) from m6",               // 2.6 bars leastsquares on super table queries
+		"select rate(cur) from m6",                           // stable rate takes the 0x16 multi-round BINARY-partial plan
+		"select irate(cur) from m6",                          // same for irate
+		"select derivative(cur,1000000000,1) from m6",        // 2.6 bars derivative on a super table directly
+		"select rate(note) from d10",                         // rate/irate/derivative are numeric-only
+		"select derivative(cur,1000000,1) from off10",        // under one second of ticks (tscSQLParser msg10)
+		"select statecount(cur,ge,0.5) from m6",              // 2.6 bars state functions on a super table
+		"select statecount(note,ge,5) from d10",              // state functions are numeric-only
+		"select statecount(cur,ge,0.5), count(*) from off10", // row functions have no mixed-aggregate plan
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -260,6 +267,72 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 				return err
 			}
 			if err := wantCellFloat(got, r, 1, 2000.0, 1e-3); err != nil {
+				return err
+			}
+		}
+		return nil
+	// CLI baseline: the state column counts from the first row meeting the
+	// condition (-1 while no qualified row has been seen); duration reports
+	// 0 for qualified rows inside one run. cur >= 0.5 and vol >= 5 both first
+	// hold at row index 4 of off10.
+	case "select statecount(cur,ge,0.5) from off10":
+		for r := range got {
+			if err := wantCellTS(got, r); err != nil {
+				return err
+			}
+			if err := wantCellFloat(got, r, 1, 0.1*float64(r+1), 1e-6); err != nil {
+				return err
+			}
+			want := int64(r - 3)
+			if r < 4 {
+				want = -1
+			}
+			if err := wantCellInt(got, r, 2, want); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select stateduration(cur,ge,0.5) from off10":
+		for r := range got {
+			if err := wantCellTS(got, r); err != nil {
+				return err
+			}
+			want := int64(0)
+			if r < 4 {
+				want = -1
+			}
+			if err := wantCellInt(got, r, 2, want); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select statecount(vol,ge,5) from off10":
+		for r := range got {
+			if err := wantCellTS(got, r); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 1, int64(r+1)); err != nil {
+				return err
+			}
+			want := int64(r - 3)
+			if r < 4 {
+				want = -1
+			}
+			if err := wantCellInt(got, r, 2, want); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select stateduration(vol,ge,5) from off10":
+		for r := range got {
+			if err := wantCellTS(got, r); err != nil {
+				return err
+			}
+			want := int64(0)
+			if r < 4 {
+				want = -1
+			}
+			if err := wantCellInt(got, r, 2, want); err != nil {
 				return err
 			}
 		}
