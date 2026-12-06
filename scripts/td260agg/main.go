@@ -56,6 +56,10 @@ func main() {
 		{"select last(vol) from m6", 1},
 		{"select first(note), last(note) from d10", 1},
 		{"select avg(cur), min(cur), max(cur) from m6", 1},
+		{"select spread(ts) from off10", 1},
+		{"select spread(cur) from off10", 1},
+		{"select spread(ts) from m6", 1},
+		{"select spread(cur), count(*) from off10", 1},
 		{"select stddev(cur) from off10", 1},
 		{"select stddev(cur), count(*) from off10", 1},
 		{"select stddev(cur) from off10 where ts >= 1796544950003 and ts < 1796544950008", 1},
@@ -88,6 +92,7 @@ func main() {
 		"select top(vol,2), bottom(vol,2) from m6",   // 2.6 cannot mix up selectivity functions
 		"select count(*), top(vol,2) from m6",        // same
 		"select top(vol,2) from m6 order by ts desc", // top/bottom global merge outside this subset
+		"select spread(note) from d10",               // spread bars var/bool operands (2.6 rejects)
 		"select stddev(cur) from m6",                 // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
 		"select stddev(note) from d10",               // stddev numeric-only
 	} {
@@ -137,6 +142,17 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return err
 		}
 		return wantCount(got, 1, 1)
+	case "select spread(ts) from off10":
+		return wantFloat(got, 0, 9, 1e-9)
+	case "select spread(cur) from off10":
+		return wantFloat(got, 0, 0.8999999985098839, 1e-9)
+	case "select spread(ts) from m6":
+		return wantFloat(got, 0, 23, 1e-9) // merged over the three vgroups
+	case "select spread(cur), count(*) from off10":
+		if err := wantFloat(got, 0, 0.8999999985098839, 1e-9); err != nil {
+			return err
+		}
+		return wantCount(got, 1, 10)
 	case "select stddev(cur) from off10":
 		return wantFloat(got, 0, 0.2872281283062649, 1e-9)
 	case "select stddev(cur), count(*) from off10":

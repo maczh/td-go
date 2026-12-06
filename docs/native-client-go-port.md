@@ -43,10 +43,12 @@ response types before handing data to a decoder.
 | CONNECT(43/44) | `proto/legacy_connect.go` | 实服 acctID/版本正确返回 |
 | CREATE/DROP/USE DB、CREATE/DROP/ALTER TABLE、TABLE_META、SHOW/RETRIEVE | `proto/legacy_ddl.go`、`legacy_show.go` | `scripts/td260ddl/` 全步骤 |
 | SUBMIT(1) SMemRow/块编码（含 NULL、BINARY、自动建子表 KV/TagData） | `proto/legacy_submit.go` | `scripts/td260insert/` 写后读回一致 |
-| QUERY(3/4) SQueryTableMsg 规划器（含 colCond/tagCond 表达式树 blob：EXPR/COL/VALUE 节点、native-LE、tableCols 追加过滤列、numOfTags 段 + TSDB_FUNC_TAGPRJ 投影、count/sum/avg/stddev/min/max/first/last/last_row/top/bottom 选择律函数 plan：simpleAgg@30、interBytes@672、OP_Aggregate/OP_MultiTableAggregate、超级表 FIRST→FIRST_DST(25)/LAST→LAST_DST(26) 转换、last 的 DESC tVariant 参数、needReverseScan@33↔OP_DataBlocksOptScan、NCHAR tagCond 字面量 UCS-4） | `proto/legacy_query_msg.go`、`legacy_expr.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B；5 组 colCond 报文金样：int/float/AND/BINARY/超级表 AND fan-out；5 组 tag 报文金样：子表 tag 投影/超级表 tbname+tag fan-out/tagCond ASCII/tagCond 中文/colCond+tagCond 混链；18 组聚合报文金样：子表 count/超级表 count fan-out/sum+count（派生 tableCols=[ts,cur]）/count+colCond；avg 子表 DOUBLE8 与 fan-out SAvgInfo BINARY16；min/max 子表原类型与 fan-out value+DATA_SET_FLAG(sizeof(',')==4)；first/last 子表 value+SFirstLastInfo 与 fan-out FIRST_DST/LAST_DST(BINARY, bytes+16)；last 单独 DESC 参数、first+last 混选、avg+min+max 混选；last_row 子表（FLOAT 终值、BINARY VARSTR 终值）与 fan-out（保持 fn10、BINARY bytes+16 SFirstLastInfo partial、双 last_row 混选）；top/bottom(fn11/12) 4 组金样：fan-out top、fan-out bottom、子表 top、fan-out top+tagCond（TSDB_FUNC_TS(fn16) 表达式置首且 resColId=0 不占 -5000 序号、BIGINT k tVariant param[0]、STopBotInfo BINARY partial=16+40k、@22 topBotQuery 字节）；4 组有序 fan-out 金样（ASC+LIMIT / DESC+LIMIT / DESC+LIMIT+OFFSET / ASC 无 LIMIT：OP_Order=25、queryType 0x56、limit+=offset 重写且 offset 清零）；
+| QUERY(3/4) SQueryTableMsg 规划器（含 colCond/tagCond 表达式树 blob：EXPR/COL/VALUE 节点、native-LE、tableCols 追加过滤列、numOfTags 段 + TSDB_FUNC_TAGPRJ 投影、count/sum/avg/stddev/spread/min/max/first/last/last_row/top/bottom 选择律函数 plan：simpleAgg@30、interBytes@672、OP_Aggregate/OP_MultiTableAggregate、超级表 FIRST→FIRST_DST(25)/LAST→LAST_DST(26) 转换、last 的 DESC tVariant 参数、needReverseScan@33↔OP_DataBlocksOptScan、NCHAR tagCond 字面量 UCS-4） | `proto/legacy_query_msg.go`、`legacy_expr.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B；5 组 colCond 报文金样：int/float/AND/BINARY/超级表 AND fan-out；5 组 tag 报文金样：子表 tag 投影/超级表 tbname+tag fan-out/tagCond ASCII/tagCond 中文/colCond+tagCond 混链；18 组聚合报文金样：子表 count/超级表 count fan-out/sum+count（派生 tableCols=[ts,cur]）/count+colCond；avg 子表 DOUBLE8 与 fan-out SAvgInfo BINARY16；min/max 子表原类型与 fan-out value+DATA_SET_FLAG(sizeof(',')==4)；first/last 子表 value+SFirstLastInfo 与 fan-out FIRST_DST/LAST_DST(BINARY, bytes+16)；last 单独 DESC 参数、first+last 混选、avg+min+max 混选；last_row 子表（FLOAT 终值、BINARY VARSTR 终值）与 fan-out（保持 fn10、BINARY bytes+16 SFirstLastInfo partial、双 last_row 混选）；top/bottom(fn11/12) 4 组金样：fan-out top、fan-out bottom、子表 top、fan-out top+tagCond（TSDB_FUNC_TS(fn16) 表达式置首且 resColId=0 不占 -5000 序号、BIGINT k tVariant param[0]、STopBotInfo BINARY partial=16+40k、@22 topBotQuery 字节）；4 组有序 fan-out 金样（ASC+LIMIT / DESC+LIMIT / DESC+LIMIT+OFFSET / ASC 无 LIMIT：OP_Order=25、queryType 0x56、limit+=offset 重写且 offset 清零）；
 1 组子表 LIMIT+OFFSET 金样（双值原样透传、算子链 [7,9]）；2 组超级表 LIMIT+OFFSET 顺腿金样
 （首腿 limit/offset 原样、次腿剩余 limit）；3 组 stddev 金样（单表 fn5、interBytes=32 即
-sizeof(SStddevInfo){avg,num,res,stage}，含 count 混选与 ts<X 折为 X−1 的时间窗）；3 组 tbname 有序金样
+sizeof(SStddevInfo){avg,num,res,stage}，含 count 混选与 ts<X 折为 X−1 的时间窗）；
+4 组 spread 金样（fn13 子表/超级表同号、interBytes=24 即 SSpreadInfo{min,max,hasResult}、
+fan-out partial BINARY24、spread(ts) 走 colId0 操作数、含 count 混选）；3 组 tbname 有序金样
 （ASC+LIMIT / ASC 无 LIMIT / DESC+LIMIT：与无序 tbname 报文仅差算子数组、0x04 位与 limit）；3 组超级表 LIMIT-only 顺腿金样
 （limit 3 单腿、limit 7 双腿：vg6 limit=7、vg7 剩余 limit=3，queryType 0x52 无 0x04 位）；
 5 组 tbname 顺腿金样（limit 3 单腿 / limit 7 双腿 / limit 4 offset 3 双腿：与普通投影顺腿报文
@@ -90,7 +92,7 @@ numOfTags 段；`WHERE tag <op> 字面量` 单独链式序列化进 tagCond blob
 算子段前，tsBuf.tsOffset 随之推移）；tag 仅出现在条件中不置 hasTagResults，投影 tag
 （或 tbname）才置位——均由金样固化；子表查询同样携带 tagCols 段；NCHAR tag 投影按 schema
 全字节宽（nchar(n)→4n+2）进表达式段，NCHAR tagCond 字面量为 UCS-4 小端码点 +
-i32 字节长，均经金样固化）、**count/sum/avg/stddev/min/max/first/last/last_row/top/bottom 聚合**（选择律函数 plan：queryType 去掉
+i32 字节长，均经金样固化）、**count/sum/avg/stddev/spread/min/max/first/last/last_row/top/bottom 聚合**（选择律函数 plan：queryType 去掉
 PROJECTION 位（子表 0x08 / fan-out 0x16）、simpleAgg@30 置位、算子数组写
 OP_Aggregate（子表）或 OP_MultiTableAggregate（fan-out）、needReverseScan@33（last/
 FIRST 与 ORDER 组合按 C `tscNeedReverseScan`）置位时 tableScanOperator 改
@@ -121,13 +123,13 @@ top/bottom 仅限数值列、且 2.6 服务端不允许与其他选择律函数�
 实服验收 `scripts/td260col/`：9 组 colCond 查询与 taos CLI 基线逐行一致（含 fan-out 6 行 3 fetch）；
 `scripts/td260tag/`：5 组 tag 投影/过滤查询（子表 tag 投影、tbname+tag fan-out 9 行 3 fetch、
 tagCond fan-out、colCond+tagCond 混链、子表 tag 条件）与 CLI 基线逐行一致；
-`scripts/td260agg/`：27 组聚合与 NCHAR tag 查询（超级表 count fan-out 合并=9、
-单表 stddev(cur)=0.287228128 与时间窗 0.141421356 对 CLI 全精度逐位、
+`scripts/td260agg/`：31 组聚合与 NCHAR tag 查询（超级表 count fan-out 合并=9、
+单表 stddev(cur)=0.287228128 与时间窗 0.141421356、spread(ts) 子表 9/超级表三腿合并 23 对 CLI 全精度逐位、
 sum+count 混合、count 空过滤 0 行、avg 子表=1.100000024 与 fan-out=5.499999960、
 min/max 子表与 fan-out(10/90)、first/last 子表与 fan-out(10/90, note=ab)、
 avg+min+max 混选、last_row 子表/fan-out(9.9/90/note=ab)与双
   last_row 混选、top/bottom fan-out(80,90/10,20/单行 10)与子表 top(cur,2)、city='h' tagCond 下推(80)、'北京' tagCond 往返）
-  与 CLI 基线逐格一致（含 ts 列时间戳），另断言 12 组越界形态被拒（含超级表 stddev 多轮形态）
+  与 CLI 基线逐格一致（含 ts 列时间戳），另断言 13 组越界形态被拒（含超级表 stddev 多轮形态、spread 变长列）
   （含 last_row+列过滤、last_row 混 count、top 非数值列、top/bottom 混选、top+ORDER BY）；
 `scripts/td260fan/`：在无序 fan-out 基线（9 行 3 fetch）外另含 5 组跨 vgroup 有序归并查询
 （ASC+LIMIT、DESC+LIMIT、DESC+LIMIT+OFFSET、无 LIMIT 全 9 行 ASC、时间窗+DESC+LIMIT）、

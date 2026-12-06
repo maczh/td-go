@@ -545,7 +545,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			c := &partCols[i]
 			if c.Agg && (c.Fn == proto.LegacyFuncAvg || c.Fn == proto.LegacyFuncMin || c.Fn == proto.LegacyFuncMax ||
 				c.Fn == proto.LegacyFuncLastRow || c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst ||
-				c.Fn == proto.LegacyFuncTop || c.Fn == proto.LegacyFuncBottom) {
+				c.Fn == proto.LegacyFuncTop || c.Fn == proto.LegacyFuncBottom || c.Fn == proto.LegacyFuncSpread) {
 				c.Raw = true
 			}
 		}
@@ -700,6 +700,8 @@ type legacy2xAggAcc struct {
 	sum  float64 // avg partial sums
 	cnt  int64   // avg partial counts
 	best any     // min/max running winner
+	smin float64 // spread running minimum
+	smax float64 // spread running maximum
 	raw  []byte  // first/last winning value bytes
 	ts   int64   // first/last winning timestamp
 	set  bool    // first/last has a winner
@@ -735,6 +737,21 @@ func (ac *legacy2xAggAcc) add(v any) error {
 		}
 		if !ac.set || (ac.col.Fn == 3 && legacy2xCompare(x, ac.best) < 0) || (ac.col.Fn == 4 && legacy2xCompare(x, ac.best) > 0) {
 			ac.best, ac.set = x, true
+		}
+	case 13: // SPREAD: SSpreadInfo {min, max, hasResult} partial
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		if err != nil || len(b) < 17 || b[16] == 0 {
+			return nil
+		}
+		lo0, hi0 := math.Float64frombits(lo.Uint64(b)), math.Float64frombits(lo.Uint64(b[8:]))
+		if !ac.set {
+			ac.smin, ac.smax, ac.set = lo0, hi0, true
+		} else {
+			ac.smin = math.Min(ac.smin, lo0)
+			ac.smax = math.Max(ac.smax, hi0)
 		}
 	case 10, 25, 26: // LAST_ROW (stable partial), FIRST_DST, LAST_DST: value + SFirstLastInfo partial
 		if v == nil {
@@ -772,6 +789,11 @@ func (ac *legacy2xAggAcc) finish() any {
 			return nil
 		}
 		return ac.best
+	case 13:
+		if !ac.set {
+			return nil
+		}
+		return ac.smax - ac.smin
 	case 10, 25, 26:
 		if !ac.set {
 			return nil
@@ -1226,6 +1248,18 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			fn = proto.LegacyFuncStddev
 			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
 			name = "stddev(" + a.Col + ")"
+		case "spread":
+			// setExprInfoForFunctions only bars VAR and BOOL operands.
+			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||
+				operand.Type == proto.LegacyTypeNChar || operand.Type == proto.LegacyTypeJSON {
+				return nil, nil, fmt.Errorf("td: spread over a %d column: the 2.6 server rejects var/bool operands: %w", operand.Type, Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncSpread
+			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
+			if stable {
+				res, resBytes = int16(proto.LegacyTypeBinary), 24 // SSpreadInfo partial
+			}
+			name = "spread(" + a.Col + ")"
 		case "avg":
 			fn = 2
 			if !numeric {

@@ -176,6 +176,32 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			},
 			SQL: "select avg(cur), min(cur), max(cur) from tdgo_fan6.m6;",
 		}},
+		// Spread(fn 13): DOUBLE result, interBytes=24 (SSpreadInfo
+		// {min,max,hasResult}); the stable fan-out emits one BINARY 24
+		// partial per vnode. spread(ts) uses the ts operand (colId 0).
+		{"testdata/legacy_q_agg_spread_ts.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 0, Type: 7, Bytes: 8, Agg: true, Fn: legacyFuncSpread, ColType: 9, ColBytes: 8}},
+			SQL:  "select spread(ts) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_agg_spread_cur.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(7, 8, legacyFuncSpread)},
+			SQL:  "select spread(cur) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_agg_spread_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 0, Type: 8, Bytes: 24, Agg: true, Fn: legacyFuncSpread, ColType: 9, ColBytes: 8}},
+			SQL:  "select spread(ts) from tdgo_fan6.m6;",
+		}},
+		{"testdata/legacy_q_agg_spread_count.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				curCol(7, 8, legacyFuncSpread),
+				{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: 0, ColType: 9, ColBytes: 8},
+			},
+			SQL: "select spread(cur), count(*) from tdgo_fan6.off10;",
+		}},
 		// Single-table stddev(fn 5): DOUBLE result with the 32-byte
 		// SStddevInfo interBytes; the ts < X bound arrives as X-1.
 		{"testdata/legacy_q_agg_stddev_child.bin", LegacyQueryInput{

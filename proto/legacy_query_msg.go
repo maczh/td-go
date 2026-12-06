@@ -117,6 +117,7 @@ const (
 	legacyQueryTypeStableAgg = 0x02 | 0x04 | 0x10
 	// Exported aliases so the td layer can plan partial-merge columns.
 	LegacyFuncStddev          = legacyFuncStddev
+	LegacyFuncSpread          = legacyFuncSpread
 	LegacyFuncAvg             = legacyFuncAvg
 	LegacyFuncLastRow         = legacyFuncLastRow
 	LegacyFuncMax             = legacyFuncMax
@@ -130,6 +131,7 @@ const (
 	legacyFuncSum             = 1  // TSDB_FUNC_SUM
 	legacyFuncAvg             = 2  // TSDB_FUNC_AVG
 	legacyFuncStddev          = 5  // TSDB_FUNC_STDDEV: single-table final form
+	legacyFuncSpread          = 13 // TSDB_FUNC_SPREAD: same id in the fan-out partial
 	legacyFuncMin             = 3  // TSDB_FUNC_MIN
 	legacyFuncMax             = 4  // TSDB_FUNC_MAX
 	legacyFuncFirst           = 8  // TSDB_FUNC_FIRST, single-table form
@@ -489,6 +491,9 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 	case legacyFuncStddev:
 		// sizeof(SStddevInfo) {avg, num, res, stage} rounded to 32.
 		return 32
+	case legacyFuncSpread:
+		// sizeof(SSpreadInfo) {min, max, hasResult} rounded to 24.
+		return 24
 	case legacyFuncLastRow:
 		// Both forms reserve exactly the result width: the single-table row
 		// holds the final value, the fan-out partial the BINARY
