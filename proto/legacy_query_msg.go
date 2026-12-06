@@ -95,6 +95,8 @@ type LegacyQueryCol struct {
 	ColBytes int32
 	// ParamD is the DOUBLE tVariant argument of percentile/apercentile.
 	ParamD float64
+	// ParamD2 is the second DOUBLE tVariant (start, step) of leastsquares.
+	ParamD2 float64
 	// RowInterBytes overrides the interResult width for the auto TS_DUMMY
 	// expression (8 for diff/csum, 0 for mavg).
 	RowInterBytes int32
@@ -133,6 +135,7 @@ const (
 	LegacyFuncHyperLogLog     = legacyFuncHll
 	LegacyFuncPercentile      = legacyFuncPercentile
 	LegacyFuncAPerct          = legacyFuncAPerct
+	LegacyFuncLeastSquares    = legacyFuncLeastSqr
 	LegacyFuncDiff            = legacyFuncDiff
 	LegacyFuncCsum            = legacyFuncCsum
 	LegacyFuncMavg            = legacyFuncMavg
@@ -170,6 +173,7 @@ const (
 	legacyFuncHll             = 50 // TSDB_FUNC_HYPERLOGLOG: single-table final form; stables take the 0x16 multi-round BINARY-partial plan
 	legacyFuncPercentile      = 6  // TSDB_FUNC_PERCT: single-table final form (2.6 bars it on stables)
 	legacyFuncAPerct          = 7  // TSDB_FUNC_APERCT: same
+	legacyFuncLeastSqr        = 15 // TSDB_FUNC_LEASTSQR: single-table final form (2.6 bars it on stables)
 	legacyFuncDiff            = 24 // TSDB_FUNC_DIFF: row function, one output per input row
 	legacyFuncCsum            = 33 // TSDB_FUNC_CSUM: row function
 	legacyFuncMavg            = 34 // TSDB_FUNC_MAVG: row function with an int window param
@@ -458,6 +462,16 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			binary.BigEndian.PutUint32(b[o+692:], 8) // nLen
 			binary.BigEndian.PutUint64(b[o+696:], math.Float64bits(c.ParamD))
 		}
+		// leastsquares carries the start/step pair as two DOUBLE tVariants.
+		if c.Agg && c.Fn == legacyFuncLeastSqr {
+			binary.BigEndian.PutUint16(b[o+680:], 2) // numOfParams
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeDouble))
+			binary.BigEndian.PutUint32(b[o+692:], 8) // nLen
+			binary.BigEndian.PutUint64(b[o+696:], math.Float64bits(c.ParamD))
+			binary.BigEndian.PutUint32(b[o+704:], uint32(LegacyTypeDouble))
+			binary.BigEndian.PutUint32(b[o+708:], 8) // nLen
+			binary.BigEndian.PutUint64(b[o+712:], math.Float64bits(c.ParamD2))
+		}
 		// diff carries its ratio argument (default 0) and mavg the window
 		// count as a BIGINT tVariant (captured q0/q2).
 		if !c.Agg && (c.Fn == legacyFuncDiff || c.Fn == legacyFuncMavg || c.Fn == legacyFuncElapsed) {
@@ -585,6 +599,10 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 		return 40 // SPerctInfo without reservoir on the single-table final form
 	case legacyFuncAPerct:
 		return 9304 // SExtInfo + 1000-entry reservoir of apercentile
+	case legacyFuncLeastSqr:
+		// MAX(TSDB_AVG_FUNCTION_INTER_BUFFER_SIZE, sizeof(SLeastsquaresInfo));
+		// the 128-byte struct wins on this build (captured q0).
+		return 128
 	case legacyFuncTwa:
 		// sizeof(STwaInfo) {hasResult, dOutput, SPoint1 p, STimeWindow win}.
 		return 48

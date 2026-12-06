@@ -31,7 +31,7 @@ func TestParseSimpleSelect(t *testing.T) {
 }
 
 func TestParseSimpleSelectRejectsUnplannedClauses(t *testing.T) {
-	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select leastsquares(cur, 1, 1) from t", "select percentile(cur, 101) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
+	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select sample(cur, 2) from t", "select percentile(cur, 101) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
 		if _, err := ParseSimpleSelect(sql); err == nil {
 			t.Errorf("%q was accepted without a plan node", sql)
 		}
@@ -89,6 +89,36 @@ func TestParseSimpleSelectPercentile(t *testing.T) {
 	for i := range want {
 		if got.Aggs[i] != want[i] {
 			t.Fatalf("aggs %d = %+v, want %+v", i, got.Aggs[i], want[i])
+		}
+	}
+}
+
+func TestParseSimpleSelectLeastSquares(t *testing.T) {
+	got, err := ParseSimpleSelect("select leastsquares(cur,0,1), leastsquares(vol, 1.5, 2) from off10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AggItem{
+		{Func: "leastsquares", Col: "cur", LSStart: 0, LSStep: 1, LSSet: true, LSArgs: "0,1"},
+		{Func: "leastsquares", Col: "vol", LSStart: 1.5, LSStep: 2, LSSet: true, LSArgs: "1.5,2"},
+	}
+	if len(got.Aggs) != len(want) {
+		t.Fatalf("aggs = %+v", got.Aggs)
+	}
+	for i := range want {
+		if got.Aggs[i] != want[i] {
+			t.Fatalf("aggs %d = %+v, want %+v", i, got.Aggs[i], want[i])
+		}
+	}
+	for _, bad := range []string{
+		"select leastsquares(cur) from t",
+		"select leastsquares(cur,0) from t",
+		"select leastsquares(cur,0,1,2) from t",
+		"select leastsquares(cur,0 x) from t",
+		"select leastsquares(*) from t",
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q was accepted", bad)
 		}
 	}
 }

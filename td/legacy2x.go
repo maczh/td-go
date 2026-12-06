@@ -1237,7 +1237,7 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 		var finT uint8 = proto.LegacyTypeBigInt
 		var finB int32 = 8
 		var name string
-		var percentD float64
+		var percentD, percentD2 float64
 		switch a.Func {
 		case "count":
 			fn = 0
@@ -1370,6 +1370,25 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			res, resBytes = int16(proto.LegacyTypeUBigInt), 8
 			finT, finB = proto.LegacyTypeUBigInt, 8
 			name = "hyperloglog(" + a.Col + ")"
+		case "leastsquares":
+			// tscSelectChecker bars leastsquares on super table queries
+			// ("functions not support for super table query"); the
+			// single-table final form returns the formatted BINARY string.
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects leastsquares on a super table query: %w", Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: leastsquares over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			if !a.LSSet {
+				return nil, nil, fmt.Errorf("td: leastsquares needs a , <start>, <step> pair: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncLeastSquares
+			res, resBytes = int16(proto.LegacyTypeBinary), 128
+			finT, finB = proto.LegacyTypeBinary, 128
+			percentD = a.LSStart
+			percentD2 = a.LSStep
+			name = "leastsquares(" + a.Col + "," + a.LSArgs + ")"
 		case "spread":
 			// setExprInfoForFunctions only bars VAR and BOOL operands.
 			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||
@@ -1461,7 +1480,7 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 		cols = append(cols, proto.LegacyQueryCol{
 			ColID: operand.ColId, Type: res, Bytes: resBytes, Agg: !isRowFn, Fn: fn,
 			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes), ParamK: a.K,
-			ParamD: percentD,
+			ParamD: percentD, ParamD2: percentD2,
 		})
 		fields = append(fields, Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
 		if isRowFn {

@@ -262,6 +262,28 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			Cols: []LegacyQueryCol{{ColID: 2, Type: 4, Bytes: 4, Agg: true, Fn: legacyFuncMode, ColType: 4, ColBytes: 4}},
 			SQL:  "select mode(vol) from tdgo_fan6.off10;",
 		}},
+		// LeastSquares(fn 15): single/normal-table final form (2.6 bars it on
+		// stables). BINARY/128 result holding the "{slop:%f, intercept:%f}"
+		// VARSTR, interBytes sizeof(SLeastsquaresInfo)=128, and the start/step
+		// pair as two 16-byte DOUBLE tVariants at expr+688/+704.
+		{"testdata/legacy_q_leastsquares.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 1, Type: 8, Bytes: 128, Agg: true, Fn: legacyFuncLeastSqr, ColType: 6, ColBytes: 4, ParamD: 0, ParamD2: 1}},
+			SQL:  "select leastsquares(cur,0,1) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_leastsquares_vol.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 2, Type: 8, Bytes: 128, Agg: true, Fn: legacyFuncLeastSqr, ColType: 4, ColBytes: 4, ParamD: 1, ParamD2: 2}},
+			SQL:  "select leastsquares(vol,1,2) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_leastsquares_count.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 1, Type: 8, Bytes: 128, Agg: true, Fn: legacyFuncLeastSqr, ColType: 6, ColBytes: 4, ParamD: 0, ParamD2: 1},
+				{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: 0, ColType: 9, ColBytes: 8},
+			},
+			SQL: "select leastsquares(cur,0,1), count(*) from tdgo_fan6.off10;",
+		}},
 		// Percentile(fn 6)/APercentile(fn 7): single/normal-table final form
 		// only, the 2.6 client rejects both for super table queries. DOUBLE
 		// result with the bound as a DOUBLE tVariant param; interBytes is

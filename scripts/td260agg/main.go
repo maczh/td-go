@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/maczh/td-go/v2/td"
@@ -74,6 +75,9 @@ func main() {
 		{"select mode(cur) from d1", 1},
 		{"select mode(note) from d10", 1},
 		{"select mode(vol) from off10", 1},
+		{"select leastsquares(cur,0,1) from off10", 1},
+		{"select leastsquares(vol,1,2) from off10", 1},
+		{"select leastsquares(cur,0,1) from d1", 1},
 		{"select spread(ts) from off10", 1},
 		{"select spread(cur) from off10", 1},
 		{"select spread(ts) from m6", 1},
@@ -113,15 +117,16 @@ func main() {
 		"select twa(cur) from m6",                    // 2.6 bars twa on a super table
 		"select diff(cur) from m6",                   // 2.6 bars row functions on a super table
 		"select csum(cur) from m6",
-		"select mavg(note,2) from d10",       // non-numeric operand
-		"select spread(note) from d10",       // spread bars var/bool operands (2.6 rejects)
-		"select stddev(cur) from m6",         // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
-		"select stddev(note) from d10",       // stddev numeric-only
-		"select percentile(cur,50) from m6",  // 2.6 bars percentile on super table queries
-		"select apercentile(cur,50) from m6", // same for apercentile
-		"select hyperloglog(cur) from m6",    // stable hll takes the 0x16 multi-round BINARY-partial plan
-		"select mode(vol) from m6",           // stable mode takes the 0x16 multi-round BINARY-partial plan
-		"select mode(ts) from off10",         // 2.6 bars mode over the primary timestamp
+		"select mavg(note,2) from d10",         // non-numeric operand
+		"select spread(note) from d10",         // spread bars var/bool operands (2.6 rejects)
+		"select stddev(cur) from m6",           // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(note) from d10",         // stddev numeric-only
+		"select percentile(cur,50) from m6",    // 2.6 bars percentile on super table queries
+		"select apercentile(cur,50) from m6",   // same for apercentile
+		"select hyperloglog(cur) from m6",      // stable hll takes the 0x16 multi-round BINARY-partial plan
+		"select mode(vol) from m6",             // stable mode takes the 0x16 multi-round BINARY-partial plan
+		"select mode(ts) from off10",           // 2.6 bars mode over the primary timestamp
+		"select leastsquares(cur,0,1) from m6", // 2.6 bars leastsquares on super table queries
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -214,6 +219,12 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return fmt.Errorf("mode(vol) = %v, want NULL", got[0][0])
 		}
 		return nil
+	case "select leastsquares(cur,0,1) from off10":
+		return wantStrPrefix(got, 0, "{slop:0.100000, intercept:")
+	case "select leastsquares(vol,1,2) from off10":
+		return wantStrPrefix(got, 0, "{slop:0.500000, intercept:")
+	case "select leastsquares(cur,0,1) from d1":
+		return wantStrPrefix(got, 0, "{slop:-nan, intercept:-nan}")
 	case "select hyperloglog(cur) from off10":
 		return wantUint(got, 0, 10)
 	case "select hyperloglog(vol) from off10":
@@ -407,6 +418,16 @@ func wantInt(got [][]any, idx int, want int64) error {
 func wantStr(got [][]any, idx int, want string) error {
 	if s, ok := got[0][idx].(string); !ok || s != want {
 		return fmt.Errorf("cell %d = %v (%T), want %q", idx, got[0][idx], got[0][idx], want)
+	}
+	return nil
+}
+
+// wantStrPrefix checks a string cell against a prefix: the taos CLI truncates
+// the leastsquares result to its display width, so only the leading part of
+// the "{slop:%f, intercept:%f}" VARSTR is a shared baseline.
+func wantStrPrefix(got [][]any, idx int, want string) error {
+	if s, ok := got[0][idx].(string); !ok || !strings.HasPrefix(s, want) {
+		return fmt.Errorf("cell %d = %v (%T), want prefix %q", idx, got[0][idx], got[0][idx], want)
 	}
 	return nil
 }

@@ -40,6 +40,12 @@ type AggItem struct {
 	// PercentSet.
 	Percent    float64
 	PercentSet bool
+	// LSStart/LSStep are the two numeric arguments of leastsquares, valid
+	// when LSSet; LSArgs is their verbatim text for the result column title.
+	LSStart float64
+	LSStep  float64
+	LSSet   bool
+	LSArgs  string
 }
 
 // CondOp is a stored-column comparison operator of a WHERE condition.
@@ -92,7 +98,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
-				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile", "hyperloglog", "mode":
+				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile", "hyperloglog", "mode", "leastsquares":
 				default:
 					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
 						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
@@ -171,6 +177,35 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 					if s.tok != tokNkRp {
 						return nil, s.err("expected ) after the top/bottom count")
 					}
+				} else if fn == "leastsquares" {
+					if arg == "*" {
+						return nil, s.err("leastsquares needs a column argument")
+					}
+					if s.tok != tokNkComma {
+						return nil, s.err("leastsquares needs a , <start>, <step> pair")
+					}
+					var vals [2]float64
+					var words [2]string
+					for i := range vals {
+						s.next()
+						if s.tok != tokNkInteger && s.tok != tokNkFloat {
+							return nil, s.err("expected leastsquares number")
+						}
+						v, perr := strconv.ParseFloat(s.word(), 64)
+						if perr != nil {
+							return nil, s.err("bad leastsquares number")
+						}
+						vals[i], words[i] = v, s.word()
+						s.next()
+						if i == 0 && s.tok != tokNkComma {
+							return nil, s.err("expected , between the leastsquares arguments")
+						}
+					}
+					if s.tok != tokNkRp {
+						return nil, s.err("expected ) after the leastsquares arguments")
+					}
+					item.LSStart, item.LSStep, item.LSSet = vals[0], vals[1], true
+					item.LSArgs = words[0] + "," + words[1]
 				} else if s.tok != tokNkRp {
 					return nil, s.err("expected ) after the function argument")
 				}
