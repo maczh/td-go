@@ -514,15 +514,19 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			subs = append(subs, legacy2xSub{vgroup: vg.ID, qhandle: rsp.QHandle})
 		}
 	} else {
+		rowScan := false
 		twInterpo := false
 		for _, c := range cols {
-			if c.Agg && c.Fn == proto.LegacyFuncTwa {
+			if c.Agg && (c.Fn == proto.LegacyFuncTwa || c.Fn == proto.LegacyFuncElapsed) {
 				twInterpo = true // timeWindowInterpoRequired
+			}
+			if !c.Agg && c.Fn != 0 && c.Fn != proto.LegacyFuncTsDummy {
+				rowScan = true
 			}
 		}
 		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
 			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
-			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
+			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0 && !rowScan, RowScan: rowScan,
 			Skey: skey, Ekey: ekey, Order: order,
 			Limit: limitOf(stmt), Offset: stmt.Offset, TimeWindowInterpo: twInterpo,
 		})
@@ -1214,7 +1218,9 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 	}
 	cols := make([]proto.LegacyQueryCol, 0, len(stmt.Aggs))
 	fields := make([]Field, 0, len(stmt.Aggs))
+	anyRowFn := false
 	for _, a := range stmt.Aggs {
+		isRowFn := false
 		operand := proto.LegacyField{ColId: 0, Type: proto.LegacyTypeTime, Bytes: 8}
 		numeric := operand.Type >= proto.LegacyTypeTinyInt && operand.Type <= proto.LegacyTypeDouble
 		if a.Func != "count" || a.Col != "*" {
@@ -1265,6 +1271,57 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			fn = proto.LegacyFuncTwa
 			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
 			name = "twa(" + a.Col + ")"
+		case "diff":
+			// tscSQLParser.c:2999: row functions plan on normal/child tables
+			// only; the 2.6 client bars them on super tables.
+			isRowFn = true
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects diff on a super table directly: %w", Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: diff over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncDiff
+			res, resBytes = int16(operand.Type), int32(operand.Bytes)
+			finT, finB = operand.Type, int32(operand.Bytes)
+			name = "diff(" + a.Col + ")"
+		case "csum":
+			isRowFn = true
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects csum on a super table directly: %w", Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: csum over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncCsum
+			res, resBytes = int16(proto.LegacyTypeBigInt), 8
+			finT, finB = proto.LegacyTypeBigInt, 8
+			name = "csum(" + a.Col + ")"
+		case "mavg":
+			isRowFn = true
+			if stable {
+				return nil, nil, fmt.Errorf("td: the 2.6 client rejects mavg on a super table directly: %w", Err2xOutsideSubset)
+			}
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: mavg over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			if !a.KSet {
+				return nil, nil, fmt.Errorf("td: mavg needs its integer window argument: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncMavg
+			res, resBytes = int16(proto.LegacyTypeDouble), 8
+			finT, finB = proto.LegacyTypeDouble, 8
+			name = "mavg(" + a.Col + "," + strconv.FormatInt(a.K, 10) + ")"
+		case "elapsed":
+			// Elapsed is the selectivity form: one result row, simpleAgg set,
+			// and it timeWindowInterpos like twa (tscUtil.c:558).
+			if operand.ColId != 0 || operand.Type != proto.LegacyTypeTime {
+				return nil, nil, fmt.Errorf("td: elapsed plans only over the primary timestamp column: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncElapsed
+			res, resBytes = int16(proto.LegacyTypeDouble), 8
+			finT, finB = proto.LegacyTypeDouble, 8
+			name = "elapsed(" + a.Col + ")"
 		case "spread":
 			// setExprInfoForFunctions only bars VAR and BOOL operands.
 			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||
@@ -1354,10 +1411,30 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			fields = append(fields, Field{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8})
 		}
 		cols = append(cols, proto.LegacyQueryCol{
-			ColID: operand.ColId, Type: res, Bytes: resBytes, Agg: true, Fn: fn,
+			ColID: operand.ColId, Type: res, Bytes: resBytes, Agg: !isRowFn, Fn: fn,
 			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes), ParamK: a.K,
 		})
 		fields = append(fields, Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
+		if isRowFn {
+			// tscSQLParser.c:2999 prepends the TS_DUMMY ts expression to
+			// diff/derivative/csum plans (the mavg variant carries interBytes 0).
+			anyRowFn = true
+			inter := int32(8)
+			if fn == proto.LegacyFuncMavg {
+				inter = 0
+			}
+			cols = append([]proto.LegacyQueryCol{{
+				ColID: 0, Type: int16(proto.LegacyTypeTime), Bytes: 8, Fn: proto.LegacyFuncTsDummy,
+				ColType: int16(proto.LegacyTypeTime), ColBytes: 8, RowInterBytes: inter,
+			}}, cols...)
+			fields = append([]Field{{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8}}, fields...)
+		}
+	}
+	if anyRowFn && len(stmt.Aggs) > 1 {
+		return nil, nil, fmt.Errorf("td: row functions have no captured mixed-aggregate 2.6 plan: %w", Err2xOutsideSubset)
+	}
+	if anyRowFn && (stmt.OrderBy || stmt.LimitSet) {
+		return nil, nil, fmt.Errorf("td: row functions with ORDER BY/LIMIT have no captured 2.6 plan: %w", Err2xOutsideSubset)
 	}
 	for _, a := range stmt.Aggs {
 		for _, b := range stmt.Aggs {

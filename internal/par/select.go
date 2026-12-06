@@ -88,7 +88,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
-				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom":
+				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed":
 				default:
 					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
 						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
@@ -107,7 +107,27 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 					s.next()
 				}
 				item := AggItem{Func: fn, Col: arg}
-				if fn == "top" || fn == "bottom" {
+				if fn == "mavg" {
+					if arg == "*" {
+						return nil, s.err("mavg needs a column argument")
+					}
+					if s.tok != tokNkComma {
+						return nil, s.err("mavg needs a , <window> argument")
+					}
+					s.next()
+					if s.tok != tokNkInteger {
+						return nil, s.err("expected mavg window integer")
+					}
+					n, err := strconv.ParseInt(s.word(), 10, 64)
+					if err != nil || n < 1 || n > 1000 {
+						return nil, s.err("mavg window out of range [1, 1000]")
+					}
+					item.K, item.KSet = n, true
+					s.next()
+					if s.tok != tokNkRp {
+						return nil, s.err("expected ) after the mavg window")
+					}
+				} else if fn == "top" || fn == "bottom" {
 					if arg == "*" {
 						return nil, s.err("top/bottom needs a column argument")
 					}

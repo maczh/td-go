@@ -176,6 +176,38 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			},
 			SQL: "select avg(cur), min(cur), max(cur) from tdgo_fan6.m6;",
 		}},
+		// Row functions: OP_RowDataScan scan, the auto TS_DUMMY ts expression
+		// (resColId 0), qType 0x08, no simpleAgg. Elapsed keeps the
+		// selectivity form with interBytes 24 and @26 timeWindowInterpo.
+		{"testdata/legacy_q_row_diff.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncTsDummy, ColType: 9, ColBytes: 8, RowInterBytes: 8},
+				{ColID: 1, Type: 6, Bytes: 4, Fn: legacyFuncDiff, ColType: 6, ColBytes: 4},
+			},
+			SQL: "select diff(cur) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_row_csum.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncTsDummy, ColType: 9, ColBytes: 8, RowInterBytes: 8},
+				{ColID: 2, Type: 5, Bytes: 8, Fn: legacyFuncCsum, ColType: 4, ColBytes: 4},
+			},
+			SQL: "select csum(vol) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_row_mavg.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, RowScan: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 0, Type: 9, Bytes: 8, Fn: legacyFuncTsDummy, ColType: 9, ColBytes: 8},
+				{ColID: 1, Type: 7, Bytes: 8, Fn: legacyFuncMavg, ColType: 6, ColBytes: 4, ParamK: 3},
+			},
+			SQL: "select mavg(cur,3) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_row_elapsed.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true, TimeWindowInterpo: true,
+			Cols: []LegacyQueryCol{{ColID: 0, Type: 7, Bytes: 8, Agg: true, Fn: legacyFuncElapsed, ColType: 9, ColBytes: 8}},
+			SQL:  "select elapsed(ts) from tdgo_fan6.off10;",
+		}},
 		// TWA(fn 14): DOUBLE result, interBytes=48 (STwaInfo) and
 		// timeWindowInterpo@26 set; 2.6 bars twa on a super table.
 		{"testdata/legacy_q_agg_twa.bin", LegacyQueryInput{

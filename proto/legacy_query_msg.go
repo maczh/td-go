@@ -30,6 +30,9 @@ type LegacyQueryInput struct {
 	// OrderColId selects the ts column (0).
 	Order      int16
 	OrderColId int16
+	// RowScan marks a row-function plan (diff/csum/mavg): the vnode scans with
+	// OP_RowDataScan instead of OP_TableScan.
+	RowScan bool
 	// TimeWindowInterpo mirrors timeWindowInterpoRequired: the plan holds
 	// TWA/INTERP/ELAPSED and the vnode must interpolate window edge rows.
 	TimeWindowInterpo bool
@@ -90,7 +93,12 @@ type LegacyQueryCol struct {
 	Fn       int16
 	ColType  int16
 	ColBytes int32
+	// RowInterBytes overrides the interResult width for the auto TS_DUMMY
+	// expression (8 for diff/csum, 0 for mavg).
+	RowInterBytes int32
 	// ParamK is the row count of TSDB_FUNC_TOP/TSDB_FUNC_BOTTOM, serialized
+	// and the row function window of TSDB_FUNC_MAVG; diff's optional ratio
+	// argument rides here too (0 when the SQL omits it)
 	// as the BIGINT tVariant param[0] the vnode's heap is sized with.
 	ParamK int64
 	// Raw makes a Binary/NChar fetch cell decode to the stride bytes verbatim
@@ -119,6 +127,11 @@ const (
 	legacyQueryTypeTableAgg  = 0x08
 	legacyQueryTypeStableAgg = 0x02 | 0x04 | 0x10
 	// Exported aliases so the td layer can plan partial-merge columns.
+	LegacyFuncDiff            = legacyFuncDiff
+	LegacyFuncCsum            = legacyFuncCsum
+	LegacyFuncMavg            = legacyFuncMavg
+	LegacyFuncElapsed         = legacyFuncElapsed
+	LegacyFuncTsDummy         = legacyFuncTsDummy
 	LegacyFuncStddev          = legacyFuncStddev
 	LegacyFuncSpread          = legacyFuncSpread
 	LegacyFuncTwa             = legacyFuncTwa
@@ -147,12 +160,18 @@ const (
 	legacyFuncTop             = 11 // TSDB_FUNC_TOP: k rows via the STopBotInfo partial
 	legacyFuncBottom          = 12 // TSDB_FUNC_BOTTOM
 	legacyFuncTs              = 16 // TSDB_FUNC_TS: the per-pair ts column top/bottom project
+	legacyFuncDiff            = 24 // TSDB_FUNC_DIFF: row function, one output per input row
+	legacyFuncCsum            = 33 // TSDB_FUNC_CSUM: row function
+	legacyFuncMavg            = 34 // TSDB_FUNC_MAVG: row function with an int window param
+	legacyFuncElapsed         = 37 // TSDB_FUNC_ELAPSED: selectivity form returning one row
+	legacyFuncTsDummy         = 17 // TSDB_FUNC_TS_DUMMY: the ts column auto-prepended to row-function plans
 	legacyFuncPrj             = 21 // TSDB_FUNC_PRJ
 	legacyFuncTagPrj          = 22 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
 	legacyOpProject           = 7  // OP_Project
 	legacyOpAggregate         = 6  // OP_Aggregate, single-table selectivity plan
 	legacyOpMultiTableAgg     = 14 // OP_MultiTableAggregate, stable fan-out in the trailing operator array
 	legacyOpDataBlocksOptScan = 2  // OP_DataBlocksOptScan, the tableScanOperator when the scan is reversed
+	legacyOpRowDataScan       = 3  // OP_RowDataScan, the tableScanOperator for row-function plans
 	legacyOpLimit             = 9  // OP_Limit, required for the server to honor limit/offset
 	legacyOpOrder             = 25 // OP_Order, the fan-out per-vnode presort for the client merge
 	// legacyDataSetFlag is 2.x's DATA_SET_FLAG (sizeof ','): the vnode writes
@@ -185,7 +204,11 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 				readCols = append(readCols, LegacyQueryCol{ColID: c.ColID, Type: c.ColType, Bytes: c.ColBytes})
 			}
 			if !c.Agg {
-				readCols = append(readCols, c)
+				if !c.Tag && c.Fn != 0 { // row function reads its operand schema column
+					readCols = append(readCols, LegacyQueryCol{ColID: c.ColID, Type: c.ColType, Bytes: c.ColBytes})
+				} else {
+					readCols = append(readCols, c)
+				}
 			}
 		}
 		readCols = append(readCols, in.FilterCols...)
@@ -328,6 +351,8 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		if in.StableScan {
 			qType = legacyQueryTypeStableAgg
 		}
+	} else if in.RowScan {
+		qType = legacyQueryTypeTableAgg // row-function plans keep TABLE_QUERY alone
 	}
 	if opOrder {
 		qType |= legacyQueryTypeStableSub // tscCreateSTableSubquery's type mark
@@ -343,6 +368,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint32(b[213:], uint32(numOps)) // numOfOperator
 	// createTableScanPlan: a reverse scan switches to OP_DataBlocksOptScan.
 	scanOp := uint32(1) // OP_TableScan
+	if in.RowScan {
+		scanOp = legacyOpRowDataScan
+	}
 	if b[33] == 1 {
 		scanOp = legacyOpDataBlocksOptScan
 	}
@@ -381,6 +409,10 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			be16(o+130, c.ColID)
 			be16(o+132, c.ColID)
 			binary.BigEndian.PutUint16(b[o+664:], uint16(c.Fn))
+		} else if !c.Agg && c.Fn != 0 { // row function over an operand column
+			be16(o+130, c.ColID)
+			be16(o+132, c.ColID)
+			binary.BigEndian.PutUint16(b[o+664:], uint16(c.Fn))
 		} else {
 			be16(o+130, c.ColID) // SColIndex.colId
 			be16(o+132, c.ColID) // SColIndex.colIndex: index in the table schema
@@ -395,7 +427,7 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		interBytes := legacyAggInterBytes(c)
 		binary.BigEndian.PutUint32(b[o+672:], uint32(interBytes))
 		colType, colBytes := c.Type, c.Bytes
-		if c.Agg {
+		if c.Agg || (!c.Tag && c.Fn != 0) {
 			colType, colBytes = c.ColType, c.ColBytes // operand schema type
 		}
 		binary.BigEndian.PutUint16(b[o+676:], uint16(colType))  // colType
@@ -409,6 +441,14 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			binary.BigEndian.PutUint32(b[o+692:], 4) // nLen
 			binary.BigEndian.PutUint64(b[o+696:], 2) // TSDB_ORDER_DESC
 		}
+		// diff carries its ratio argument (default 0) and mavg the window
+		// count as a BIGINT tVariant (captured q0/q2).
+		if !c.Agg && (c.Fn == legacyFuncDiff || c.Fn == legacyFuncMavg || c.Fn == legacyFuncElapsed) {
+			binary.BigEndian.PutUint16(b[o+680:], 1) // numOfParams
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeBigInt))
+			binary.BigEndian.PutUint32(b[o+692:], 8) // nLen
+			binary.BigEndian.PutUint64(b[o+696:], uint64(c.ParamK))
+		}
 		// tscExprAddParams stores the top/bottom row count as a BIGINT tVariant.
 		if c.Agg && (c.Fn == legacyFuncTop || c.Fn == legacyFuncBottom) {
 			binary.BigEndian.PutUint16(b[o+680:], 1) // numOfParams
@@ -420,8 +460,8 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		// selectivity expression; the top/bottom TS expression is a real
 		// output field (the result ts column) and keeps resColId 0.
 		resCol := int16(-5000 - resColSeq)
-		if c.Agg && c.Fn == legacyFuncTs {
-			resCol = 0
+		if c.Fn == legacyFuncTs || c.Fn == legacyFuncTsDummy {
+			resCol = 0 // the ts output column is a real field, not an intermediate
 		} else {
 			resColSeq++
 		}
@@ -488,6 +528,18 @@ type LegacyTableIdKey struct {
 // the value plus the 4-byte DATA_SET_FLAG (sizeof ','), first/last the value
 // plus the 16-byte SFirstLastInfo. Non-aggregate columns leave it zero.
 func legacyAggInterBytes(c LegacyQueryCol) int32 {
+	switch c.Fn {
+	case legacyFuncTsDummy:
+		return c.RowInterBytes
+	case legacyFuncDiff:
+		return 16 // sizeof(SDiffInfo){tval, compRatio}
+	case legacyFuncCsum:
+		return 8 // sizeof(SCsumInfo)
+	case legacyFuncMavg:
+		return 64 // SMavgInfo{sumBuf[1000]? windowed ring} — captured value
+	case legacyFuncElapsed:
+		return 24 // sizeof(SSingleKeyResInfo)
+	}
 	if !c.Agg {
 		return 0
 	}

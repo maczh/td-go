@@ -57,6 +57,10 @@ func main() {
 		{"select first(note), last(note) from d10", 1},
 		{"select avg(cur), min(cur), max(cur) from m6", 1},
 		{"select twa(cur) from off10", 1},
+		{"select diff(cur) from off10", 9},
+		{"select csum(vol) from off10", 10},
+		{"select mavg(cur,3) from off10", 8},
+		{"select elapsed(ts) from off10", 1},
 		{"select twa(cur), count(*) from off10", 1},
 		{"select spread(ts) from off10", 1},
 		{"select spread(cur) from off10", 1},
@@ -95,9 +99,12 @@ func main() {
 		"select count(*), top(vol,2) from m6",        // same
 		"select top(vol,2) from m6 order by ts desc", // top/bottom global merge outside this subset
 		"select twa(cur) from m6",                    // 2.6 bars twa on a super table
-		"select spread(note) from d10",               // spread bars var/bool operands (2.6 rejects)
-		"select stddev(cur) from m6",                 // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
-		"select stddev(note) from d10",               // stddev numeric-only
+		"select diff(cur) from m6",                   // 2.6 bars row functions on a super table
+		"select csum(cur) from m6",
+		"select mavg(note,2) from d10", // non-numeric operand
+		"select spread(note) from d10", // spread bars var/bool operands (2.6 rejects)
+		"select stddev(cur) from m6",   // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(note) from d10", // stddev numeric-only
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -145,6 +152,38 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return err
 		}
 		return wantCount(got, 1, 1)
+	case "select diff(cur) from off10":
+		for r := range got {
+			if err := wantCellTS(got, r); err != nil {
+				return err
+			}
+			if err := wantCellFloat(got, r, 1, 0.1, 1e-6); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select csum(vol) from off10":
+		for r := range got {
+			if err := wantCellTS(got, r); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, r, 1, int64((r+1)*(r+2)/2)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select mavg(cur,3) from off10":
+		for r := range got {
+			if err := wantCellTS(got, r); err != nil {
+				return err
+			}
+			if err := wantCellFloat(got, r, 1, 0.1*float64(r+2), 1e-6); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "select elapsed(ts) from off10":
+		return wantFloat(got, 0, 9, 1e-9)
 	case "select twa(cur) from off10":
 		return wantFloat(got, 0, 0.5500000024007426, 1e-9)
 	case "select twa(cur), count(*) from off10":
@@ -313,6 +352,24 @@ func wantStr(got [][]any, idx int, want string) error {
 func wantNote(got [][]any, idx int) error {
 	if s, ok := got[0][idx].(string); !ok || s != "北京" {
 		return fmt.Errorf("cell %d = %v (%T), want 北京", idx, got[0][idx], got[0][idx])
+	}
+	return nil
+}
+
+// wantCellFloat checks a float cell of any row (row-function results are
+// multi-row, unlike the merged selectivity rows).
+func wantCellFloat(got [][]any, r, idx int, want float64, tol float64) error {
+	var v float64
+	switch x := got[r][idx].(type) {
+	case float64:
+		v = x
+	case float32:
+		v = float64(x)
+	default:
+		return fmt.Errorf("row %d cell %d = %v (%T), want %v", r, idx, got[r][idx], got[r][idx], want)
+	}
+	if math.Abs(v-want) > tol {
+		return fmt.Errorf("row %d cell %d = %v, want %v", r, idx, v, want)
 	}
 	return nil
 }
