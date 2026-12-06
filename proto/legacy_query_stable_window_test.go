@@ -113,3 +113,82 @@ func TestEncodeLegacyQueryStableWindowGoldens(t *testing.T) {
 		}
 	}
 }
+
+// TestEncodeLegacyQueryStableFillGoldens covers the super-table INTERVAL FILL
+// fan-out legs (tcpdump of the taos CLI on the docker 2.6.0.12, unqualified
+// `sw`, so the captured per-leg SQL carries the CLI's leading space). The wire
+// form is the plain fan-out plan plus two additions: fillType carries the
+// TSDB_FILL_* code, and an 8-byte-per-output-expression fillVal array follows
+// the STableIdInfo block whenever fillType != NONE (fill(none) still counts as
+// NONE, so it emits no array). OP_Fill is NOT part of a stable leg: the
+// interval+stable branch of createExecOperatorPlan pushes only
+// OP_MultiTableTimeInterval, and the global merge plan that would carry
+// OP_Fill is client-side, so every leg here keeps the single-operator array.
+// The bounded WHERE ts range lands in STableIdInfo.key as the literal skey.
+func TestEncodeLegacyQueryStableFillGoldens(t *testing.T) {
+	const swUID = uint64(0xf5bbd4848a0367c7)
+	tsExpr := LegacyQueryCol{ColID: 0, Type: 9, Bytes: 8, Agg: true, Fn: legacyFuncTs, ColType: 9, ColBytes: 8}
+	countStar := LegacyQueryCol{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: legacyFuncCount, ColType: 9, ColBytes: 8}
+	bound := ` where ts >= "2026-12-06 08:15:44.000" and ts <= "2026-12-06 08:15:53.000" interval(2s)`
+	for _, tc := range []struct {
+		file string
+		in   LegacyQueryInput
+	}{
+		{"testdata/legacy_q_sw_tsbound.bin", LegacyQueryInput{
+			VGroupId: 11, UID: swUID, Order: 1, Aggregate: true, StableScan: true,
+			Window: &LegacyQueryWindow{Interval: 2000, IntervalUnit: 's', Sliding: 2000, SlidingUnit: 's', OffsetUnit: 's'},
+			Skey:   1796544944000, Ekey: 1796544953000,
+			Cols: []LegacyQueryCol{tsExpr, countStar},
+			SQL:  " select count(*) from sw" + bound + ";",
+		}},
+		{"testdata/legacy_q_sw_fill_null.bin", LegacyQueryInput{
+			VGroupId: 11, UID: swUID, Order: 1, Aggregate: true, StableScan: true,
+			Window:   &LegacyQueryWindow{Interval: 2000, IntervalUnit: 's', Sliding: 2000, SlidingUnit: 's', OffsetUnit: 's'},
+			Skey:     1796544944000, Ekey: 1796544953000, FillType: 1, FillVals: []int64{0, -1 << 63},
+			Cols: []LegacyQueryCol{tsExpr, countStar},
+			SQL:  " select count(*) from sw" + bound + " fill(null);",
+		}},
+		{"testdata/legacy_q_sw_fill_none.bin", LegacyQueryInput{
+			VGroupId: 13, UID: swUID, Order: 1, Aggregate: true, StableScan: true,
+			Window: &LegacyQueryWindow{Interval: 2000, IntervalUnit: 's', Sliding: 2000, SlidingUnit: 's', OffsetUnit: 's'},
+			Skey:   1796544944000, Ekey: 1796544953000,
+			Cols:   []LegacyQueryCol{tsExpr, countStar},
+			SQL:    " select count(*) from sw" + bound + " fill(none);",
+		}},
+		{"testdata/legacy_q_sw_fill_value.bin", LegacyQueryInput{
+			VGroupId: 11, UID: swUID, Order: 1, Aggregate: true, StableScan: true,
+			Window:   &LegacyQueryWindow{Interval: 2000, IntervalUnit: 's', Sliding: 2000, SlidingUnit: 's', OffsetUnit: 's'},
+			Skey:     1796544944000, Ekey: 1796544953000, FillType: 2, FillVals: []int64{0, 7, 7},
+			Cols: []LegacyQueryCol{tsExpr, countStar,
+				{ColID: 1, Type: 8, Bytes: 16, Agg: true, Fn: legacyFuncAvg, ColType: 6, ColBytes: 4}},
+			SQL: " select count(*),avg(cur) from sw" + bound + " fill(value, 7);",
+		}},
+		{"testdata/legacy_q_sw_fill_prev.bin", LegacyQueryInput{
+			VGroupId: 11, UID: swUID, Order: 1, Aggregate: true, StableScan: true,
+			Window:   &LegacyQueryWindow{Interval: 2000, IntervalUnit: 's', Sliding: 2000, SlidingUnit: 's', OffsetUnit: 's'},
+			Skey:     1796544944000, Ekey: 1796544953000, FillType: 4, FillVals: []int64{0, 0, 0},
+			Cols: []LegacyQueryCol{tsExpr, countStar,
+				{ColID: 2, Type: 8, Bytes: 16, Agg: true, Fn: legacyFuncSum, ColType: 4, ColBytes: 4}},
+			SQL: " select count(*),sum(vol) from sw" + bound + " fill(prev);",
+		}},
+	} {
+		got, err := EncodeLegacyQuery(tc.in)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+		want, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: encoded %d bytes, capture has %d", tc.file, len(got), len(want))
+			continue
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Errorf("%s: byte %d: got %02x want %02x", tc.file, i, got[i], want[i])
+				break
+			}
+		}
+	}
+}
