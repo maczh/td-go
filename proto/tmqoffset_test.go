@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 const goldTmqCommit = "0000002e000000031165000000000000001472656164696e67733a312e737462" +

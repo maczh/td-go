@@ -3,12 +3,11 @@
 README：中文 [`README.zh-CN.md`](README.zh-CN.md) · English [`README.en.md`](README.en.md)。
 
 API 文档：中文 [`docs/api.md`](docs/api.md) · English [`docs/api.en.md`](docs/api.en.md)。
-两份文档按 TDengine 2.6、3.3、3.4 和 REST/WebSocket/native 三类连接方式，提供从连接、
+两份文档按 TDengine 3.3、3.4 和 REST/WebSocket/native 三类连接方式，提供从连接、
 DDL、DML 到时序查询的可运行示例。
 
-A pure-Go TDengine client. No CGO, no `libtaos.so`: TDengine 3.x native TCP and
-TDengine 2.x legacy RPC are spoken directly by Go; SQL can also use taosadapter's
-WebSocket or the 2.x-compatible REST `/rest/sql` endpoint.
+A pure-Go TDengine 3.x client. No CGO, no `libtaos.so`: native TCP, taosadapter
+WebSocket, and REST `/rest/sql` are supported.
 
 This module is a translation of TDengine's client-side protocol code
 (`source/libs/transport`, `source/util/src/tencode.c`, parts of
@@ -29,7 +28,7 @@ Milestones are tracked in [the execution plan](docs/execution-plan.md) and
 | `internal/faked` | done | an in-process taosd: real framing and seals, the mnode's CONNECT answers, a heartbeat answer a driver acts on, and a handler per message type |
 | `types` | done | the TSDB data-type table: widths, variable-length and numeric predicates, timestamp precision |
 | `wsx` | done, verified against 3.3.6.0 and 3.4.4.2 | taosadapter's WebSocket transport: handshake, `binary_query`, `fetch_raw_block`, `free_result`, schemaless `insert`, one multiplexed connection |
-| `rest` | done, tested with TDengine 2.x response shapes | pure-Go HTTP `/rest/sql` query/exec, Basic Auth, bounded request/response sizes |
+| `rest` | done, tested with TDengine 3.3.6.0 and 3.4.4.2 | pure-Go HTTP `/rest/sql` query/exec, Basic Auth, bounded request/response sizes |
 | `rawblock` | done, from wire captures of both generations | the columnar `SSDataBlock` decoder: bitmap-nulled fixed columns, offset-list variable columns, DECIMAL/GEOMETRY/BLOB, without `unsafe` |
 | `internal/par` | done, grammar cross-checked live | the narrow insert grammar: the C scanner's token table (generated into `tokens_gen.go`), a tokenizer, and an `INSERT ... VALUES` template parser that keeps every literal as spelled |
 | `td` | read and native write done, verified live | the client API: `Open`, `Pool`, `Query`, `Exec`, `Use`, `WriteRows` (native `VND_SUBMIT`, with auto-create), `PrepareInsert`/`Stmt2`, `WriteRawBlock`, structured DDL, `WriteSchemaless`, and typed getters that read the block rather than text. The native writes measure at 103-126% of the CGO driver on one machine, and `bench/` is how that is measured. `Config.NativeHeartbeat` makes a native session report itself to the mnode, which is what lets `KILL CONNECTION` and an endpoint move reach a client that is sitting idle. |
@@ -188,7 +187,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/maczh/td-go/proto"
+	"github.com/maczh/td-go/v3/proto"
 )
 
 func main() {
@@ -226,7 +225,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v3/td"
 )
 
 func main() {
@@ -385,7 +384,7 @@ outside an isolated compose network does not, and fails at the write rather than
 The same session behind `database/sql`:
 
 ```go
-import _ "github.com/maczh/td-go/driver"
+import _ "github.com/maczh/td-go/v3/driver"
 
 db, err := sql.Open("tdengine", "root:taosdata@ws(127.0.0.1:6041)/weather")
 if err != nil {

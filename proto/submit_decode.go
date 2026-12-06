@@ -17,8 +17,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // submitBlob is SUBMIT_REQ_WITH_BLOB (tmsg.h:8089), the bit saying an SBlobSet follows the columns.

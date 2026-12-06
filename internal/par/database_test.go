@@ -8,7 +8,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v3/errs"
 )
 
 func TestParseDatabaseStatement(t *testing.T) {

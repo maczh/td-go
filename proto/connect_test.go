@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/transport"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // fixedReq is a request with every time pinned so the encoding is a constant.

@@ -15,7 +15,7 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // This file builds blocks byte by byte, which is a maintenance tool rather than a mirror of

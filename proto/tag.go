@@ -24,8 +24,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 const (

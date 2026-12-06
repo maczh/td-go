@@ -3,9 +3,9 @@ package tmq
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/rawblock"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/rawblock"
+	"github.com/maczh/td-go/v3/types"
 )
 
 func decodeBlock(retrieve []byte) (*rawblock.Block, types.Precision, error) {

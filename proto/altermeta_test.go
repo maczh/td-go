@@ -10,8 +10,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // goldAlterStb is the alterOriData of the TDMT_MND_CREATE_STB record a 3.3.6.0 dnode emitted for

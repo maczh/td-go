@@ -5,7 +5,7 @@ package proto
 import (
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // MetaRsp is SMqMetaRsp (tmsg.h:7806-7812) as tEncodeMqMetaRsp writes it (tmsg.c:23708): the position the

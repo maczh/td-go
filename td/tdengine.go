@@ -24,9 +24,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/maczh/td-go/internal/par"
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v3/internal/par"
+	"github.com/maczh/td-go/v3/transport"
+	"github.com/maczh/td-go/v3/wsx"
 )
 
 // DefaultPort is where taosadapter listens, and what a Config with an Addr that names no port

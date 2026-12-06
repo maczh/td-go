@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/maczh/td-go/td"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/td"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 // Defaults shared with the transports.

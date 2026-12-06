@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/maczh/td-go/rawblock"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/rawblock"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // Field is one result column, as the server described it before any rows arrived.

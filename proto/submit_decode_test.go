@@ -9,8 +9,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // The fixtures below come from gen/golden_submit.py, which transcribes the C encoders a second time in

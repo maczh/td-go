@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 func TestParseVersion(t *testing.T) {
@@ -70,25 +70,6 @@ func TestVersionSegments(t *testing.T) {
 	}
 	if v.CompatVer() != v.Num {
 		t.Errorf("CompatVer() = %d, want %d", v.CompatVer(), v.Num)
-	}
-}
-
-func TestVersion2Capabilities(t *testing.T) {
-	v := MustParseVersion("2.6.0.0")
-	if !v.IsV2() {
-		t.Fatal("2.6.0.0 was not classified as TDengine 2.x")
-	}
-	if v.NativeProtocol() != ProtocolLegacyRPC {
-		t.Fatal("2.x did not select legacy RPC protocol")
-	}
-	if v.AtLeast33() {
-		t.Fatal("2.6.0.0 unexpectedly classified as 3.3+")
-	}
-	if got := v.Seal(); got != transport.SealMagicV2 {
-		t.Fatalf("2.x seal = %v, want legacy magic seal", got)
-	}
-	if err := v.CompareTo(MustParseVersion("2.6.0.0")); err != nil {
-		t.Fatalf("2.x versions should compare equal: %v", err)
 	}
 }
 

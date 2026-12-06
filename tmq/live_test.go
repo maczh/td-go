@@ -2,10 +2,10 @@ package tmq_test
 
 import (
 	"context"
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/td"
-	"github.com/maczh/td-go/tmq"
+	"github.com/maczh/td-go/v3/internal/live"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/td"
+	"github.com/maczh/td-go/v3/tmq"
 	"os"
 	"testing"
 	"time"

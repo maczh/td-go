@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v3/td"
 )
 
 // tdgoOpen makes one session carrying both routes, which is what a caller writing over the native

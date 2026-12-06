@@ -16,8 +16,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // submitVersion is the per-column layout td-go sends, carried in bits 8..15 of a table's flags

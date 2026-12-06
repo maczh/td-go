@@ -17,9 +17,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/maczh/td-go/internal/cjson"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/internal/cjson"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // ErrBadValue reports a value that cannot be turned into the text TDengine would print. The C answers

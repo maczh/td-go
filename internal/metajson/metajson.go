@@ -17,10 +17,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/internal/cjson"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/internal/cjson"
+	"github.com/maczh/td-go/v3/msgtype"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // ErrBadMeta reports a record that cannot be rendered. The C answers the same cases by leaving the string

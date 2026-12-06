@@ -2,7 +2,7 @@ package td
 
 import (
 	"context"
-	"github.com/maczh/td-go/internal/live"
+	"github.com/maczh/td-go/v3/internal/live"
 	"os"
 	"testing"
 	"time"

@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/internal/par"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/internal/par"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // Stmt2 is an insert statement prepared once and bound many times.

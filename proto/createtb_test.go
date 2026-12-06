@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // The create-table goldens come from `./gen/golden_create.py`, a second transcription of

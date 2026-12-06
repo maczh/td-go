@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/rawblock"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/msgtype"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/rawblock"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 type nativeQueryConn interface {

@@ -16,8 +16,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // dial connects to a fake with the timeouts a test can wait on.
@@ -109,9 +109,6 @@ func TestVersionFromConn(t *testing.T) {
 }
 
 func TestBinaryQueryAvailable(t *testing.T) {
-	if (&Client{cfg: Config{Path: "/rest/ws"}}).BinaryQueryAvailable() {
-		t.Fatal("2.6 /rest/ws reported binary query support")
-	}
 	if (&Client{cfg: Config{Path: "/ws"}}).BinaryQueryAvailable() == false {
 		t.Fatal("3.x /ws did not report binary query support")
 	}
@@ -125,10 +122,10 @@ func TestFieldsOfRejectsNegativeCount(t *testing.T) {
 
 func TestTDengine2VersionFromConn(t *testing.T) {
 	f := newFake(t)
-	f.set(func(s *fakeState) { s.version = "2.6.0.0" })
+	f.set(func(s *fakeState) { s.version = "3.3.6.0" })
 	c := dial(t, f)
-	if got := c.ServerVersion(); got != "2.6.0.0" {
-		t.Fatalf("ServerVersion = %q, want 2.6.0.0", got)
+	if got := c.ServerVersion(); got != "3.3.6.0" {
+		t.Fatalf("ServerVersion = %q, want 3.3.6.0", got)
 	}
 }
 

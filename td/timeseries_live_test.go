@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/internal/live"
+	"github.com/maczh/td-go/v3/internal/live"
 )
 
 // TDengine's time-series query surface against real servers: the window clauses

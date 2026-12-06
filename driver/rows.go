@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/maczh/td-go/td"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/td"
+	"github.com/maczh/td-go/v3/types"
 
 	sqlDriver "database/sql/driver"
 )

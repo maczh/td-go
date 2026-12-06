@@ -6,7 +6,7 @@ package proto
 import (
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // CreateStbReq is SVCreateStbReq (tmsg.h:2099 area). The fields the metadata renderer does not read --

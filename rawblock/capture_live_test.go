@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v3/wsx"
 )
 
 // TestCaptureFixture is a one-shot tool for regenerating rawblock's fixtures against a

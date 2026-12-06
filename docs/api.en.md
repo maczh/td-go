@@ -5,52 +5,10 @@ on the server generation:
 
 | TDengine | Recommended path | SQL / DDL / DML | Time-series queries |
 |---|---|---|---|
-| 2.6.x | `wsx` `/rest/ws` or `rest` `/rest/sql` | REST supports the complete SQL path; `/rest/ws` supports text SQL actions | REST supports the complete query path |
 | 3.3.x | `td.Open` with adapter `/ws` | WebSocket SQL; native structured writes and limited SQL | Full WebSocket queries; basic single-table native queries |
 | 3.4.x | `td.Open` with adapter `/ws` | WebSocket SQL; native structured writes and limited SQL | Full WebSocket queries; basic single-table native queries |
 
 All paths build with `CGO_ENABLED=0` and do not load `libtaos.so`.
-
-## TDengine 2.6 REST
-
-REST is the complete SQL path for TDengine 2.6 and is suitable for DDL, DML and
-time-series queries.
-
-```go
-ctx := context.Background()
-c := td.RESTClient("http://127.0.0.1:6341", "root", "taosdata")
-
-_, err := c.Exec(ctx, "create database if not exists demo keep 365")
-_, err = c.Exec(ctx, "create table if not exists demo.m (ts timestamp, v double)")
-_, err = c.Exec(ctx, "insert into demo.m values (now, 1.25)")
-
-r, err := c.Query(ctx, "select _wstart, avg(v) from demo.m interval(1m)")
-if err != nil { log.Fatal(err) }
-for _, row := range r.Data { fmt.Println(row) }
-```
-
-REST responses expose `Code`, `Desc`, `ColumnMeta`, `Data`, and `Rows`. Use HTTPS
-for production deployments.
-
-## TDengine 2.6 WebSocket
-
-The TDengine 2.6 adapter serves WebSocket at `/rest/ws`, rather than the 3.x
-`/ws` endpoint. It uses the text JSON `query` action:
-
-```go
-c, err := wsx.Dial(ctx, wsx.Config{
-	Addr: "127.0.0.1:6341", Path: "/rest/ws",
-	User: "root", Password: "taosdata",
-})
-if err != nil { log.Fatal(err) }
-defer c.Close()
-
-_, err = c.Exec(ctx, "create table demo.m2 (ts timestamp, v int)")
-_, err = c.Exec(ctx, "insert into demo.m2 values (now, 42)")
-```
-
-Use `c.BinaryQueryAvailable()` to detect the 3.x binary-query capability. For
-complete result retrieval on 2.6, use REST `/rest/sql`.
 
 ## TDengine 3.x WebSocket
 

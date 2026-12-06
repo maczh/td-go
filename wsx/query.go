@@ -8,7 +8,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // Field is one result column as the adapter described it.
@@ -60,9 +60,6 @@ type Result struct {
 // The returned Result holds a server-side handle. Callers that do not consume it to
 // the end must Close it.
 func (c *Client) Query(ctx context.Context, sql string) (*Result, error) {
-	if c.cfg.Path == "/rest/ws" {
-		return c.queryLegacyWS(ctx, sql)
-	}
 	id := c.nextReqID()
 	buf := binaryQueryRequest(nil, id, sql)
 	r, err := c.roundTrip(ctx, id, websocket.BinaryMessage, buf)
@@ -100,33 +97,6 @@ func (c *Client) Query(ctx context.Context, sql string) (*Result, error) {
 	}
 	res.Fields = fields
 	return res, nil
-}
-
-// queryLegacyWS uses TDengine 2.6's text JSON query action. Its result blocks
-// are not the 3.x binary_query contract, but DDL/DML metadata is identical
-// enough to expose Exec and capability discovery through the same Result API.
-func (c *Client) queryLegacyWS(ctx context.Context, sql string) (*Result, error) {
-	id := c.nextReqID()
-	f, err := frame(actionQuery, map[string]any{"req_id": id, "sql": sql}, true)
-	if err != nil {
-		return nil, err
-	}
-	r, err := c.roundTrip(ctx, id, websocket.TextMessage, f)
-	if err != nil {
-		return nil, fmt.Errorf("wsx: query: %w", err)
-	}
-	var qr queryResp
-	if err := json.Unmarshal(r.body, &qr); err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrBadResponse, firstPrintable(r.body))
-	}
-	if err := newError(actionQuery, qr.head); err != nil {
-		return nil, err
-	}
-	fields, err := fieldsOf(qr)
-	if err != nil && !qr.IsUpdate {
-		return nil, err
-	}
-	return &Result{c: c, ID: qr.ID, Fields: fields, IsUpdate: qr.IsUpdate, AffectedRows: qr.AffectedRows, StatusRows: qr.StatusRows, Precision: types.Precision(qr.Precision)}, nil
 }
 
 // Exec runs a statement that returns no rows and reports how many it touched.

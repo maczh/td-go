@@ -7,8 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // None is the Row or tag entry that says nothing about a column, as opposed to saying it is NULL.

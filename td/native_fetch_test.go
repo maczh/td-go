@@ -5,9 +5,9 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/msgtype"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 type fetchSequenceConn struct {

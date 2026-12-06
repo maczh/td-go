@@ -1,7 +1,7 @@
 package td
 
 import (
-	"github.com/maczh/td-go/rest"
+	"github.com/maczh/td-go/v3/rest"
 )
 
 // RESTClient creates a CGO-free TDengine REST SQL client. The endpoint should

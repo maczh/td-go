@@ -8,7 +8,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // The STag goldens below come from ./gen/golden_create.py, a Python transcription of tTagNew and

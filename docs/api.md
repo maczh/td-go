@@ -4,52 +4,10 @@ td-go 是纯 Go、免 CGO 的 TDengine 客户端。不同 TDengine 版本使用�
 
 | TDengine | 推荐连接 | SQL/DDL/DML | 时序查询 |
 |---|---|---|---|
-| 2.6.x | `wsx` `/rest/ws` 或 `rest` `/rest/sql` | REST 全支持；`/rest/ws` 支持文本 SQL action | REST 全支持 |
 | 3.3.x | `td.Open` + taosadapter `/ws` | WebSocket 全 SQL；native 结构化写入/有限 SQL | WebSocket 全支持；native 支持单表基础查询 |
 | 3.4.x | `td.Open` + taosadapter `/ws` | WebSocket 全 SQL；native 结构化写入/有限 SQL | WebSocket 全支持；native 支持单表基础查询 |
 
 所有路径均可使用 `CGO_ENABLED=0` 构建，不加载 `libtaos.so`。
-
-## TDengine 2.6 REST
-
-REST 是 2.6 的完整 SQL 路径，适合 DDL、DML 和时序查询。
-
-```go
-ctx := context.Background()
-c := td.RESTClient("http://127.0.0.1:6341", "root", "taosdata")
-
-_, err := c.Exec(ctx, "create database if not exists demo keep 365")
-_, err = c.Exec(ctx, "create table if not exists demo.m (ts timestamp, v double)")
-_, err = c.Exec(ctx, "insert into demo.m values (now, 1.25)")
-
-r, err := c.Query(ctx, "select _wstart, avg(v) from demo.m interval(1m)")
-if err != nil { log.Fatal(err) }
-for _, row := range r.Data {
-	fmt.Println(row)
-}
-```
-
-REST 响应包含 `Code`、`Desc`、`ColumnMeta`、`Data`、`Rows`。建议生产环境使用 HTTPS。
-
-## TDengine 2.6 WebSocket
-
-2.6 taosadapter 的 WebSocket 路径是 `/rest/ws`，不是 3.x 的 `/ws`。它使用文本 JSON
-`query` action 执行 SQL：
-
-```go
-c, err := wsx.Dial(ctx, wsx.Config{
-	Addr: "127.0.0.1:6341", Path: "/rest/ws",
-	User: "root", Password: "taosdata",
-})
-if err != nil { log.Fatal(err) }
-defer c.Close()
-
-_, err = c.Exec(ctx, "create table demo.m2 (ts timestamp, v int)")
-_, err = c.Exec(ctx, "insert into demo.m2 values (now, 42)")
-```
-
-可通过 `c.BinaryQueryAvailable()` 判断是否支持 3.x 二进制查询。2.6 `/rest/ws` 返回的
-查询元数据可用于执行语句；完整结果读取建议使用 REST `/rest/sql`。
 
 ## TDengine 3.x WebSocket
 

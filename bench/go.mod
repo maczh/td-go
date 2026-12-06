@@ -2,12 +2,12 @@
 // module's gate (`make no-cgo`) has to keep failing if any cgo appears in its dependency graph.
 // Nesting a module here keeps `./...` at the root cgo-free by construction rather than by a build
 // tag somebody can forget to set.
-module github.com/maczh/td-go/bench
+module github.com/maczh/td-go/v3/bench
 
 go 1.22
 
 require (
-	github.com/maczh/td-go v0.0.0
+	github.com/maczh/td-go/v3 v0.0.0
 	github.com/taosdata/driver-go/v3 v3.9.0
 )
 
@@ -20,7 +20,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.34 // indirect
 )
 
-replace github.com/maczh/td-go => ../
+replace github.com/maczh/td-go/v3 => ../
 
 // To measure the checkout the driver was written against rather than the tag, uncomment:
 // replace github.com/taosdata/driver-go/v3 => /home/macro/Work/go/src/github.com/taosdata/driver-go

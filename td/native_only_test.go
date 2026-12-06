@@ -3,9 +3,9 @@ package td
 import (
 	"context"
 	"errors"
-	"github.com/maczh/td-go/internal/faked"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/internal/faked"
+	"github.com/maczh/td-go/v3/msgtype"
+	"github.com/maczh/td-go/v3/transport"
 	"testing"
 	"time"
 )

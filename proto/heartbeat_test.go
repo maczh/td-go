@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/transport"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // The heartbeat goldens below come from ./gen/golden_hb.py, a transcription of tSerializeSClientHbReq,

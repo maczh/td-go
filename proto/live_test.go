@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/msgtype"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 // These tests talk to real taosd instances. Start them with

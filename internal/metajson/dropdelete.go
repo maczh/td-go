@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/maczh/td-go/internal/cjson"
-	"github.com/maczh/td-go/proto"
+	"github.com/maczh/td-go/v3/internal/cjson"
+	"github.com/maczh/td-go/v3/proto"
 )
 
 // dropStableJSON renders a TDMT_VND_DROP_STB record. The name is the one the request carries, which for

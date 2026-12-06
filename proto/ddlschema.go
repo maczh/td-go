@@ -11,8 +11,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // ErrBadDDL reports a DDL message that cannot be read. The C decoders answer every case below with

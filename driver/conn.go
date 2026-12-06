@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/td"
+	"github.com/maczh/td-go/v3/td"
 
 	sqlDriver "database/sql/driver"
 )

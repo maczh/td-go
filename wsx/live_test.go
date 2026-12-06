@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/internal/live"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // These tests talk to real taosadapter instances in front of real taosd servers. Start

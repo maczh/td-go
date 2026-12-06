@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/internal/live"
+	"github.com/maczh/td-go/v3/transport"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wsx"
 )
 
 // These tests run the whole read path against real servers: Open, the SQL route through

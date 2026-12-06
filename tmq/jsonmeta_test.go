@@ -10,11 +10,11 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/maczh/td-go/internal/metajson"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/proto"
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/internal/metajson"
+	"github.com/maczh/td-go/v3/msgtype"
+	"github.com/maczh/td-go/v3/proto"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // msgHeadBytes is sizeof(SMsgHead), the four length bytes plus the vnode id the renderer steps over before

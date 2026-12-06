@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 func TestResFetchReqEncode(t *testing.T) {

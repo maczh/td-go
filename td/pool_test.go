@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 // fastDial is the retry policy these tests dial with: one pass, so a list of dead ports costs

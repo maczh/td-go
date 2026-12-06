@@ -6,33 +6,11 @@ td-go is a pure-Go, CGO-free TDengine client. It does not load `libtaos.so`.
 
 | Version | Protocol | Capabilities |
 |---|---|---|
-| 2.6.x | REST `/rest/sql` | Full SQL, DDL, DML and time-series queries |
-| 2.6.x | WebSocket `/rest/ws` | Text SQL actions, DDL and DML |
 | 3.3.x | WebSocket `/ws` | Full SQL, DDL, DML and time-series queries |
+| 3.3.x / 3.4.x | REST `/rest/sql` | Full SQL, DDL, DML and time-series queries |
 | 3.3.x / 3.4.x | Native TCP | Structured writes, DDL and limited single-table queries |
 
 ## Quick start
-
-### TDengine 2.6 REST
-
-```go
-c := td.RESTClient("http://127.0.0.1:6341", "root", "taosdata")
-_, err := c.Exec(ctx, "create database if not exists demo")
-_, err = c.Exec(ctx, "create table demo.m (ts timestamp, v double)")
-_, err = c.Exec(ctx, "insert into demo.m values (now, 1.2)")
-r, err := c.Query(ctx, "select avg(v) from demo.m")
-```
-
-### TDengine 2.6 WebSocket
-
-```go
-c, err := wsx.Dial(ctx, wsx.Config{
-	Addr: "127.0.0.1:6341", Path: "/rest/ws",
-	User: "root", Password: "taosdata",
-})
-defer c.Close()
-_, err = c.Exec(ctx, "insert into demo.m values (now, 2.3)")
-```
 
 ### TDengine 3.x WebSocket
 

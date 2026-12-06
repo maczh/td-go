@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maczh/td-go/internal/live"
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/internal/live"
+	"github.com/maczh/td-go/v3/types"
 )
 
 func nativeSQLLiveEndpoint(t *testing.T, ep live.Endpoint) {

@@ -9,7 +9,7 @@ endpoint 生命周期。
   现在安全返回空字符串，并有回归测试。
 - WebSocket binary response 在 `Completed=false` 时曾只校验 9 字节尾部，随后读取
   block length 可能越界；现在要求完整 13 字节固定尾部，并覆盖截断帧回归测试。
-- 2.x legacy RPC、REST 和 2.6 `/rest/ws` 新增了长度、空输入和响应类型校验。
+- REST 和 WebSocket 新增了长度、空输入和响应类型校验。
 
 ## 保留的显式 panic
 

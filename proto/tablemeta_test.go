@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // The metadata goldens come from ./gen/golden_create.py, a Python transcription of

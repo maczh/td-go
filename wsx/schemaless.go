@@ -9,7 +9,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // Protocol is a schemaless dialect: the text format whose lines the server parses. The

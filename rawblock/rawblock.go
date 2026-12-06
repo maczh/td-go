@@ -54,7 +54,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/maczh/td-go/types"
+	"github.com/maczh/td-go/v3/types"
 )
 
 // Block header layout, the offsets driver-go names the same way.

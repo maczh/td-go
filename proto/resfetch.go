@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 var ErrBadResFetch = errors.New("proto: invalid result fetch request")

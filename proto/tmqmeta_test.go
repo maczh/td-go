@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 const goldTmqMeta = "01000000000700000011100f0e0d0c0b0a000000000000000000000000000000" +

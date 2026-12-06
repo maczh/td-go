@@ -4,9 +4,9 @@ package proto
 
 import (
 	"fmt"
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wire"
 	"strings"
 )
 

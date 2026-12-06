@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/maczh/td-go/types"
-	"github.com/maczh/td-go/wsx"
+	"github.com/maczh/td-go/v3/types"
+	"github.com/maczh/td-go/v3/wsx"
 )
 
 // Write is a schemaless batch: lines of InfluxDB or OpenTSDB text, plus the settings the parser

@@ -3,7 +3,7 @@ package proto
 import (
 	"testing"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 func TestDecodeQueryTableRsp(t *testing.T) {

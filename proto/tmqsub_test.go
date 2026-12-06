@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maczh/td-go/transport"
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/transport"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 const goldTmqSubscribe = "22201e1c1a1816140872656164696e67730774642d676f2d31020000000a312e" +

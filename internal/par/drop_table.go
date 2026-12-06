@@ -3,7 +3,7 @@ package par
 import (
 	"fmt"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v3/errs"
 )
 
 type DropTableTarget struct {

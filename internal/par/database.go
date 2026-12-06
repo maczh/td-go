@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/maczh/td-go/errs"
+	"github.com/maczh/td-go/v3/errs"
 )
 
 // DatabaseOp is the native database DDL command represented by DatabaseStatement.

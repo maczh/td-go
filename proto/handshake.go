@@ -7,9 +7,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/msgtype"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/msgtype"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 // processStart is what the C client reports as appInfo.startTime, the moment the

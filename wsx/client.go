@@ -79,8 +79,7 @@ var (
 type Config struct {
 	// Addr is taosadapter's "host:port", e.g. "127.0.0.1:6041".
 	Addr string
-	// Path selects the WebSocket endpoint. It defaults to /ws; TDengine 2.6
-	// taosadapter serves the same protocol at /rest/ws.
+	// Path selects the WebSocket endpoint. It defaults to /ws.
 	Path string
 	// TLS makes the URL wss:// and TLSConfig supplies the certificates. A remote
 	// adapter should be reached that way: the handshake sends the password as text.
@@ -277,12 +276,6 @@ func (c *Client) handshake(ctx context.Context) error {
 	if c.serverVersion != "" {
 		return nil
 	}
-	// TDengine 2.6's /rest/ws endpoint accepts CONNECT but does not implement
-	// the later version action. Keep the session usable and let callers use the
-	// server's query response instead of waiting for the idle read timeout.
-	if c.cfg.Path == "/rest/ws" {
-		return nil
-	}
 	if ver, err := c.Version(ctx); err == nil {
 		c.serverVersion = ver
 	}
@@ -321,10 +314,9 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 func (c *Client) ServerVersion() string { return c.serverVersion }
 
 // BinaryQueryAvailable reports whether the configured endpoint is expected to
-// implement the 3.x binary query protocol. TDengine 2.6 /rest/ws accepts the
-// WebSocket handshake but exposes SQL through REST instead.
+// implement the 3.x binary query protocol.
 func (c *Client) BinaryQueryAvailable() bool {
-	return c != nil && c.cfg.Path != "/rest/ws"
+	return c != nil
 }
 
 // Instances is the peer list the adapter returned for a handshake that asked for one, which is

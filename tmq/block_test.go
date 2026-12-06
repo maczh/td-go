@@ -2,7 +2,7 @@ package tmq
 
 import (
 	"encoding/binary"
-	"github.com/maczh/td-go/rawblock"
+	"github.com/maczh/td-go/v3/rawblock"
 	"os"
 	"testing"
 )

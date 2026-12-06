@@ -14,7 +14,7 @@ package proto
 import (
 	"fmt"
 
-	"github.com/maczh/td-go/wire"
+	"github.com/maczh/td-go/v3/wire"
 )
 
 // DropStbReq is SVDropStbReq (tmsg.c:22271-22290). The renderer prints the name and nothing else, but the

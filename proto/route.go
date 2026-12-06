@@ -24,8 +24,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/maczh/td-go/errs"
-	"github.com/maczh/td-go/transport"
+	"github.com/maczh/td-go/v3/errs"
+	"github.com/maczh/td-go/v3/transport"
 )
 
 const (
