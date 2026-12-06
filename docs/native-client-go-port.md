@@ -43,7 +43,8 @@ response types before handing data to a decoder.
 | CONNECT(43/44) | `proto/legacy_connect.go` | 实服 acctID/版本正确返回 |
 | CREATE/DROP/USE DB、CREATE/DROP/ALTER TABLE、TABLE_META、SHOW/RETRIEVE | `proto/legacy_ddl.go`、`legacy_show.go` | `scripts/td260ddl/` 全步骤 |
 | SUBMIT(1) SMemRow/块编码（含 NULL、BINARY、自动建子表 KV/TagData） | `proto/legacy_submit.go` | `scripts/td260insert/` 写后读回一致 |
-| QUERY(3/4) SQueryTableMsg 规划器 | `proto/legacy_query_msg.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B 两组独立金样） |
+| QUERY(3/4) SQueryTableMsg 规划器 | `proto/legacy_query_msg.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B 三组独立金样） |
+| TABLES_META(87/88) 批量元数据 + 超级表 vgroup 清单（LZ4 one-stage 压缩响应、native-LE contLen/rawLen） | `proto/legacy_multimeta.go` | 金样解码字节闭合（fan6：vgroups 6/7/8 @ td260c1:6030），实服 `scripts/td260fan/` 端到端通过 |
 | FETCH(5/6) SRetrieveTableRsp 结果块（LE 列存、VARSTR/NChar、NULL 哨兵、STableIdInfo 续扫键） | `proto/legacy_query.go`、`legacy_query_msg.go` | 实服多块、空值、BINARY、边界窗全部读回正确 |
 | HEARTBEAT(103/104) | `proto/legacy_heartbeat.go` | 会话保活、HB 后继续出数 |
 | 公开 API | `td.Client2x`（`td/legacy2x.go`）：Open2x/Ping/Use/Exec/Query+Rows2x、CreateTable | `scripts/td260api/` 全步骤通过 |
@@ -51,10 +52,16 @@ response types before handing data to a decoder.
 当前 2.x native 覆盖面（子集，超出即返回 `td.Err2xOutsideSubset` 而非误执行）：
 单表直接列/`*` 投影 SELECT（时间窗、`ORDER BY ts [DESC]`、`LIMIT`/`OFFSET`——2.6 语法要求
 `OFFSET` 必须与 `LIMIT` 同现，编码器对孤立 `OFFSET` 直接拒绝；DESC
-按 C client 交换窗口且算子链追加 `OP_Limit`）、`INSERT ... VALUES`（含
+按 C client 交换窗口且算子链追加 `OP_Limit`）、**超级表投影 fan-out**（`td.Client2x.Query`
+检测到 stable 后经 TABLES_META 取 vgroup 清单，按 C client 逐 vgroup 发送同一
+SQueryTableMsg（queryType=SUBQUERY|STABLE_QUERY|PROJECTION、tid=0、stableQuery/hasTagResults
+标志位），`tbname` 伪列仅允许作为首列投影；各 vgroup 结果在同一会话上顺序取回——
+C client 的全局归并（`ORDER BY`/`LIMIT` 跨 vgroup）未移植，此类语句直接拒绝）、
+`INSERT ... VALUES`（含
 `USING stable TAGS(...)` 自动建子表、`now`）、库表 DDL（`CREATE/DROP DATABASE`、
-`DROP TABLE`，建表走结构化 `CreateTable`）。超级表聚合/多 vnode 合并、tag 过滤、
-`INTERVAL/SESSION/STATE_WINDOW`、LZ4 压缩响应与服务端 `free` 提前释放尚未移植。
+`DROP TABLE`，建表走结构化 `CreateTable`）。超级表聚合、tag 过滤、列条件（colCond）下推、
+`INTERVAL/SESSION/STATE_WINDOW`、FETCH 的 LZ4 压缩载荷与服务端 `free` 提前释放尚未移植。
+注意 2.6 的 tableType 枚举为 super=0/child=1/normal=2（taosdef.h），与 3.x 不同。
 ## 目标与约束
 
 用户最新要求覆盖本机 TDengine client 源码：参考

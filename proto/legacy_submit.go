@@ -22,11 +22,12 @@ const (
 	legacyDataDataRowHdr  = 4                 // SDataRow: len(u16) + version(i16)
 )
 
-// table types of STableMetaMsg.tableType (tsdb.h).
+// table types of STableMetaMsg.tableType (taosdef.h, 2.6):
+// TSDB_SUPER_TABLE=0, TSDB_CHILD_TABLE=1, TSDB_NORMAL_TABLE=2.
 const (
-	LegacyTableNormal uint8 = 1
-	LegacyTableChild  uint8 = 2
-	LegacyTableSuper  uint8 = 3
+	LegacyTableSuper  uint8 = 0
+	LegacyTableChild  uint8 = 1
+	LegacyTableNormal uint8 = 2
 )
 
 // LegacyEp is one vnode replica endpoint from SVgroupMsg.
@@ -80,7 +81,7 @@ func DecodeLegacyTableMetaRsp(b []byte) (LegacyTableMeta, error) {
 	if len(b) < legacyTableMetaFixed {
 		return m, fmt.Errorf("proto: legacy table meta has %d bytes, want %d", len(b), legacyTableMetaFixed)
 	}
-	m.TableFName = cutAtNUL(b[1 : 1+legacyDBLen])
+	m.TableFName = cutAtNUL(b[5 : 5+legacyDBLen]) // after extend(1) + contLen(4)
 	m.NumOfTags = b[242]
 	m.Precision = b[243]
 	m.Update = b[244]

@@ -20,10 +20,13 @@
 驱动代码里与 2.x 相关的三处实现状态：
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
 - `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
-  TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
+  TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
+  LZ4 one-stage 解压)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
   金样字节级对齐并经真实服务端验证**
 - `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
-  `scripts/td260api/` 实服验收
+  `scripts/td260api/` 实服验收；超级表投影 fan-out（逐 vgroup 一份 SQueryTableMsg + 顺序
+  FETCH）以 `scripts/td260fan/` 在 3-vgroup 库 `tdgo_fan6` 上端到端验证，2.6 的 tableType
+  枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 
 ## 结论一句话
 
@@ -96,6 +99,14 @@ docker run -d --name td-go-td260 --hostname td260 \
 
 - `CREATE INDEX` / `SHOW INDEXES` **不存在**（2.6 无 tag 索引）
 - `SHOW CREATE STABLE`、`SHOW DNODES`、`SHOW VGROUPS`、`SHOW CONNECTIONS` 正常
+- `ALTER DATABASE ... VGROUPS N` **语法错误**（3.x 才有）；2.6 的 vgroup 只能在
+  `CREATE DATABASE ... VGROUPS N` 时指定，且实际增长受
+  `mnodeGetAvailableVgroup` 规则约束：**只有当现有全部 vgroup 的 idPool 耗尽才新建
+  vgroup**，idPool 大小 = taos.cfg `minTablesPerVnode`（合法范围 [4, 10000000]，默认
+  1000）。fan-out 实测容器 `td-go-td260c1` 用 `minTablesPerVnode 4` 建 `tdgo_fan6`，
+  9 张子表即分布到 vgroup 6/7/8
+- 抓包注意：本机 `tcpdump -i any` 写出的是 DLT_LINUX_SLL2（linktype 276，20B L2 头），
+  不是 Ethernet；容器内无 tcpdump 时用 alpine sidecar `--net container:<c1>` 抓
 
 ### REST 通道
 

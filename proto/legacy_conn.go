@@ -422,6 +422,24 @@ func (c *LegacyConn) TableMeta(ctx context.Context, table string, autoCreate boo
 	return DecodeLegacyTableMetaRsp(rsp)
 }
 
+// TablesMeta issues CM_TABLES_META(87) for the given full table names. For a
+// super table the response also carries the vnode-group list the fan-out query
+// must address, which CM_TABLE_META alone does not provide.
+func (c *LegacyConn) TablesMeta(ctx context.Context, tables []string) ([]LegacyTableMeta, []LegacyStableVgroups, error) {
+	if !c.Connected() {
+		return nil, nil, ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyMultiTableMetaReq(tables, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, rsp, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgTablesMeta, Body: body})
+	if err != nil {
+		return nil, nil, err
+	}
+	return DecodeLegacyMultiTableMetaRsp(rsp)
+}
+
 // Submit sends one CM_SUBMIT(1) batch for a vgroup. The body carries its own
 // SMsgHead (vgId) after SMsgDesc, and the same TCP session is reused for the
 // vnode dnode (single-node deployments always hit the same rpc server; multi-

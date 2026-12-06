@@ -30,6 +30,14 @@ type LegacyQueryInput struct {
 	// Limit/Offset are the SQL semantics: 0 means "no limit" (wire -1).
 	Limit  int64
 	Offset int64
+	// IncludeTbname adds the tbname pseudo-column as the first output
+	// expression (super-table scan): one SQueryTableMsg per vgroup carries it
+	// and the vnode materializes the column in the fetch payload.
+	IncludeTbname bool
+	// StableScan marks the message as a super-table fan-out subquery: the
+	// vnode receives SUBQUERY|STABLE_QUERY in queryType instead of the
+	// single-table TABLE_QUERY form.
+	StableScan bool
 }
 
 // LegacyQueryCol is one projected column: the same entry is written to the
@@ -42,16 +50,18 @@ type LegacyQueryCol struct {
 
 const (
 	// legacyQueryFixedLen is SQueryTableMsg.tableCols per the 2.6.0.12 DWARF.
-	legacyQueryFixedLen     = 233
-	legacyColumnInfoLen     = 18  // wire SColumnInfo: colId, type, bytes (u16 BE each), then zero flist
-	legacyExprBlockLen      = 752 // wire sizeof(SSqlExpr)
-	legacyTableIdInfoLen    = 20  // wire STableIdInfo: uid(8) tid(4) key(8)
-	legacyQueryTLVLen       = 16  // META_VERSION TLV (10B) + END_MARK TLV (6B)
-	legacyQueryVer          = "2.6.0.12"
-	legacyQueryTypeTablePrj = 0x08 | 0x40 // TSDB_QUERY_TYPE_TABLE_QUERY|PROJECTION_QUERY
-	legacyFuncPrj           = 21          // TSDB_FUNC_PRJ
-	legacyOpProject         = 7           // OP_Project in the trailing operator array
-	legacyOpLimit           = 9           // OP_Limit, required for the server to honor limit/offset
+	legacyQueryFixedLen      = 233
+	legacyColumnInfoLen      = 18  // wire SColumnInfo: colId, type, bytes (u16 BE each), then zero flist
+	legacyExprBlockLen       = 752 // wire sizeof(SSqlExpr)
+	legacyTableIdInfoLen     = 20  // wire STableIdInfo: uid(8) tid(4) key(8)
+	legacyQueryTLVLen        = 16  // META_VERSION TLV (10B) + END_MARK TLV (6B)
+	legacyQueryVer           = "2.6.0.12"
+	legacyQueryTypeTablePrj  = 0x08 | 0x40        // TSDB_QUERY_TYPE_TABLE_QUERY|PROJECTION_QUERY
+	legacyQueryTypeStablePrj = 0x02 | 0x10 | 0x40 // SUBQUERY|STABLE_QUERY|PROJECTION_QUERY (fan-out per vgroup)
+	legacyFuncPrj            = 21                 // TSDB_FUNC_PRJ
+	legacyFuncTbname         = 22                 // TBNAME: the pseudo-column in stable projections
+	legacyOpProject          = 7                  // OP_Project in the trailing operator array
+	legacyOpLimit            = 9                  // OP_Limit, required for the server to honor limit/offset
 )
 
 // EncodeLegacyQuery serializes an SQueryTableMsg exactly as the 2.6.0.12 C
@@ -65,6 +75,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		return nil, fmt.Errorf("proto: legacy query sql too long: %d", len(in.SQL))
 	}
 	n := len(in.Cols)
+	// The output expression list is tableCols plus the tbname pseudo-column
+	// (super-table scans only); tableCols keeps the real columns alone.
+	exprs := in.Cols
+	if in.IncludeTbname {
+		exprs = append([]LegacyQueryCol{{ColID: -1, Type: int16(LegacyTypeBinary), Bytes: 195}}, in.Cols...)
+	}
 	limit := in.Limit
 	if limit == 0 {
 		limit = -1
@@ -84,7 +100,7 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// numOfOutput SSqlExpr blocks, one STableIdInfo, the operator array, SQL, TLVs.
 	offCols := legacyQueryFixedLen
 	offExpr := offCols + n*legacyColumnInfoLen
-	offTableId := offExpr + n*legacyExprBlockLen
+	offTableId := offExpr + len(exprs)*legacyExprBlockLen
 	offOperator := offTableId + legacyTableIdInfoLen
 	offSQL := offOperator + 4*numOps
 	// tscBuildQueryMsg copies strlen(sql) bytes without a NUL terminator.
@@ -100,6 +116,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint32(b[4:], uint32(in.VGroupId))
 	b[8] = 1 // extend: enables the schema-version TLV tail
 	copy(b[9:21], legacyQueryVer)
+	if in.StableScan {
+		b[21] = 1 // stableQuery
+	}
+	if in.IncludeTbname {
+		b[25] = 1 // hasTagResults: tbname is a pseudo-tag in the output
+	}
 
 	skey, ekey := in.Skey, in.Ekey
 	if skey == 0 {
@@ -126,8 +148,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// groupOrderType@137 vgroupLimit@139 prjOrder@147: zero.
 	be64(149, limit)
 	be64(157, in.Offset)
-	binary.BigEndian.PutUint32(b[165:], legacyQueryTypeTablePrj)
-	be16(169, int16(n)) // numOfOutput
+	qType := uint32(legacyQueryTypeTablePrj)
+	if in.StableScan {
+		qType = legacyQueryTypeStablePrj
+	}
+	binary.BigEndian.PutUint32(b[165:], qType)
+	binary.BigEndian.PutUint16(b[169:], uint16(len(exprs))) // numOfOutput
 	// fillType@171 fillVal@173 secondStageOutput@181: zero (TSDB_FILL_NONE).
 	binary.BigEndian.PutUint32(b[185:], uint32(offOperator)) // tsBuf.tsOffset
 	// tsBuf len@189 blocks@193 order@197 and numOfTags@201: zero.
@@ -144,15 +170,22 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		be16(o+4, int16(c.Bytes))
 	}
 
-	for i, c := range in.Cols {
+	for i, c := range exprs {
 		o := offExpr + i*legacyExprBlockLen
 		// aliasName@0..64 and token@65..129 stay zero (the client leaves the
 		// calloc'ed SSqlExpr untouched except for the fields below).
-		be16(o+130, c.ColID) // SColIndex.colId
-		be16(o+132, c.ColID) // SColIndex.colIndex: index in the table schema
-		be16(o+134, 0)       // SColIndex.flag: TSDB_COL_NORMAL
+		if c.ColID < 0 { // tbname pseudo-column: TSDB_FUNC_TBNAME over a VARSTR
+			be16(o+130, -1) // SColIndex.colId: -1 selects tbname
+			be16(o+132, -1) // SColIndex.colIndex
+			be16(o+134, 1)  // SColIndex.flag marks the pseudo-column
+			binary.BigEndian.PutUint16(b[o+664:], legacyFuncTbname)
+		} else {
+			be16(o+130, c.ColID) // SColIndex.colId
+			be16(o+132, c.ColID) // SColIndex.colIndex: index in the table schema
+			// flag@134: TSDB_COL_NORMAL stays zero.
+			binary.BigEndian.PutUint16(b[o+664:], legacyFuncPrj)
+		}
 		binary.BigEndian.PutUint64(b[o+656:], in.UID)
-		binary.BigEndian.PutUint16(b[o+664:], legacyFuncPrj)
 		binary.BigEndian.PutUint16(b[o+666:], uint16(c.Type))  // resType
 		binary.BigEndian.PutUint16(b[o+668:], uint16(c.Bytes)) // resBytes
 		// interBytes@672 stays zero on the wire.

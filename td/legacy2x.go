@@ -345,8 +345,13 @@ func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.L
 	return c.conn.CreateTable(ctx, full, cols, nil, false, "")
 }
 
-// Query runs a single-table SELECT from the 2.x native subset and streams the
-// projected rows; read to the end or Close.
+// Query runs a SELECT from the 2.x native subset and streams the projected
+// rows; read to the end or Close. A normal or child table is one vnode query;
+// a super table fans out into one SQueryTableMsg per vnode group (captured
+// byte-for-byte from the C client), fetched sequentially on the same session.
+// The C client applies ORDER BY ts DESC and LIMIT across a global merge of the
+// per-vgroup streams, which this sequential subset cannot reproduce, so those
+// forms are refused rather than answered with a row superset.
 func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	stmt, err := par.ParseSimpleSelect(sql)
 	if err != nil {
@@ -360,7 +365,11 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if err != nil {
 		return nil, err
 	}
-	selected, err := select2xColumns(stmt, meta)
+	stable := meta.TableType == proto.LegacyTableSuper
+	if stable && (stmt.OrderDesc || stmt.LimitSet) {
+		return nil, fmt.Errorf("td: super table ORDER BY/LIMIT needs the C client's global merge: %w", Err2xOutsideSubset)
+	}
+	selected, withTbname, err := select2xColumns(stmt, meta)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +378,9 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	for i, col := range selected {
 		cols[i] = proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes)}
 		fields[i] = Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)}
+	}
+	if withTbname {
+		fields = append([]Field{{Name: "tbname", Type: types.Binary, Bytes: 195}}, fields...)
 	}
 	order := int16(1)
 	if stmt.OrderDesc {
@@ -381,20 +393,60 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if stmt.EndKey != nil {
 		ekey = *stmt.EndKey
 	}
-	body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
-		VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, SQL: sql,
-		Skey: skey, Ekey: ekey, Order: order,
-		Limit: limitOf(stmt),
-	})
-	if err != nil {
-		return nil, err
+	var subs []legacy2xSub
+	if stable {
+		_, svs, err := c.conn.TablesMeta(ctx, []string{full})
+		if err != nil {
+			return nil, err
+		}
+		var vgroups []proto.LegacyVgroup
+		for _, sv := range svs {
+			if strings.EqualFold(sv.Name, full) {
+				vgroups = sv.VGroups
+				break
+			}
+		}
+		if len(vgroups) == 0 {
+			return nil, fmt.Errorf("td: mnode returned no vgroup list for %q", full)
+		}
+		for _, vg := range vgroups {
+			// tscBuildQueryMsg for a subgroup: the stable uid with tid 0, one
+			// identical message per vgroup except the vgroup id.
+			body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
+				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, SQL: sql,
+				Skey: skey, Ekey: ekey, Order: order,
+				IncludeTbname: withTbname, StableScan: true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			rsp, err := c.conn.QueryLegacy(ctx, body)
+			if err != nil {
+				return nil, err
+			}
+			subs = append(subs, legacy2xSub{vgroup: vg.ID, qhandle: rsp.QHandle})
+		}
+	} else {
+		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
+			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, SQL: sql,
+			Skey: skey, Ekey: ekey, Order: order,
+			Limit: limitOf(stmt),
+		})
+		if err != nil {
+			return nil, err
+		}
+		rsp, err := c.conn.QueryLegacy(ctx, body)
+		if err != nil {
+			return nil, err
+		}
+		subs = []legacy2xSub{{vgroup: meta.VGroupID, qhandle: rsp.QHandle}}
 	}
-	rsp, err := c.conn.QueryLegacy(ctx, body)
-	if err != nil {
-		return nil, err
+	decodeCols := cols
+	if withTbname {
+		decodeCols = append([]proto.LegacyQueryCol{{ColID: -1, Type: int16(proto.LegacyTypeBinary), Bytes: 195}}, cols...)
 	}
 	return &Rows2x{
-		conn: c.conn, vgroup: meta.VGroupID, qhandle: rsp.QHandle, cols: cols,
+		conn: c.conn, subs: subs, cols: decodeCols,
 		fields: fields, precision: types.Precision(meta.Precision), row: -1,
 	}, nil
 }
@@ -408,12 +460,23 @@ func limitOf(stmt *par.SelectStatement) int64 {
 
 // select2xColumns resolves the projection against the table schema. SELECT *
 // is the column list, matching what the 2.x C client builds for a child table.
-func select2xColumns(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]proto.LegacyField, error) {
+// On a super table the tbname pseudo-column is accepted only as the first
+// projected name, mirroring the wire: the fan-out message materializes it as
+// the first output expression, so any other position would reorder rows.
+func select2xColumns(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]proto.LegacyField, bool, error) {
 	if stmt.AllColumns {
-		return append([]proto.LegacyField(nil), meta.Columns...), nil
+		return append([]proto.LegacyField(nil), meta.Columns...), false, nil
 	}
-	out := make([]proto.LegacyField, 0, len(stmt.Columns))
-	for _, name := range stmt.Columns {
+	names := stmt.Columns
+	tbname := false
+	if meta.TableType == proto.LegacyTableSuper && len(names) > 0 && strings.EqualFold(names[0], "tbname") {
+		tbname, names = true, names[1:]
+	}
+	out := make([]proto.LegacyField, 0, len(names))
+	for _, name := range names {
+		if meta.TableType == proto.LegacyTableSuper && strings.EqualFold(name, "tbname") {
+			return nil, false, fmt.Errorf("td: tbname must precede the other columns in a super table projection: %w", Err2xOutsideSubset)
+		}
 		found := false
 		for _, col := range meta.Columns {
 			if strings.EqualFold(col.Name, name) {
@@ -423,10 +486,10 @@ func select2xColumns(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]p
 			}
 		}
 		if !found {
-			return nil, fmt.Errorf("td: column %q is not in the table schema: %w", name, Err2xOutsideSubset)
+			return nil, false, fmt.Errorf("td: column %q is not in the table schema: %w", name, Err2xOutsideSubset)
 		}
 	}
-	return out, nil
+	return out, tbname, nil
 }
 
 // legacyTypeOf maps a 2.x TAOS_FIELD type id onto types.Type; the two agree
@@ -438,14 +501,25 @@ func legacyTypeOf(t uint8) types.Type {
 	return types.Null
 }
 
+// legacy2xSub is one vgroup leg of a 2.x projection result: a normal-table
+// query has a single leg; a super-table fan-out has one per vnode group,
+// streamed to completion in order exactly as the C client serializes its
+// subquery results on the shared connection.
+type legacy2xSub struct {
+	vgroup  int32
+	qhandle uint64
+	done    bool
+}
+
 // Rows2x walks a 2.x projection result. Each Next pulls the buffered vnode
-// block, fetching the next one when it runs out; reading to the end (or
-// Close) leaves the server to destroy the query handle, which is what the 2.x
-// vnode does at completion.
+// block, fetching the next one when it runs out and advancing to the next
+// vgroup leg when the current one completes; reading to the end (or Close)
+// leaves the server to destroy the query handles, which is what the 2.x vnode
+// does at completion.
 type Rows2x struct {
 	conn      *proto.LegacyConn
-	vgroup    int32
-	qhandle   uint64
+	subs      []legacy2xSub
+	sub       int
 	cols      []proto.LegacyQueryCol
 	fields    []Field
 	precision types.Precision
@@ -469,7 +543,8 @@ func (r *Rows2x) Fields() []Field { return r.fields }
 // Precision is the timestamp unit of the source table.
 func (r *Rows2x) Precision() types.Precision { return r.precision }
 
-// Next advances to the next row, fetching more blocks as needed.
+// Next advances to the next row, fetching more blocks as needed and rolling
+// over completed vgroup legs.
 func (r *Rows2x) Next(ctx context.Context) bool {
 	if r.err != nil || r.closed {
 		return false
@@ -482,7 +557,15 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 		if r.done {
 			return false
 		}
-		rsp, err := r.conn.FetchLegacy(ctx, r.vgroup, r.qhandle, false)
+		for r.sub < len(r.subs) && r.subs[r.sub].done {
+			r.sub++
+		}
+		if r.sub >= len(r.subs) {
+			r.done = true
+			return false
+		}
+		s := &r.subs[r.sub]
+		rsp, err := r.conn.FetchLegacy(ctx, s.vgroup, s.qhandle, false)
 		if err != nil {
 			r.err = err
 			return false
@@ -495,7 +578,7 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 		}
 		r.buf, r.row = rows, -1
 		if rsp.Completed != 0 {
-			r.done = true
+			s.done = true
 		}
 	}
 }

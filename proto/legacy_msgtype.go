@@ -22,6 +22,7 @@ const (
 	LegacyMsgDropTb     uint8 = 77
 	LegacyMsgAlterTb    uint8 = 79
 	LegacyMsgTableMeta  uint8 = 81
+	LegacyMsgTablesMeta uint8 = 87 // CM_TABLES_META batched meta + stable vgroup list
 	LegacyMsgShow       uint8 = 91
 	LegacyMsgRetrieve   uint8 = 93
 	LegacyMsgKillQuery  uint8 = 95

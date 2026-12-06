@@ -157,3 +157,39 @@ func TestEncodeLegacyQueryOffsetRequiresLimit(t *testing.T) {
 		t.Fatalf("limit with offset rejected: %v", err)
 	}
 }
+
+// TestEncodeLegacyQueryStableGolden pins the super-table fan-out message: the
+// C client sends one SQueryTableMsg per vgroup (only the vgroup id differs)
+// with the tbname pseudo-column as the first output expression and
+// SUBQUERY|STABLE_QUERY|PROJECTION as the query type. Captured from
+// `select tbname, ts, cur from m6;` over a three-vgroup stable.
+func TestEncodeLegacyQueryStableGolden(t *testing.T) {
+	golden, err := os.ReadFile("testdata/legacy_query_stable.bin")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	got, err := EncodeLegacyQuery(LegacyQueryInput{
+		VGroupId: 6,
+		UID:      17489292474156338304,
+		Cols: []LegacyQueryCol{
+			{ColID: 0, Type: 9, Bytes: 8}, // ts TIMESTAMP
+			{ColID: 1, Type: 6, Bytes: 4}, // cur FLOAT
+		},
+		SQL:           " select tbname, ts, cur from m6;",
+		Order:         1,
+		IncludeTbname: true,
+		StableScan:    true,
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if !bytes.Equal(got, golden) {
+		for i := range golden {
+			if i >= len(got) || got[i] != golden[i] {
+				t.Fatalf("first byte mismatch at %d: got 0x%02x want 0x%02x (len got=%d golden=%d)",
+					i, got[i], golden[i], len(got), len(golden))
+			}
+		}
+		t.Fatalf("length mismatch: got %d want %d", len(got), len(golden))
+	}
+}
