@@ -20,19 +20,25 @@
 驱动代码里与 2.x 相关的三处实现状态：
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
 - `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
-  TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg 含 colCond/tagCond 表达式树下推与 TSDB_FUNC_TAGPRJ
-  tag 投影)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
+  TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg 含 colCond/tagCond 表达式树下推、TSDB_FUNC_TAGPRJ
+  tag 投影与 count/sum 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
   LZ4 one-stage 解压)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
   金样字节级对齐并经真实服务端验证**；colCond/tagCond 金样取证要点：SBufferWriter 为 native-LE、
-  节点=type+字段+子树+resultType/resultBytes 尾、VALUE 载荷恒 8B（BINARY 例外：i32 长度+原文）、
+  节点=type+字段+子树+resultType/resultBytes 尾、VALUE 载荷恒 8B（BINARY 例外：i32 长度+原文、
+  NCHAR 例外：i32 字节长 + UCS-4 小端码点）、
   整数→BIGINT/小数→DOUBLE、tagCols 段在 tableId 之后 tagCond 之前且 tsOffset 随两段推移、
-  hasTagResults 仅在投影 tbname/tag 时置位、CLI 流量走 TCP:6030 而非 UDP
+  hasTagResults 仅在投影 tbname/tag 时置位、CLI 流量走 TCP:6030 而非 UDP；聚合 plan 取证要点：
+  simpleAgg@30 置位、queryType 去 PROJECTION 位（子表 0x08/fan-out 0x16）、算子数组为
+  OP_Aggregate(6)/OP_MultiTableAggregate(14)、interBytes=count→8/sum→16(SSumInfo)、
+  tableCols 恒含 ts（tscInsertPrimaryTsSourceColumn）
 - `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
   `scripts/td260api/` 实服验收；超级表投影 fan-out（逐 vgroup 一份 SQueryTableMsg + 顺序
   FETCH）以 `scripts/td260fan/` 在 3-vgroup 库 `tdgo_fan6` 上端到端验证；列条件
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
-  纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证，2.6 的 tableType
+  纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum
+  聚合（子表单行、超级表 fan-out 客户端可加合并、sum+count 混合、count+colCond 空结果 0 行、
+  NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证，2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 
 ## 结论一句话

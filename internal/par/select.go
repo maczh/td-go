@@ -14,6 +14,7 @@ type SelectStatement struct {
 	Database   string
 	Table      string
 	Columns    []string
+	Aggs       []AggItem
 	AllColumns bool
 	StartKey   *int64
 	EndKey     *int64
@@ -23,6 +24,13 @@ type SelectStatement struct {
 	LimitSet   bool
 
 	startSet, endSet bool
+}
+
+// AggItem is one selectivity-function projection item: `count(*)`,
+// `count(col)` or `sum(col)`.
+type AggItem struct {
+	Func string // lower-cased function name
+	Col  string // "*" or the operand column name
 }
 
 // CondOp is a stored-column comparison operator of a WHERE condition.
@@ -71,8 +79,34 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if !ok {
 				return nil, s.err("expected a projected column")
 			}
-			stmt.Columns = append(stmt.Columns, name)
 			s.next()
+			if s.tok == tokNkLp {
+				fn := strings.ToLower(name)
+				if fn != "count" && fn != "sum" {
+					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
+						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
+				}
+				s.next()
+				arg := ""
+				if s.tok == tokNkStar {
+					arg = "*"
+					s.next()
+				} else {
+					col, ok := s.name()
+					if !ok {
+						return nil, s.err("expected a function argument")
+					}
+					arg = col
+					s.next()
+				}
+				if s.tok != tokNkRp {
+					return nil, s.err("expected ) after the function argument")
+				}
+				s.next()
+				stmt.Aggs = append(stmt.Aggs, AggItem{Func: fn, Col: arg})
+			} else {
+				stmt.Columns = append(stmt.Columns, name)
+			}
 			if s.tok != tokNkComma {
 				break
 			}
@@ -147,7 +181,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 	if s.tok != tokEOF {
 		return nil, fmt.Errorf("%w: native single-table SELECT does not yet support trailing clauses", errs.TscSqlSyntaxError)
 	}
-	if !stmt.AllColumns && len(stmt.Columns) == 0 {
+	if !stmt.AllColumns && len(stmt.Columns) == 0 && len(stmt.Aggs) == 0 {
 		return nil, fmt.Errorf("%w: SELECT needs at least one column", errs.TscSqlSyntaxError)
 	}
 	return stmt, nil

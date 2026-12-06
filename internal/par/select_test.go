@@ -31,10 +31,30 @@ func TestParseSimpleSelect(t *testing.T) {
 }
 
 func TestParseSimpleSelectRejectsUnplannedClauses(t *testing.T) {
-	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select count(*) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
+	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select min(ts) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
 		if _, err := ParseSimpleSelect(sql); err == nil {
 			t.Errorf("%q was accepted without a plan node", sql)
 		}
+	}
+}
+
+func TestParseSimpleSelectAggs(t *testing.T) {
+	got, err := ParseSimpleSelect("select sum(cur), count(*) from d1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Aggs) != 2 || got.Aggs[0] != (AggItem{Func: "sum", Col: "cur"}) || got.Aggs[1] != (AggItem{Func: "count", Col: "*"}) {
+		t.Fatalf("aggs = %+v", got.Aggs)
+	}
+	if len(got.Columns) != 0 {
+		t.Fatalf("columns = %v, want none", got.Columns)
+	}
+	got, err = ParseSimpleSelect("select count(vol) from t where cur > 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Aggs) != 1 || got.Aggs[0] != (AggItem{Func: "count", Col: "vol"}) || len(got.ColConds) != 1 {
+		t.Fatalf("got %+v", got)
 	}
 }
 

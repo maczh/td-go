@@ -2,6 +2,7 @@ package td
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -356,6 +357,9 @@ func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.L
 func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	stmt, err := par.ParseSimpleSelect(sql)
 	if err != nil {
+		if errors.Is(err, par.ErrOutsideNativeSubset) {
+			return nil, fmt.Errorf("td: 2.x SELECT parse: %w (%v)", Err2xOutsideSubset, err)
+		}
 		return nil, fmt.Errorf("td: 2.x SELECT parse: %w", err)
 	}
 	full, err := c.qualifyTable(stmt.Database, stmt.Table)
@@ -370,33 +374,41 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if stable && (stmt.OrderDesc || stmt.LimitSet) {
 		return nil, fmt.Errorf("td: super table ORDER BY/LIMIT needs the C client's global merge: %w", Err2xOutsideSubset)
 	}
-	selected, withTbname, err := select2xColumns(stmt, meta)
-	if err != nil {
-		return nil, err
+	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) {
+		return nil, fmt.Errorf("td: the 2.6 client rejects mixing selectivity functions with plain columns: %w", Err2xOutsideSubset)
+	}
+	var withTbname bool
+	var cols []proto.LegacyQueryCol
+	var fields []Field
+	if len(stmt.Aggs) > 0 {
+		cols, fields, err = select2xAggs(stmt, meta)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var selected []proto.LegacyField
+		selected, withTbname, err = select2xColumns(stmt, meta)
+		if err != nil {
+			return nil, err
+		}
+		cols = make([]proto.LegacyQueryCol, len(selected))
+		fields = make([]Field, len(selected))
+		for i, col := range selected {
+			cols[i] = proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes), Tag: isTagCol(meta, col.ColId)}
+			fields[i] = Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)}
+		}
+		if withTbname {
+			fields = append([]Field{{Name: "tbname", Type: types.Binary, Bytes: 195}}, fields...)
+		}
 	}
 	colCond, tagCond, extraCols, condTags, err := queryCondOf(stmt, meta)
 	if err != nil {
 		return nil, err
 	}
-	cols := make([]proto.LegacyQueryCol, len(selected))
-	fields := make([]Field, len(selected))
-	for i, col := range selected {
-		cols[i] = proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes), Tag: isTagCol(meta, col.ColId)}
-		fields[i] = Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)}
+	if len(stmt.Aggs) > 0 && tagCond != nil {
+		return nil, fmt.Errorf("td: aggregate query with a tag condition needs the 2.x two-stage merge: %w", Err2xOutsideSubset)
 	}
 	tagCols := tagColsOf(cols, condTags)
-	var readCols []proto.LegacyQueryCol
-	if extraCols != nil {
-		for _, qc := range cols {
-			if !qc.Tag {
-				readCols = append(readCols, qc)
-			}
-		}
-		readCols = append(readCols, extraCols...)
-	}
-	if withTbname {
-		fields = append([]Field{{Name: "tbname", Type: types.Binary, Bytes: 195}}, fields...)
-	}
 	order := int16(1)
 	if stmt.OrderDesc {
 		order = 2
@@ -428,8 +440,8 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			// tscBuildQueryMsg for a subgroup: the stable uid with tid 0, one
 			// identical message per vgroup except the vgroup id.
 			body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
-				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, ReadCols: readCols, ColCond: colCond, SQL: sql,
-				TagCols: tagCols, TagCond: tagCond,
+				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
+				TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
 				Skey: skey, Ekey: ekey, Order: order,
 				IncludeTbname: withTbname, StableScan: true,
 			})
@@ -444,8 +456,8 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		}
 	} else {
 		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
-			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, ReadCols: readCols, ColCond: colCond, SQL: sql,
-			TagCols: tagCols, TagCond: tagCond,
+			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
+			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
 			Skey: skey, Ekey: ekey, Order: order,
 			Limit: limitOf(stmt),
 		})
@@ -462,10 +474,71 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if withTbname {
 		decodeCols = append([]proto.LegacyQueryCol{{ColID: -1, Type: int16(proto.LegacyTypeBinary), Bytes: 195}}, cols...)
 	}
+	if stable && len(stmt.Aggs) > 0 {
+		// tscMergeSubqueryRes for a count/sum fan-out: every vgroup returns one
+		// partial row and the client sums them (count and sum are additive).
+		merged := make(proto.LegacyTableRow, len(cols))
+		fetches := 0
+		for _, s := range subs {
+			for {
+				rsp, err := c.conn.FetchLegacy(ctx, s.vgroup, s.qhandle, false)
+				if err != nil {
+					return nil, err
+				}
+				fetches++
+				rows, _, err := proto.DecodeLegacyProjectionRows(rsp, decodeCols)
+				if err != nil {
+					return nil, err
+				}
+				for _, row := range rows {
+					for i, v := range row {
+						legacy2xAccum(&merged[i], v)
+					}
+				}
+				if rsp.Completed != 0 {
+					break
+				}
+			}
+		}
+		return &Rows2x{
+			conn: c.conn, cols: decodeCols, fields: fields,
+			precision: types.Precision(meta.Precision),
+			buf:       []proto.LegacyTableRow{merged}, row: -1, done: true, fetch: fetches,
+		}, nil
+	}
 	return &Rows2x{
 		conn: c.conn, subs: subs, cols: decodeCols,
 		fields: fields, precision: types.Precision(meta.Precision), row: -1,
 	}, nil
+}
+
+// legacy2xAccum adds one partial aggregate cell (int64 or float64, nil for
+// SQL NULL) into the merged result.
+func legacy2xAccum(dst *any, v any) {
+	switch x := v.(type) {
+	case nil:
+		return
+	case int64:
+		switch cur := (*dst).(type) {
+		case nil:
+			*dst = x
+		case int64:
+			*dst = cur + x
+		case float64:
+			*dst = cur + float64(x)
+		}
+	case float64:
+		switch cur := (*dst).(type) {
+		case nil:
+			*dst = x
+		case int64:
+			*dst = float64(cur) + x
+		case float64:
+			*dst = cur + x
+		}
+	default:
+		*dst = v
+	}
 }
 
 func limitOf(stmt *par.SelectStatement) int64 {
@@ -651,10 +724,20 @@ func legacyCondVal(col proto.LegacyField, f par.Field) (*proto.LegacyExprNode, e
 		}
 		variant.NType, variant.I64 = uint32(proto.LegacyTypeDouble), int64(math.Float64bits(v))
 	case par.FieldStr:
-		if col.Type != proto.LegacyTypeBinary {
+		switch col.Type {
+		case proto.LegacyTypeBinary:
+			variant.NType, variant.Text = uint32(proto.LegacyTypeBinary), f.Text
+		case proto.LegacyTypeNChar:
+			// 2.6 NCHAR literals travel as UCS-4 (wchar_t) code points.
+			runes := []rune(f.Text)
+			buf := make([]byte, 4*len(runes))
+			for i, r := range runes {
+				binary.LittleEndian.PutUint32(buf[4*i:], uint32(r))
+			}
+			variant.NType, variant.Text = uint32(proto.LegacyTypeNChar), string(buf)
+		default:
 			return nil, fmt.Errorf("td: string condition on a %d column: %w", col.Type, Err2xOutsideSubset)
 		}
-		variant.NType, variant.Text = uint32(proto.LegacyTypeBinary), f.Text
 	case par.FieldBool:
 		if col.Type != proto.LegacyTypeBool {
 			return nil, fmt.Errorf("td: bool condition on a %d column: %w", col.Type, Err2xOutsideSubset)
@@ -667,6 +750,67 @@ func legacyCondVal(col proto.LegacyField, f par.Field) (*proto.LegacyExprNode, e
 		return nil, fmt.Errorf("td: condition value kind %d: %w", f.Kind, Err2xOutsideSubset)
 	}
 	return &proto.LegacyExprNode{Val: variant}, nil
+}
+
+// select2xAggs plans count/sum projections the way setSelectivityFunc does:
+// count(*) counts the primary timestamp column and count(col) the stored
+// column, both answering BIGINT; sum answers BIGINT over signed integers and
+// DOUBLE over floating columns (getResultDataInfo).
+func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]proto.LegacyQueryCol, []Field, error) {
+	cols := make([]proto.LegacyQueryCol, 0, len(stmt.Aggs))
+	fields := make([]Field, 0, len(stmt.Aggs))
+	for _, a := range stmt.Aggs {
+		fn := int16(0)
+		res := int16(proto.LegacyTypeBigInt)
+		operand := proto.LegacyField{ColId: 0, Type: proto.LegacyTypeTime, Bytes: 8}
+		if a.Func == "sum" {
+			fn = 1
+			col, err := aggOperand(a.Col, meta)
+			if err != nil {
+				return nil, nil, err
+			}
+			operand = col
+			switch {
+			case operand.Type >= proto.LegacyTypeTinyInt && operand.Type <= proto.LegacyTypeBigInt:
+			case operand.Type == proto.LegacyTypeFloat || operand.Type == proto.LegacyTypeDouble:
+				res = int16(proto.LegacyTypeDouble)
+			default:
+				return nil, nil, fmt.Errorf("td: sum over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+		} else if a.Col != "*" {
+			col, err := aggOperand(a.Col, meta)
+			if err != nil {
+				return nil, nil, err
+			}
+			operand = col
+		}
+		cols = append(cols, proto.LegacyQueryCol{
+			ColID: operand.ColId, Type: res, Bytes: 8, Agg: true, Fn: fn,
+			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes),
+		})
+		args := "*"
+		if a.Func == "sum" {
+			args = a.Col
+		}
+		fields = append(fields, Field{Name: a.Func + "(" + args + ")", Type: legacyTypeOf(uint8(res)), Bytes: 8})
+	}
+	return cols, fields, nil
+}
+
+// aggOperand resolves a function argument against the stored columns; tag
+// arguments (count(tag) as count(tbname)) are outside the planned subset.
+func aggOperand(name string, meta proto.LegacyTableMeta) (proto.LegacyField, error) {
+	for _, col := range meta.Columns {
+		if strings.EqualFold(col.Name, name) {
+			return col, nil
+		}
+	}
+	for _, tg := range meta.Tags {
+		if strings.EqualFold(tg.Name, name) {
+			return proto.LegacyField{}, fmt.Errorf("td: aggregate over tag %q takes the count(tbname) form: %w", name, Err2xOutsideSubset)
+		}
+	}
+	return proto.LegacyField{}, fmt.Errorf("td: aggregate operand %q is not in the table schema: %w", name, Err2xOutsideSubset)
 }
 
 // select2xColumns resolves the projection against the table schema. SELECT *
@@ -699,9 +843,6 @@ func select2xColumns(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]p
 		if !found {
 			for _, tg := range meta.Tags {
 				if strings.EqualFold(tg.Name, name) {
-					if tg.Type == proto.LegacyTypeNChar {
-						return nil, false, fmt.Errorf("td: NCHAR tag %q needs the C client's char-length colBytes: %w", name, Err2xOutsideSubset)
-					}
 					out = append(out, tg)
 					found = true
 					break

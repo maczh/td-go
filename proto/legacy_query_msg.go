@@ -41,10 +41,13 @@ type LegacyQueryInput struct {
 	// vnode receives SUBQUERY|STABLE_QUERY in queryType instead of the
 	// single-table TABLE_QUERY form.
 	StableScan bool
-	// ReadCols is the tableCols section: every column the vnode must load,
-	// which is the projection plus any column only the ColCond filter
-	// references. Nil means the projection alone.
+	// ReadCols is an explicit tableCols section (used by the wire goldens);
+	// when nil the encoder derives it: ts first, then every non-tag projected
+	// column (an aggregate contributes its operand column), plus FilterCols.
 	ReadCols []LegacyQueryCol
+	// FilterCols are columns only the ColCond filter references, appended to
+	// the derived tableCols read set.
+	FilterCols []LegacyQueryCol
 	// ColCond is the serialized condition tree (EncodeLegacyExprTree) pushed
 	// to the vnode; empty means no column filter.
 	ColCond []byte
@@ -55,6 +58,9 @@ type LegacyQueryInput struct {
 	// TagCond is the expr-tree blob filtering on tag column ids; written
 	// after TagCols, empty means no tag filter.
 	TagCond []byte
+	// Aggregate marks a selectivity-function plan: the queryType loses
+	// PROJECTION_QUERY and gains STABLE_SUBQUERY on the fan-out form.
+	Aggregate bool
 }
 
 // LegacyQueryCol is one projected column: the same entry is written to the
@@ -68,6 +74,13 @@ type LegacyQueryCol struct {
 	// Tag marks a super-table tag column: the expression becomes a TSDB_FUNC_
 	// TAGPRJ node with the tag flag, mirroring how the C client projects city.
 	Tag bool
+	// Agg makes the expression a selectivity function (Fn: TSDB_FUNC_COUNT or
+	// TSDB_FUNC_SUM): Type/Bytes describe the result (BIGINT/8, DOUBLE/8),
+	// ColType/ColBytes the operand column the vnode reads.
+	Agg      bool
+	Fn       int16
+	ColType  int16
+	ColBytes int32
 }
 
 const (
@@ -80,10 +93,18 @@ const (
 	legacyQueryVer           = "2.6.0.12"
 	legacyQueryTypeTablePrj  = 0x08 | 0x40        // TSDB_QUERY_TYPE_TABLE_QUERY|PROJECTION_QUERY
 	legacyQueryTypeStablePrj = 0x02 | 0x10 | 0x40 // SUBQUERY|STABLE_QUERY|PROJECTION_QUERY (fan-out per vgroup)
-	legacyFuncPrj            = 21                 // TSDB_FUNC_PRJ
-	legacyFuncTagPrj         = 22                 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
-	legacyOpProject          = 7                  // OP_Project in the trailing operator array
-	legacyOpLimit            = 9                  // OP_Limit, required for the server to honor limit/offset
+	// Selectivity-function plans drop PROJECTION_QUERY; the fan-out form adds
+	// STABLE_SUBQUERY (the mnode merges the per-vgroup partial results).
+	legacyQueryTypeTableAgg  = 0x08
+	legacyQueryTypeStableAgg = 0x02 | 0x04 | 0x10
+	legacyFuncCount          = 0  // TSDB_FUNC_COUNT
+	legacyFuncSum            = 1  // TSDB_FUNC_SUM
+	legacyFuncPrj            = 21 // TSDB_FUNC_PRJ
+	legacyFuncTagPrj         = 22 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
+	legacyOpProject          = 7  // OP_Project
+	legacyOpAggregate        = 6  // OP_Aggregate, single-table selectivity plan
+	legacyOpMultiTableAgg    = 14 // OP_MultiTableAggregate, stable fan-out in the trailing operator array
+	legacyOpLimit            = 9  // OP_Limit, required for the server to honor limit/offset
 )
 
 // EncodeLegacyQuery serializes an SQueryTableMsg exactly as the 2.6.0.12 C
@@ -98,12 +119,30 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	readCols := in.ReadCols
 	if readCols == nil {
-		// Tag columns are not part of the vnode read set.
+		// Tag columns are not part of the vnode read set; an aggregate
+		// contributes its operand column (the C client always reads ts too).
+		readCols = append(readCols, LegacyQueryCol{ColID: 0, Type: int16(LegacyTypeTime), Bytes: 8})
 		for _, c := range in.Cols {
-			if !c.Tag {
+			if c.Tag {
+				continue
+			}
+			if c.Agg {
+				readCols = append(readCols, LegacyQueryCol{ColID: c.ColID, Type: c.ColType, Bytes: c.ColBytes})
+			}
+			if !c.Agg {
 				readCols = append(readCols, c)
 			}
 		}
+		readCols = append(readCols, in.FilterCols...)
+		seen := map[int16]bool{}
+		filtered := readCols[:0]
+		for _, c := range readCols {
+			if !seen[c.ColID] {
+				seen[c.ColID] = true
+				filtered = append(filtered, c)
+			}
+		}
+		readCols = filtered
 	}
 	n := len(readCols)
 	// The output expression list is the projection plus the tbname
@@ -163,6 +202,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if in.IncludeTbname || hasTagExpr {
 		b[25] = 1 // hasTagResults: tags are materialized per row in the output
 	}
+	if in.Aggregate {
+		b[30] = 1 // simpleAgg: the plan is selectivity functions only
+	}
 
 	skey, ekey := in.Skey, in.Ekey
 	if skey == 0 {
@@ -194,6 +236,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	qType := uint32(legacyQueryTypeTablePrj)
 	if in.StableScan {
 		qType = legacyQueryTypeStablePrj
+	}
+	if in.Aggregate {
+		qType = legacyQueryTypeTableAgg
+		if in.StableScan {
+			qType = legacyQueryTypeStableAgg
+		}
 	}
 	binary.BigEndian.PutUint32(b[165:], qType)
 	binary.BigEndian.PutUint16(b[169:], uint16(len(exprs))) // numOfOutput
@@ -234,6 +282,10 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			}
 			be16(o+134, 1) // TSDB_COL_TAG
 			binary.BigEndian.PutUint16(b[o+664:], legacyFuncTagPrj)
+		} else if c.Agg { // selectivity function over an operand column
+			be16(o+130, c.ColID)
+			be16(o+132, c.ColID)
+			binary.BigEndian.PutUint16(b[o+664:], uint16(c.Fn))
 		} else {
 			be16(o+130, c.ColID) // SColIndex.colId
 			be16(o+132, c.ColID) // SColIndex.colIndex: index in the table schema
@@ -243,9 +295,24 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		binary.BigEndian.PutUint64(b[o+656:], in.UID)
 		binary.BigEndian.PutUint16(b[o+666:], uint16(c.Type))  // resType
 		binary.BigEndian.PutUint16(b[o+668:], uint16(c.Bytes)) // resBytes
-		// interBytes@672 stays zero on the wire.
-		binary.BigEndian.PutUint16(b[o+676:], uint16(c.Type))  // colType
-		binary.BigEndian.PutUint16(b[o+678:], uint16(c.Bytes)) // colBytes
+		// interBytes mirrors the C client's tscExprAppend interSize: count
+		// carries its BIGINT result width, sum the 16-byte SSumInfo.
+		var interBytes int32
+		if c.Agg {
+			switch c.Fn {
+			case legacyFuncCount:
+				interBytes = 8
+			case legacyFuncSum:
+				interBytes = 16
+			}
+		}
+		binary.BigEndian.PutUint32(b[o+672:], uint32(interBytes))
+		colType, colBytes := c.Type, c.Bytes
+		if c.Agg {
+			colType, colBytes = c.ColType, c.ColBytes // operand schema type
+		}
+		binary.BigEndian.PutUint16(b[o+676:], uint16(colType))  // colType
+		binary.BigEndian.PutUint16(b[o+678:], uint16(colBytes)) // colBytes
 		// numOfParams@680, param[3]@688..735, offset@736: zero.
 		binary.BigEndian.PutUint16(b[o+740:], uint16(int16(-5000-i))) // resColId
 		// flist.numOfFilters@742 = 0, filterInfo@744: zero.
@@ -263,7 +330,17 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	copy(b[offTagCond:], in.TagCond)
 
-	binary.BigEndian.PutUint32(b[offOperator:], legacyOpProject) // OP_Project
+	// A selectivity-function plan replaces OP_Project with the aggregate
+	// operator: OP_Aggregate for a single table, OP_MultiTableAggregate for
+	// the per-vgroup fan-out the mnode merges.
+	op := uint32(legacyOpProject)
+	if in.Aggregate {
+		op = legacyOpAggregate
+		if in.StableScan {
+			op = legacyOpMultiTableAgg
+		}
+	}
+	binary.BigEndian.PutUint32(b[offOperator:], op)
 	if numOps == 2 {
 		binary.BigEndian.PutUint32(b[offOperator+4:], legacyOpLimit) // OP_Limit
 	}
