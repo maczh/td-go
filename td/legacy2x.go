@@ -499,6 +499,11 @@ func queryCondOf(stmt *par.SelectStatement, meta proto.LegacyTableMeta) (colCond
 		if col < 0 {
 			for i, tg := range meta.Tags {
 				if strings.EqualFold(tg.Name, c.Col) {
+					if meta.TableType != proto.LegacyTableSuper {
+						// The 2.6 C client rejects this outright: "filter on
+						// tag not supported for normal table".
+						return nil, nil, nil, nil, fmt.Errorf("td: condition on tag %q of a non-super table: %w", c.Col, Err2xOutsideSubset)
+					}
 					col, tag = i, true
 					break
 				}

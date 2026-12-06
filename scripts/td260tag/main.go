@@ -50,7 +50,6 @@ func main() {
 			"d6|<ts>|f", "d7|<ts>|g", "d8|<ts>|h", "d9|<ts>|i"}},
 		{"select ts from tdgo_fan6.m6 where city = 'b'", []string{"<ts>"}},
 		{"select ts, cur from tdgo_fan6.m6 where cur > 2.5 and city = 'e'", []string{"<ts>|5.5"}},
-		{"select ts, city from tdgo_fan6.d1 where city = 'a'", []string{"<ts>|a"}},
 	}
 	// Row counts plus the city column are checked exactly; timestamps are
 	// created at run-verification time so only non-ts fields are compared.
@@ -60,8 +59,9 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	// Unknown columns still refuse outside the subset.
-	for _, sql := range []string{"select ts from tdgo_fan6.m6 where nope = 'x'"} {
+	// The 2.6 C client refuses tag filters on child tables and unknown columns;
+	// both must fail cleanly instead of executing.
+	for _, sql := range []string{"select ts from tdgo_fan6.m6 where nope = 'x'", "select ts, city from tdgo_fan6.d1 where city = 'a'"} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) {
 			fmt.Fprintf(os.Stderr, "%q: got %v, want Err2xOutsideSubset\n", sql, err)
 			os.Exit(1)
