@@ -1344,6 +1344,17 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
 			percentD = a.Percent
 			name = a.Func + "(" + a.Col + "," + strconv.FormatFloat(a.Percent, 'g', -1, 64) + ")"
+		case "hyperloglog":
+			// tscSQLParser.c:4348: a super-table hyperloglog takes the
+			// 0x16 multi-round plan with BINARY SHyperLogLogInfo partials;
+			// this subset plans only the single-table UBIGINT final form.
+			if stable {
+				return nil, nil, fmt.Errorf("td: super table hyperloglog needs the 2.x tscMultiRoundQuery BINARY-partial merge: %w", Err2xOutsideSubset)
+			}
+			fn = proto.LegacyFuncHyperLogLog
+			res, resBytes = int16(proto.LegacyTypeUBigInt), 8
+			finT, finB = proto.LegacyTypeUBigInt, 8
+			name = "hyperloglog(" + a.Col + ")"
 		case "spread":
 			// setExprInfoForFunctions only bars VAR and BOOL operands.
 			if operand.Type == proto.LegacyTypeBool || operand.Type == proto.LegacyTypeBinary ||

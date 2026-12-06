@@ -66,6 +66,11 @@ func main() {
 		{"select percentile(vol,50) from off10", 1},
 		{"select apercentile(cur,50) from off10", 1},
 		{"select percentile(cur,50), count(*) from off10", 1},
+		{"select hyperloglog(cur) from off10", 1},
+		{"select hyperloglog(vol) from off10", 1},
+		{"select hyperloglog(cur), count(*) from off10", 1},
+		{"select hyperloglog(ts) from off10", 1},
+		{"select hyperloglog(note) from d10", 1},
 		{"select spread(ts) from off10", 1},
 		{"select spread(cur) from off10", 1},
 		{"select spread(ts) from m6", 1},
@@ -111,6 +116,7 @@ func main() {
 		"select stddev(note) from d10",       // stddev numeric-only
 		"select percentile(cur,50) from m6",  // 2.6 bars percentile on super table queries
 		"select apercentile(cur,50) from m6", // same for apercentile
+		"select hyperloglog(cur) from m6",    // stable hll takes the 0x16 multi-round BINARY-partial plan
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -190,6 +196,19 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 		return nil
 	case "select elapsed(ts) from off10":
 		return wantFloat(got, 0, 9, 1e-9)
+	case "select hyperloglog(cur) from off10":
+		return wantUint(got, 0, 10)
+	case "select hyperloglog(vol) from off10":
+		return wantUint(got, 0, 10)
+	case "select hyperloglog(cur), count(*) from off10":
+		if err := wantUint(got, 0, 10); err != nil {
+			return err
+		}
+		return wantCount(got, 1, 10)
+	case "select hyperloglog(ts) from off10":
+		return wantUint(got, 0, 10)
+	case "select hyperloglog(note) from d10":
+		return wantUint(got, 0, 1)
 	case "select percentile(cur,50) from off10":
 		return wantFloat(got, 0, 0.550000012, 1e-6)
 	case "select percentile(vol,50) from off10":
@@ -315,6 +334,14 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			return err
 		}
 		return wantFloat(got, 1, 1.5, 1e-9)
+	}
+	return nil
+}
+
+func wantUint(got [][]any, idx int, want uint64) error {
+	v, ok := got[0][idx].(uint64)
+	if !ok || v != want {
+		return fmt.Errorf("cell %d = %v (%T), want %d", idx, got[0][idx], got[0][idx], want)
 	}
 	return nil
 }

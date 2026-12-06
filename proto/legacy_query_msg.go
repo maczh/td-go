@@ -129,6 +129,7 @@ const (
 	legacyQueryTypeTableAgg  = 0x08
 	legacyQueryTypeStableAgg = 0x02 | 0x04 | 0x10
 	// Exported aliases so the td layer can plan partial-merge columns.
+	LegacyFuncHyperLogLog     = legacyFuncHll
 	LegacyFuncPercentile      = legacyFuncPercentile
 	LegacyFuncAPerct          = legacyFuncAPerct
 	LegacyFuncDiff            = legacyFuncDiff
@@ -164,6 +165,7 @@ const (
 	legacyFuncTop             = 11 // TSDB_FUNC_TOP: k rows via the STopBotInfo partial
 	legacyFuncBottom          = 12 // TSDB_FUNC_BOTTOM
 	legacyFuncTs              = 16 // TSDB_FUNC_TS: the per-pair ts column top/bottom project
+	legacyFuncHll             = 50 // TSDB_FUNC_HYPERLOGLOG: single-table final form; stables take the 0x16 multi-round BINARY-partial plan
 	legacyFuncPercentile      = 6  // TSDB_FUNC_PERCT: single-table final form (2.6 bars it on stables)
 	legacyFuncAPerct          = 7  // TSDB_FUNC_APERCT: same
 	legacyFuncDiff            = 24 // TSDB_FUNC_DIFF: row function, one output per input row
@@ -567,6 +569,8 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 	case legacyFuncSpread:
 		// sizeof(SSpreadInfo) {min, max, hasResult} rounded to 24.
 		return 24
+	case legacyFuncHll:
+		return 16384 // SHyperLogLogInfo register array
 	case legacyFuncPercentile:
 		return 40 // SPerctInfo without reservoir on the single-table final form
 	case legacyFuncAPerct:
@@ -760,6 +764,32 @@ func legacyColumnValues(blk []byte, col LegacyQueryCol, stride, ci, rows int, ou
 			}
 		case LegacyTypeBigInt, LegacyTypeTime:
 			if x := int64(lo.Uint64(p)); x == math.MinInt64 {
+				v = nil
+			} else {
+				v = x
+			}
+		case LegacyTypeUTinyInt:
+			// 2.6 null sentinels for unsigned are the type maxima.
+			if x := p[0]; x == math.MaxUint8 {
+				v = nil
+			} else {
+				v = uint64(x)
+			}
+		case LegacyTypeUSmallInt:
+			if x := lo.Uint16(p); x == math.MaxUint16 {
+				v = nil
+			} else {
+				v = uint64(x)
+			}
+		case LegacyTypeUInt:
+			if x := lo.Uint32(p); x == math.MaxUint32 {
+				v = nil
+			} else {
+				v = uint64(x)
+			}
+		case LegacyTypeUBigInt:
+			// The hyperloglog final column arrives as UBIGINT.
+			if x := lo.Uint64(p); x == math.MaxUint64 {
 				v = nil
 			} else {
 				v = x

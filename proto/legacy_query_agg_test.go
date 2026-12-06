@@ -223,6 +223,27 @@ func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
 			},
 			SQL: "select twa(cur), count(*) from tdgo_fan6.off10;",
 		}},
+		// HyperLogLog(fn 50): single/normal-table final form, UBIGINT result,
+		// interBytes 16384 (SHyperLogLogInfo registers); stables take the
+		// 0x16 multi-round BINARY-partial plan (outside this subset).
+		{"testdata/legacy_q_hll.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 1, Type: 14, Bytes: 8, Agg: true, Fn: legacyFuncHll, ColType: 6, ColBytes: 4}},
+			SQL:  "select hyperloglog(cur) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_hll_int.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{{ColID: 2, Type: 14, Bytes: 8, Agg: true, Fn: legacyFuncHll, ColType: 4, ColBytes: 4}},
+			SQL:  "select hyperloglog(vol) from tdgo_fan6.off10;",
+		}},
+		{"testdata/legacy_q_hll_count.bin", LegacyQueryInput{
+			VGroupId: 8, UID: off10UID, TID: off10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				{ColID: 1, Type: 14, Bytes: 8, Agg: true, Fn: legacyFuncHll, ColType: 6, ColBytes: 4},
+				{ColID: 0, Type: 5, Bytes: 8, Agg: true, Fn: 0, ColType: 9, ColBytes: 8},
+			},
+			SQL: "select hyperloglog(cur), count(*) from tdgo_fan6.off10;",
+		}},
 		// Percentile(fn 6)/APercentile(fn 7): single/normal-table final form
 		// only, the 2.6 client rejects both for super table queries. DOUBLE
 		// result with the bound as a DOUBLE tVariant param; interBytes is

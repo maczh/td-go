@@ -92,7 +92,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
-				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile":
+				case "count", "sum", "avg", "stddev", "spread", "twa", "min", "max", "first", "last", "last_row", "top", "bottom", "diff", "csum", "mavg", "elapsed", "percentile", "apercentile", "hyperloglog":
 				default:
 					return nil, fmt.Errorf("%w: aggregate %q is not planned natively at offset %d in %s",
 						ErrOutsideNativeSubset, fn, s.pos, s.abbrev())
