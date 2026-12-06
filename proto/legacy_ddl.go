@@ -21,11 +21,13 @@ const (
 )
 
 // LegacyField is one SSchema entry of a 2.x table or super table schema.
-// Tags follow columns, as in tscBuildCreateTableMsg.
+// Tags follow columns, as in tscBuildCreateTableMsg. ColId is only known from
+// server responses (create requests leave it 0 like the C client).
 type LegacyField struct {
 	Name  string
 	Type  uint8
 	Bytes int16
+	ColId int16
 }
 
 // LegacyCreateDBReq is SCreateDbMsg. Zero numeric options are sent as -1 so

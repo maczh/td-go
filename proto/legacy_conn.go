@@ -401,6 +401,39 @@ func (c *LegacyConn) QueryLegacy(ctx context.Context, body []byte) (LegacyQueryR
 	return DecodeLegacyQueryRsp(payload)
 }
 
+// TableMeta issues CM_TABLE_META(81) for the full table name
+// "acctId.dbName.tblName". With autoCreate the caller supplies the serialized
+// parent tag data (EncodeLegacyTagData) so the mnode creates the child table.
+func (c *LegacyConn) TableMeta(ctx context.Context, table string, autoCreate bool, tagData []byte) (LegacyTableMeta, error) {
+	if !c.Connected() {
+		return LegacyTableMeta{}, ErrLegacyNotConnected
+	}
+	body, err := EncodeLegacyTableMetaReq(table, autoCreate, tagData)
+	if err != nil {
+		return LegacyTableMeta{}, err
+	}
+	_, rsp, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgTableMeta, Body: body})
+	if err != nil {
+		return LegacyTableMeta{}, err
+	}
+	return DecodeLegacyTableMetaRsp(rsp)
+}
+
+// Submit sends one CM_SUBMIT(1) batch for a vgroup. The body carries its own
+// SMsgHead (vgId) after SMsgDesc, and the same TCP session is reused for the
+// vnode dnode (single-node deployments always hit the same rpc server; multi-
+// endpoint selection lives above this layer).
+func (c *LegacyConn) Submit(ctx context.Context, vgID int32, blocks [][]byte) (LegacySubmitRsp, error) {
+	if !c.Connected() {
+		return LegacySubmitRsp{}, ErrLegacyNotConnected
+	}
+	_, rsp, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgSubmit, Body: EncodeLegacySubmit(vgID, blocks)})
+	if err != nil {
+		return LegacySubmitRsp{}, err
+	}
+	return DecodeLegacySubmitRsp(rsp)
+}
+
 func readLegacyHeaderBytes(r io.Reader) ([]byte, error) {
 	b := make([]byte, LegacyRPCHeaderLen)
 	if _, err := io.ReadFull(r, b); err != nil {

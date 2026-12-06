@@ -149,6 +149,8 @@ func DecodeLegacyShowRows(data []byte, cols []LegacyField, rows int32) ([][]any,
 const (
 	LegacyTypeUTinyInt  uint8 = 11
 	LegacyTypeUSmallInt uint8 = 12
+	LegacyTypeUInt      uint8 = 13
+	LegacyTypeUBigInt   uint8 = 14
 )
 
 // decodeLegacyUCS4 converts a 2.x nchar payload (UCS-4 little-endian code
