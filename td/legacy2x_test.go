@@ -2,7 +2,10 @@ package td
 
 import (
 	"errors"
+	"math"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/maczh/td-go/v2/internal/par"
 	"github.com/maczh/td-go/v2/proto"
@@ -76,6 +79,34 @@ func TestClient2xBindFields(t *testing.T) {
 	}
 }
 
+func TestResolveStmtTsBounds(t *testing.T) {
+	loc := time.Local
+	base := time.Date(2026, 12, 6, 8, 15, 53, 0, loc).UnixMilli() // 1796544953000 at +08:00
+	stmt, err := par.ParseSimpleSelect("select count(*) from t where ts > '2026-12-06 08:15:53.000' and ts <= '2026-12-06 08:15:59'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resolveStmtTsBounds(stmt, types.Milli); err != nil {
+		t.Fatal(err)
+	}
+	if stmt.StartKey == nil || *stmt.StartKey != base+1 {
+		t.Fatalf("milli start = %v", stmt.StartKey)
+	}
+	if stmt.EndKey == nil || *stmt.EndKey != time.Date(2026, 12, 6, 8, 15, 59, 0, loc).UnixMilli() {
+		t.Fatalf("milli end = %v", stmt.EndKey)
+	}
+	micro, err := par.ParseSimpleSelect("select count(*) from t where ts > '2026-12-06 08:15:53.500' interval(2s)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resolveStmtTsBounds(micro, types.Micro); err != nil {
+		t.Fatal(err)
+	}
+	if micro.StartKey == nil || *micro.StartKey != (base+500)*1000+1 {
+		t.Fatalf("micro start = %v, want %d", micro.StartKey, (base+500)*1000+1)
+	}
+}
+
 func TestLegacyFieldValueNowNeedsIntTs(t *testing.T) {
 	col := proto.LegacyField{Name: "ts", Type: proto.LegacyTypeTime}
 	v, err := legacyFieldValue(col, par.Field{Kind: par.FieldNow}, 0)
@@ -102,5 +133,63 @@ func TestLegacyTypeOf(t *testing.T) {
 	}
 	if got := legacyTypeOf(99); got != types.Null {
 		t.Fatalf("unknown = %v", got)
+	}
+}
+
+// TestLegacyFillSlot pins the fillVal int64 array conversion the 2.6 client
+// performs (captured wts/08..12): setNullN's width sentinel written into the
+// calloc'd slot (upper bytes stay zero) for NULL, and tVariantDump's
+// width-truncated integer / IEEE-bit form for VALUE, rejecting each width's
+// INT*_MIN (the null sentinel) and out-of-range literals like the C does.
+func TestLegacyFillSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  int16
+		v    int64
+		want int64
+		bad  bool
+	}{
+		{"null/tiny", int16(proto.LegacyTypeTinyInt), 0, 0x80, false},
+		{"null/small", int16(proto.LegacyTypeSmallInt), 0, 0x8000, false},
+		{"null/int", int16(proto.LegacyTypeInt), 0, 0x80000000, false},
+		{"null/bigint", int16(proto.LegacyTypeBigInt), 0, -1 << 63, false},
+		{"null/time", int16(proto.LegacyTypeTime), 0, -1 << 63, false},
+		{"null/float", int16(proto.LegacyTypeFloat), 0, 0x7FF00000, false},
+		{"null/double", int16(proto.LegacyTypeDouble), 0, 0x7FFFFF0000000000, false},
+		{"null/binary", int16(proto.LegacyTypeBinary), 0, 0, true},
+		{"val/bigint", int16(proto.LegacyTypeBigInt), 7, 7, false},
+		{"val/bigint-min", int16(proto.LegacyTypeBigInt), math.MinInt64, 0, true},
+		{"val/int-neg", int16(proto.LegacyTypeInt), -3, 0xFFFFFFFD, false},
+		{"val/int-min", int16(proto.LegacyTypeInt), math.MinInt32, 0, true},
+		{"val/small-ok", int16(proto.LegacyTypeSmallInt), -3, 0xFFFD, false},
+		{"val/small-over", int16(proto.LegacyTypeSmallInt), 40000, 0, true},
+		{"val/tiny-ok", int16(proto.LegacyTypeTinyInt), -3, 0xFD, false},
+		{"val/tiny-min", int16(proto.LegacyTypeTinyInt), math.MinInt8, 0, true},
+		{"val/time", int16(proto.LegacyTypeTime), 12345, 12345, false},
+		{"val/double", int16(proto.LegacyTypeDouble), 7, int64(math.Float64bits(7)), false},
+		{"val/float", int16(proto.LegacyTypeFloat), 7, int64(math.Float32bits(7)), false},
+		{"val/binary", int16(proto.LegacyTypeBinary), 7, 0, true},
+	} {
+		ft := int16(1)
+		if strings.HasPrefix(tc.name, "val/") {
+			ft = 2
+		}
+		got, err := legacyFillSlot(ft, tc.typ, tc.v)
+		if tc.bad {
+			if err == nil {
+				t.Errorf("%s: accepted, want reject", tc.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %#x want %#x", tc.name, got, tc.want)
+		}
+	}
+	if _, err := legacyFillSlot(1, int16(proto.LegacyTypeBinary), 0); !errors.Is(err, Err2xOutsideSubset) {
+		t.Fatalf("binary NULL fill err = %v", err)
 	}
 }

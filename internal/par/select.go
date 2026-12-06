@@ -18,13 +18,23 @@ type SelectStatement struct {
 	AllColumns bool
 	StartKey   *int64
 	EndKey     *int64
-	ColConds   []ColCond
-	OrderDesc  bool
-	OrderBy    bool // any ORDER BY ts clause, ASC or DESC
-	Limit      int64
-	LimitSet   bool
-	Offset     int64
-	OffsetSet  bool
+	// Quoted ts bounds (where ts >= 'YYYY-MM-DD HH:MM:SS.mmm') stay as text
+	// until the td layer knows the table precision: the C client converts
+	// with strto time at the table unit and applies strict >/ < as ±1 tick
+	// there. StartStrictText/EndStrictText mark the exclusive `>`/`<` form.
+	StartText    string
+	StartStrict  bool
+	StartTextSet bool
+	EndText      string
+	EndStrict    bool
+	EndTextSet   bool
+	ColConds     []ColCond
+	OrderDesc    bool
+	OrderBy      bool // any ORDER BY ts clause, ASC or DESC
+	Limit        int64
+	LimitSet     bool
+	Offset       int64
+	OffsetSet    bool
 	// IntervalSet marks an INTERVAL clause; Interval/IntervalOffset hold the
 	// two duration literals (in 2.6 the second argument is the offset, not
 	// the sliding). Sliding is the optional SLIDING clause literal.
@@ -35,6 +45,12 @@ type SelectStatement struct {
 	// SessionGap marks a SESSION(ts, <dur>) clause, mutually exclusive with
 	// INTERVAL in the 2.6 grammar.
 	SessionGap string
+	// FillSet marks a FILL clause (only valid on a window query, see
+	// validateFillNode); FillMode is the lower-cased mode word and
+	// FillValue the integer literal text of fill(VALUE, <n>).
+	FillSet   bool
+	FillMode  string
+	FillValue string
 
 	startSet, endSet bool
 }
@@ -391,6 +407,11 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 		}
 		s.next()
 	}
+	if s.tok == tokFill {
+		if err := stmt.parseFill(s); err != nil {
+			return nil, err
+		}
+	}
 	if s.tok == tokOrder {
 		stmt.OrderBy = true
 		s.next()
@@ -464,9 +485,35 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 	return stmt, nil
 }
 
+// isLegacyTsLiteral checks the two shapes the 2.6 tokenizer accepts inside a
+// quoted ts bound: "YYYY-MM-DD HH:MM:SS" and "YYYY-MM-DD HH:MM:SS.mmm".
+func isLegacyTsLiteral(v string) bool {
+	if len(v) != 19 && len(v) != 23 {
+		return false
+	}
+	if v[4] != '-' || v[7] != '-' || v[10] != ' ' || v[13] != ':' || v[16] != ':' {
+		return false
+	}
+	if len(v) == 23 && v[19] != '.' {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		switch i {
+		case 4, 7, 10, 13, 16, 19:
+			continue
+		}
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // parseWhereCond consumes one ANDed WHERE condition: a ts bound goes to the
-// scan window, every other `column <op> literal` to the ColConds chain the
-// driver pushes down as the 2.x colCond expr tree.
+// scan window — integer epoch literals collapse to StartKey/EndKey, quoted
+// datetime literals stay as text for the td layer's precision-aware
+// conversion — and every other `column <op> literal` goes to the ColConds
+// chain the driver pushes down as the 2.x colCond expr tree.
 func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 	name, ok := s.name()
 	if !ok {
@@ -497,12 +544,39 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 	}
 	s.next()
 	if strings.EqualFold(name, "ts") {
+		if f.Kind == FieldStr {
+			// C strto time accepts only the epoch-milli forms
+			// "YYYY-MM-DD HH:MM:SS[.mmm]"; the tick conversion and strict
+			// ±1 belong to the td layer, which knows the table precision.
+			if op != CondGe && op != CondGt && op != CondLe && op != CondLt {
+				return s.err("quoted ts bound needs >=, >, <= or <")
+			}
+			if !isLegacyTsLiteral(f.Text) {
+				return s.err("quoted ts bound needs YYYY-MM-DD HH:MM:SS[.mmm]")
+			}
+			switch op {
+			case CondGe, CondGt:
+				if stmt.startSet || stmt.StartTextSet {
+					return s.err("duplicate ts lower bound")
+				}
+				stmt.StartText, stmt.StartStrict, stmt.StartTextSet = f.Text, op == CondGt, true
+			case CondLe, CondLt:
+				if stmt.endSet || stmt.EndTextSet {
+					return s.err("duplicate ts upper bound")
+				}
+				stmt.EndText, stmt.EndStrict, stmt.EndTextSet = f.Text, op == CondLt, true
+			}
+			return nil
+		}
 		if f.Kind != FieldInt {
-			return s.err("expected timestamp integer")
+			return s.err("expected timestamp integer or quoted datetime")
 		}
 		n, perr := strconv.ParseInt(f.Text, 10, 64)
 		if perr != nil {
 			return s.err("expected timestamp integer")
+		}
+		if stmt.StartTextSet || stmt.EndTextSet {
+			return s.err("cannot mix an epoch ts bound with a quoted datetime bound")
 		}
 		switch op {
 		case CondGe, CondGt, CondEq:
@@ -605,6 +679,62 @@ func (stmt *SelectStatement) parseSession(s *scanner) error {
 		return s.err("expected ) after the session gap")
 	}
 	s.next()
+	return nil
+}
+
+// parseFill consumes `FILL(<mode>[, <int>])` the way validateFillNode reads
+// the token list: one mode word, plus VALUE literals. Only the single
+// integer VALUE captured by the 2.6 goldens is accepted here; every other
+// shape (multiple values, non-integer literals, LINEAR) stays a syntax
+// error or a td-layer subset rejection.
+func (stmt *SelectStatement) parseFill(s *scanner) error {
+	// validateFillNode msg5: "fill only available for interval query".
+	if !stmt.IntervalSet && stmt.SessionGap == "" {
+		return s.err("FILL requires an INTERVAL or SESSION clause")
+	}
+	s.next()
+	if s.tok != tokNkLp {
+		return s.err("expected ( after FILL")
+	}
+	s.next()
+	var mode string
+	switch s.tok {
+	case tokNone:
+		mode = "none"
+	case tokNull:
+		mode = "null"
+	case tokValue:
+		mode = "value"
+	case tokPrev:
+		mode = "prev"
+	case tokNext:
+		mode = "next"
+	case tokLinear:
+		mode = "linear"
+	default:
+		return s.err("invalid fill option")
+	}
+	s.next()
+	if mode == "value" {
+		if s.tok != tokNkComma {
+			return s.err("FILL VALUE needs a literal")
+		}
+		s.next()
+		f, err := s.field()
+		if err != nil {
+			return err
+		}
+		if f.Kind != FieldInt {
+			return s.err("FILL VALUE supports integer literals only")
+		}
+		stmt.FillValue = f.Text
+		s.next()
+	}
+	if s.tok != tokNkRp {
+		return s.err("expected ) after the FILL option")
+	}
+	s.next()
+	stmt.FillMode, stmt.FillSet = mode, true
 	return nil
 }
 

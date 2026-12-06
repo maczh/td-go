@@ -137,35 +137,35 @@ func main() {
 		"select twa(cur) from m6",                    // 2.6 bars twa on a super table
 		"select diff(cur) from m6",                   // 2.6 bars row functions on a super table
 		"select csum(cur) from m6",
-		"select mavg(note,2) from d10",                                      // non-numeric operand
-		"select spread(note) from d10",                                      // spread bars var/bool operands (2.6 rejects)
-		"select stddev(cur) from m6",                                        // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
-		"select stddev(note) from d10",                                      // stddev numeric-only
-		"select percentile(cur,50) from m6",                                 // 2.6 bars percentile on super table queries
-		"select apercentile(cur,50) from m6",                                // same for apercentile
-		"select hyperloglog(cur) from m6",                                   // stable hll takes the 0x16 multi-round BINARY-partial plan
-		"select mode(vol) from m6",                                          // stable mode takes the 0x16 multi-round BINARY-partial plan
-		"select mode(ts) from off10",                                        // 2.6 bars mode over the primary timestamp
-		"select leastsquares(cur,0,1) from m6",                              // 2.6 bars leastsquares on super table queries
-		"select rate(cur) from m6",                                          // stable rate takes the 0x16 multi-round BINARY-partial plan
-		"select irate(cur) from m6",                                         // same for irate
-		"select derivative(cur,1000000000,1) from m6",                       // 2.6 bars derivative on a super table directly
-		"select rate(note) from d10",                                        // rate/irate/derivative are numeric-only
-		"select derivative(cur,1000000,1) from off10",                       // under one second of ticks (tscSQLParser msg10)
-		"select statecount(cur,ge,0.5) from m6",                             // 2.6 bars state functions on a super table
-		"select statecount(note,ge,5) from d10",                             // state functions are numeric-only
-		"select statecount(cur,ge,0.5), count(*) from off10",                // row functions have no mixed-aggregate plan
-		"select count(*) from win10 interval(2s,3s)",                        // offset not shorter than interval (parseIntervalOffset msg2)
-		"select count(*) from win10 interval(100b)",                         // nano gap converts to zero ms ticks
-		"select count(*) from win10 interval(2n)",                           // natural month interval has no captured plan
-		"select count(*) from win10 interval(2y) sliding(1s)",               // sliding bars natural months
-		"select count(*) from m6 session(ts,2s)",                            // SESSION on a super table is rejected by the 2.6 server
-		"select count(*) from m6 interval(2s) limit 2 offset 1",             // stable window fan-out is captured without an offset
-		"select count(*) from win10 interval(2s) limit 2",                   // window + limit operator sequence has no captured plan
-		"select count(*) from win10 interval(2s) order by ts desc",          // window + order has no captured plan
-		"select count(*) from win10 where ts >= 1796544950000 interval(2s)", // window + ts bound has no captured plan
-		"select ts, v from win10 interval(2s)",                              // window over projected columns keeps the tsBuf plan
-		"select top(v,2) from win10 interval(2s)",                           // window + top has no captured plan
+		"select mavg(note,2) from d10",                             // non-numeric operand
+		"select spread(note) from d10",                             // spread bars var/bool operands (2.6 rejects)
+		"select stddev(cur) from m6",                               // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(note) from d10",                             // stddev numeric-only
+		"select percentile(cur,50) from m6",                        // 2.6 bars percentile on super table queries
+		"select apercentile(cur,50) from m6",                       // same for apercentile
+		"select hyperloglog(cur) from m6",                          // stable hll takes the 0x16 multi-round BINARY-partial plan
+		"select mode(vol) from m6",                                 // stable mode takes the 0x16 multi-round BINARY-partial plan
+		"select mode(ts) from off10",                               // 2.6 bars mode over the primary timestamp
+		"select leastsquares(cur,0,1) from m6",                     // 2.6 bars leastsquares on super table queries
+		"select rate(cur) from m6",                                 // stable rate takes the 0x16 multi-round BINARY-partial plan
+		"select irate(cur) from m6",                                // same for irate
+		"select derivative(cur,1000000000,1) from m6",              // 2.6 bars derivative on a super table directly
+		"select rate(note) from d10",                               // rate/irate/derivative are numeric-only
+		"select derivative(cur,1000000,1) from off10",              // under one second of ticks (tscSQLParser msg10)
+		"select statecount(cur,ge,0.5) from m6",                    // 2.6 bars state functions on a super table
+		"select statecount(note,ge,5) from d10",                    // state functions are numeric-only
+		"select statecount(cur,ge,0.5), count(*) from off10",       // row functions have no mixed-aggregate plan
+		"select count(*) from win10 interval(2s,3s)",               // offset not shorter than interval (parseIntervalOffset msg2)
+		"select count(*) from win10 interval(100b)",                // nano gap converts to zero ms ticks
+		"select count(*) from win10 interval(2n)",                  // natural month interval has no captured plan
+		"select count(*) from win10 interval(2y) sliding(1s)",      // sliding bars natural months
+		"select count(*) from m6 session(ts,2s)",                   // SESSION on a super table is rejected by the 2.6 server
+		"select count(*) from m6 interval(2s) limit 2 offset 1",    // stable window fan-out is captured without an offset
+		"select count(*) from win10 interval(2s) limit 2",          // window + limit operator sequence has no captured plan
+		"select count(*) from win10 interval(2s) order by ts desc", // window + order has no captured plan
+		"select count(*) from win10 interval(2s,2s)",               // window + offset >= interval is a td-layer subset reject
+		"select ts, v from win10 interval(2s)",                     // window over projected columns keeps the tsBuf plan
+		"select top(v,2) from win10 interval(2s)",                  // window + top has no captured plan
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)

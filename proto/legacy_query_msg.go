@@ -77,6 +77,16 @@ type LegacyQueryInput struct {
 	// the plan has no window. In 2.6 the second INTERVAL argument is the
 	// offset and SLIDING is a separate clause (sliding defaults to interval).
 	Window *LegacyQueryWindow
+	// FillType is the wire TSDB_FILL_* code (NULL=1, SET_VALUE=2, PREV=4,
+	// NEXT=5); 0 keeps the plan unfilled. A filled window plan appends
+	// OP_Fill to the operator array and carries one be64 fill value per
+	// stage-one output expression (captured wts/08..12).
+	FillType int16
+	// FillVals holds one entry per output expression, already converted the
+	// way the C parser stores them in the int64 fillVal array: NULL fill
+	// uses the typed null sentinel (INT64_MIN for BIGINT), VALUE uses the
+	// SQL literal, PREV/NEXT stay zero.
+	FillVals []int64
 }
 
 // LegacyQueryWindow mirrors SInterval plus the SSessionWindow tail of
@@ -237,6 +247,7 @@ const (
 	legacyOpOrder             = 25 // OP_Order, the fan-out per-vnode presort for the client merge
 	legacyOpTimeWindow        = 11 // OP_TimeWindow, the single operator of an INTERVAL plan
 	legacyOpSessionWindow     = 12 // OP_SessionWindow, the single operator of a SESSION plan
+	legacyOpFill              = 13 // OP_Fill, appended when the window plan has FILL
 	// legacyOpStableTimeWindow is OP_MultiTableTimeInterval, the single
 	// operator of a stable INTERVAL fan-out leg (captured sw/00).
 	legacyOpStableTimeWindow = 15
@@ -335,6 +346,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if opOrder {
 		numOps++
 	}
+	// createExecOperatorPlan appends OP_Fill inside the INTERVAL branch only:
+	// SESSION and the super-table fan-out never carry it (captured wts/08).
+	opFill := in.Window != nil && in.Window.SessionGap == 0 && !in.StableScan && in.FillType != 0
+	if opFill {
+		numOps++
+	}
 	if in.Limit > 0 || in.Offset > 0 {
 		numOps++
 	}
@@ -354,7 +371,18 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 	}
 	offTableId := offExpr + len(exprs)*legacyExprBlockLen + stateOperLen
-	offTagCols := offTableId + legacyTableIdInfoLen
+	// tscBuildQueryMsg writes the int64 fillVal array between the table info
+	// block and the tag column list whenever fillType != TSDB_FILL_NONE
+	// (captured wts/08: [0, INT64_MIN] for fill(NULL) over a count column).
+	fillValLen := 0
+	if in.FillType != 0 {
+		if len(in.FillVals) != len(exprs) {
+			return nil, fmt.Errorf("proto: legacy query fill values need one entry per output expression")
+		}
+		fillValLen = 8 * len(exprs)
+	}
+	offFillVals := offTableId + legacyTableIdInfoLen
+	offTagCols := offFillVals + fillValLen
 	offTagCond := offTagCols + len(in.TagCols)*legacyColumnInfoLen
 	offOperator := offTagCond + len(in.TagCond)
 	offSQL := offOperator + 4*numOps
@@ -463,7 +491,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	binary.BigEndian.PutUint32(b[165:], qType)
 	binary.BigEndian.PutUint16(b[169:], uint16(len(exprs))) // numOfOutput
-	// fillType@171 fillVal@173 secondStageOutput@181: zero (TSDB_FILL_NONE).
+	// fillType@171; the header fillVal union@173 and secondStageOutput@181
+	// stay zero: the real values ride the fillVal section after the table id.
+	binary.BigEndian.PutUint16(b[171:], uint16(in.FillType))
 	binary.BigEndian.PutUint32(b[185:], uint32(offOperator)) // tsBuf.tsOffset
 	// tsBuf len@189 blocks@193 order@197: zero.
 	binary.BigEndian.PutUint32(b[201:], uint32(len(in.TagCols))) // numOfTags
@@ -652,13 +682,18 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 
 	binary.BigEndian.PutUint64(b[offTableId:], in.UID)
 	binary.BigEndian.PutUint32(b[offTableId+8:], uint32(in.TID))
-	// A windowed scan starts at the beginning of the table regardless of the
-	// WHERE range (captured ivg/q1: key stays INT64_MIN with a colCond).
+	// doSerializeTableInfo seeds the progress key with a double htobe64 of
+	// window.skey (tscServer.c:940), so the wire carries the raw window skey
+	// itself: INT64_MIN for an unbounded window, the WHERE bound otherwise
+	// (captured wts/01: key == window.skey == 53s).
 	tableKey := skey
-	if in.Window != nil {
-		tableKey = -1 << 63
-	}
 	be64(offTableId+12, tableKey) // subscription progress key: the scan start
+
+	if in.FillType != 0 {
+		for i, v := range in.FillVals {
+			be64(offFillVals+i*8, v)
+		}
+	}
 
 	for i, t := range in.TagCols {
 		o := offTagCols + i*legacyColumnInfoLen
@@ -691,8 +726,15 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 	}
 	binary.BigEndian.PutUint32(b[offOperator:], op)
+	next := offOperator + 4
+	if opFill {
+		// createExecOperatorPlan pushes OP_Fill right after the interval
+		// window operator (captured wts/08: [OP_TimeWindow, OP_Fill]).
+		binary.BigEndian.PutUint32(b[next:], legacyOpFill)
+		next += 4
+	}
 	if opOrder {
-		binary.BigEndian.PutUint32(b[offOperator+4:], legacyOpOrder) // OP_Order
+		binary.BigEndian.PutUint32(b[next:], legacyOpOrder) // OP_Order
 	}
 	// A window plan has no OP_Project, so OP_Limit lands in the second slot
 	// (captured sw/12: [OP_MultiTableTimeInterval, OP_Limit]).
@@ -1003,13 +1045,16 @@ func legacyColumnValues(blk []byte, col LegacyQueryCol, stride, ci, rows int, ou
 				v = x
 			}
 		case LegacyTypeFloat:
-			if bits := lo.Uint32(p); bits == 0x80000000 {
+			// isNull in ttype.h compares the exact TSDB_DATA_FLOAT_NULL /
+			// TSDB_DATA_DOUBLE_NULL bit patterns (taosdef.h:69-70); the
+			// query fill path writes those same sentinels into result cells.
+			if bits := lo.Uint32(p); bits == 0x7FF00000 || bits == 0x80000000 {
 				v = nil
 			} else {
 				v = math.Float32frombits(bits)
 			}
 		case LegacyTypeDouble:
-			if bits := lo.Uint64(p); bits == 0x8000000000000000 {
+			if bits := lo.Uint64(p); bits == 0x7FFFFF0000000000 || bits == 0x8000000000000000 {
 				v = nil
 			} else {
 				v = math.Float64frombits(bits)

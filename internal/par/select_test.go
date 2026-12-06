@@ -189,6 +189,36 @@ func TestParseSimpleSelectStateFuncs(t *testing.T) {
 	}
 }
 
+func TestParseSimpleSelectQuotedTsBounds(t *testing.T) {
+	got, err := ParseSimpleSelect("select count(*) from t where ts >= '2026-12-06 08:15:53.000' and ts < '2026-12-06 08:15:59'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.StartTextSet || got.StartText != "2026-12-06 08:15:53.000" || got.StartStrict {
+		t.Fatalf("start = %v/%q/%v", got.StartTextSet, got.StartText, got.StartStrict)
+	}
+	if !got.EndTextSet || got.EndText != "2026-12-06 08:15:59" || !got.EndStrict {
+		t.Fatalf("end = %v/%q/%v", got.EndTextSet, got.EndText, got.EndStrict)
+	}
+	if got.StartKey != nil || got.EndKey != nil {
+		t.Fatalf("quoted bounds must stay textual, got %v/%v", got.StartKey, got.EndKey)
+	}
+	for _, bad := range []string{
+		"select count(*) from t where ts = '2026-12-06 08:15:53.000'",
+		"select count(*) from t where ts > '2026-12-6 08:15:53.000'",
+		"select count(*) from t where ts >= '2026-12-06T08:15:53.000'",
+		"select count(*) from t where ts >= '2026-12-06 08:15:53.00'",
+		"select count(*) from t where ts >= 'x'",
+		"select count(*) from t where ts >= 100 and ts > '2026-12-06 08:15:53.000'",
+		"select count(*) from t where ts >= '2026-12-06 08:15:53.000' and ts >= 100",
+		"select count(*) from t where ts >= '2026-12-06 08:15:53.000' and ts >= '2026-12-06 08:15:54.000'",
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
 func TestParseSimpleSelectColConds(t *testing.T) {
 	got, err := ParseSimpleSelect("select ts, cur from t where cur > 2.5 and vol < 90")
 	if err != nil {
@@ -322,6 +352,48 @@ func TestParseSimpleSelectWindow(t *testing.T) {
 		"select count(*) from t interval(2s) interval(3s)",
 		"select count(*) from t interval(2s) sliding",
 		"select count(*) from t interval(2s) sliding(1s) extra",
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q parsed, want syntax error", bad)
+		}
+	}
+}
+
+func TestParseSimpleSelectFill(t *testing.T) {
+	for _, tc := range []struct {
+		sql, mode, value string
+	}{
+		{"select count(*) from t interval(2s) fill(null)", "null", ""},
+		{"select count(*) from t interval(2s) fill(value, 7)", "value", "7"},
+		{"select count(*) from t interval(2s) fill(prev)", "prev", ""},
+		{"select count(*) from t interval(2s) FILL(NEXT)", "next", ""},
+		{"select count(*) from t interval(2s) fill(none)", "none", ""},
+		{"select count(*) from t interval(2s) fill(linear)", "linear", ""},
+		// The td layer is the SESSION+fill subset gate; the clause itself
+		// parses after any window form.
+		{"select count(*) from t session(ts,2s) fill(null)", "null", ""},
+	} {
+		stmt, err := ParseSimpleSelect(tc.sql)
+		if err != nil {
+			t.Errorf("%q: %v", tc.sql, err)
+			continue
+		}
+		if !stmt.FillSet || stmt.FillMode != tc.mode || stmt.FillValue != tc.value {
+			t.Errorf("%q: fill=%v/%q/%q", tc.sql, stmt.FillSet, stmt.FillMode, stmt.FillValue)
+		}
+	}
+	for _, bad := range []string{
+		"select count(*) from t fill(null)",
+		"select count(*) from t interval(2s fill(null)",
+		"select count(*) from t interval(2s) fill",
+		"select count(*) from t interval(2s) fill()",
+		"select count(*) from t interval(2s) fill(bogus)",
+		"select count(*) from t interval(2s) fill(value)",
+		"select count(*) from t interval(2s) fill(value 7)",
+		"select count(*) from t interval(2s) fill(value, 1, 2)",
+		"select count(*) from t interval(2s) fill(value, 'a')",
+		"select count(*) from t interval(2s) fill(null",
+		"select count(*) from t interval(2s) fill(null) fill(prev)",
 	} {
 		if _, err := ParseSimpleSelect(bad); err == nil {
 			t.Errorf("%q parsed, want syntax error", bad)

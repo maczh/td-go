@@ -406,6 +406,97 @@ func legacyConvertTicks(v int64, from, to types.Precision) int64 {
 	}
 }
 
+// resolveStmtTsBounds turns the parser's quoted-datetime ts bounds into
+// precision ticks, mirroring the 2.6 client: strToTime parses the literal in
+// the client's local timezone at millisecond resolution, convertTimePrecision
+// rescales to the table unit, and strict >/< move the bound one table tick.
+func resolveStmtTsBounds(stmt *par.SelectStatement, precision types.Precision) error {
+	if stmt.StartTextSet {
+		t, err := legacyTsLiteralTicks(stmt.StartText, precision)
+		if err != nil {
+			return err
+		}
+		if stmt.StartStrict {
+			t++
+		}
+		stmt.StartKey = &t
+	}
+	if stmt.EndTextSet {
+		t, err := legacyTsLiteralTicks(stmt.EndText, precision)
+		if err != nil {
+			return err
+		}
+		if stmt.EndStrict {
+			t--
+		}
+		stmt.EndKey = &t
+	}
+	return nil
+}
+
+func legacyTsLiteralTicks(text string, precision types.Precision) (int64, error) {
+	t, err := time.ParseInLocation("2006-01-02 15:04:05.000", text, time.Local)
+	if err != nil {
+		if t, err = time.ParseInLocation("2006-01-02 15:04:05", text, time.Local); err != nil {
+			return 0, fmt.Errorf("td: bad quoted ts bound %q: %w", text, Err2xOutsideSubset)
+		}
+	}
+	return legacyConvertTicks(t.UnixMilli(), types.Milli, precision), nil
+}
+
+// legacyFillSlot converts one FILL entry to the int64 slot the 2.6 client
+// keeps in pQueryInfo->fillVal. NULL stores the setNullN width sentinel as
+// a little-endian write into the calloc'd slot (upper bytes stay zero);
+// VALUE reproduces tVariantDump: convertToInteger accepts only
+// (typeMin, typeMax] — the minimum collides with the null sentinel — and
+// truncates into the target width, while the float targets store IEEE bits.
+func legacyFillSlot(fillType int16, resultType int16, v int64) (int64, error) {
+	if fillType == 1 {
+		switch resultType {
+		case int16(proto.LegacyTypeTinyInt):
+			return 0x80, nil
+		case int16(proto.LegacyTypeSmallInt):
+			return 0x8000, nil
+		case int16(proto.LegacyTypeInt):
+			return 0x80000000, nil
+		case int16(proto.LegacyTypeBigInt), int16(proto.LegacyTypeTime):
+			return -1 << 63, nil
+		case int16(proto.LegacyTypeFloat):
+			return 0x7FF00000, nil
+		case int16(proto.LegacyTypeDouble):
+			return 0x7FFFFF0000000000, nil
+		}
+		return 0, fmt.Errorf("td: FILL over a %d-typed result column needs the vardata null form outside the native subset: %w", resultType, Err2xOutsideSubset)
+	}
+	switch resultType {
+	case int16(proto.LegacyTypeTinyInt):
+		if v <= math.MinInt8 || v > math.MaxInt8 {
+			return 0, fmt.Errorf("td: fill value overflows tinyint (illegal value or data overflow)")
+		}
+		return int64(uint8(int8(v))), nil
+	case int16(proto.LegacyTypeSmallInt):
+		if v <= math.MinInt16 || v > math.MaxInt16 {
+			return 0, fmt.Errorf("td: fill value overflows smallint (illegal value or data overflow)")
+		}
+		return int64(uint16(int16(v))), nil
+	case int16(proto.LegacyTypeInt):
+		if v <= math.MinInt32 || v > math.MaxInt32 {
+			return 0, fmt.Errorf("td: fill value overflows int (illegal value or data overflow)")
+		}
+		return int64(uint32(int32(v))), nil
+	case int16(proto.LegacyTypeBigInt), int16(proto.LegacyTypeTime):
+		if v == math.MinInt64 {
+			return 0, fmt.Errorf("td: fill value overflows bigint (illegal value or data overflow)")
+		}
+		return v, nil
+	case int16(proto.LegacyTypeFloat):
+		return int64(math.Float32bits(float32(v))), nil
+	case int16(proto.LegacyTypeDouble):
+		return int64(math.Float64bits(float64(v))), nil
+	}
+	return 0, fmt.Errorf("td: FILL over a %d-typed result column needs the vardata null form outside the native subset: %w", resultType, Err2xOutsideSubset)
+}
+
 // CreateTable issues CM_CREATE_TABLE for a normal table. 2.x CREATE TABLE SQL
 // has no parser in this driver yet, so schema-based creation is structured.
 func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.LegacyField) error {
@@ -440,6 +531,9 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		return nil, err
 	}
 	stable := meta.TableType == proto.LegacyTableSuper
+	if err := resolveStmtTsBounds(stmt, types.Precision(meta.Precision)); err != nil {
+		return nil, err
+	}
 	windowed := stmt.IntervalSet || stmt.SessionGap != ""
 	// The captured sw window goldens cover tbname only in the single
 	// first/last fan-out form (the CLI prints the winner's child table).
@@ -471,8 +565,11 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		if !stable && (stmt.OrderBy || stmt.LimitSet || stmt.OffsetSet) {
 			return nil, fmt.Errorf("td: a window query with ORDER BY/LIMIT has no captured 2.6 plan: %w", Err2xOutsideSubset)
 		}
-		if stmt.StartKey != nil || stmt.EndKey != nil {
-			return nil, fmt.Errorf("td: a window query with a ts condition has no captured 2.6 plan: %w", Err2xOutsideSubset)
+		if stable && (stmt.StartKey != nil || stmt.EndKey != nil) {
+			// The ts bounds collapse into the window skey/ekey that every
+			// fan-out leg also stamps as its STableIdInfo progress key; only
+			// the single-table legs are golden-captured.
+			return nil, fmt.Errorf("td: a super table window leg with a ts condition has no captured 2.6 fan-out plan: %w", Err2xOutsideSubset)
 		}
 		for _, a := range stmt.Aggs {
 			switch a.Func {
@@ -550,6 +647,31 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 				win.Sliding, win.SlidingUnit = sl, su
 			} else {
 				win.Sliding, win.SlidingUnit = iv, unit
+			}
+		}
+		if stmt.FillSet {
+			// validateFillNode + checkQueryRangeForFill: the captured wts
+			// goldens pin the single-table INTERVAL branch (the SESSION and
+			// fan-out plans never carry OP_Fill) and every FILL mode needs a
+			// bounded window, else the range/interval test trips the CLI
+			// "start(end) time of query range required or time range too
+			// large" invalid-operation error before the message is built.
+			if stable {
+				return nil, fmt.Errorf("td: a super table FILL fan-out plan has no captured 2.6 golden: %w", Err2xOutsideSubset)
+			}
+			if stmt.SessionGap != "" {
+				return nil, fmt.Errorf("td: the 2.6 SESSION window never adds the fill operator: %w", Err2xOutsideSubset)
+			}
+			switch stmt.FillMode {
+			case "none", "null", "value", "prev", "next":
+			default:
+				return nil, fmt.Errorf("td: fill mode %q has no captured 2.6 plan: %w", stmt.FillMode, Err2xOutsideSubset)
+			}
+			if stmt.StartKey == nil || stmt.EndKey == nil {
+				return nil, fmt.Errorf("td: start(end) time of query range required or time range too large")
+			}
+			if (*stmt.EndKey-*stmt.StartKey)/win.Interval >= 10000000 {
+				return nil, fmt.Errorf("td: start(end) time of query range required or time range too large")
 			}
 		}
 	}
@@ -715,11 +837,50 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 				rowScan = true
 			}
 		}
+		// validateFillNode fills the calloc'd numOfFields int64 array from
+		// index 1 (the window ts slot stays zero): NULL stores the width
+		// sentinel of setNullN for the result type, VALUE the tVariantDump
+		// conversion of the literal (width-truncated two's-complement
+		// integer or IEEE bits in the low bytes of the slot), PREV/NEXT
+		// leave the calloc zeros on the wire (captured wts/08..12).
+		var fillType int16
+		var fillVals []int64
+		if win != nil && stmt.FillSet && stmt.FillMode != "none" {
+			switch stmt.FillMode {
+			case "null":
+				fillType = 1
+			case "value":
+				fillType = 2
+			case "prev":
+				fillType = 4
+			case "next":
+				fillType = 5
+			}
+			fillVals = make([]int64, len(cols))
+			var v int64
+			if fillType == 2 {
+				p, perr := strconv.ParseInt(stmt.FillValue, 10, 64)
+				if perr != nil {
+					return nil, fmt.Errorf("td: illegal value or data overflow")
+				}
+				v = p
+			}
+			if fillType == 1 || fillType == 2 {
+				for i := 1; i < len(cols); i++ {
+					slot, ferr := legacyFillSlot(fillType, cols[i].Type, v)
+					if ferr != nil {
+						return nil, ferr
+					}
+					fillVals[i] = slot
+				}
+			}
+		}
 		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
 			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0 && !rowScan, RowScan: rowScan,
 			Skey: skey, Ekey: ekey, Order: order,
 			Limit: limitOf(stmt), Offset: stmt.Offset, TimeWindowInterpo: twInterpo, Window: win,
+			FillType: fillType, FillVals: fillVals,
 		})
 		if err != nil {
 			return nil, err
