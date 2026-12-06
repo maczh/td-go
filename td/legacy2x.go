@@ -1,0 +1,524 @@
+package td
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/maczh/td-go/v2/internal/par"
+	"github.com/maczh/td-go/v2/proto"
+	"github.com/maczh/td-go/v2/types"
+)
+
+// Config2x configures a TDengine 2.x native session. The 2.x server speaks a
+// different RPC and planner protocol than 3.x, so this route is a dedicated
+// client rather than a mode of Client.
+type Config2x struct {
+	// Addr is the taosd RPC address, "host:6030" (docker maps often differ).
+	Addr string
+	User string
+	// Password doubles as the RPC MD5 secret: TDengine 2.x digests the
+	// cleartext password into the SRpcHead auth field.
+	Password string
+	// DB is the initial database, like Config.DB.
+	DB  string
+	App string
+}
+
+// Client2x is one connected TDengine 2.6 native session: CONNECT at Open,
+// CM_HEARTBEAT for Ping, and the ported DDL/INSERT/SELECT message paths for
+// the rest. It is not safe for concurrent use; the 2.x RPC correlation is a
+// 16-bit transaction id on one socket, so one session serves one worker.
+type Client2x struct {
+	conn      *proto.LegacyConn
+	acctID    string
+	serverVer string
+	db        string
+}
+
+// legacyClientVersion is the build the 2.6 mnode accepts on the wire: the
+// CONNECT and query messages carry it verbatim.
+const legacyClientVersion = "2.6.0.12"
+
+// Err2xOutsideSubset reports SQL the native 2.x statement subset does not
+// cover; unlike a server error it will never succeed on retry.
+var Err2xOutsideSubset = errors.New("td: statement is outside the TDengine 2.x native subset")
+
+// Open2x dials, authenticates and (when cfg.DB is set) selects the database.
+func Open2x(ctx context.Context, cfg Config2x) (*Client2x, error) {
+	if cfg.User == "" {
+		cfg.User = "root"
+	}
+	app := cfg.App
+	if app == "" {
+		app = "td-go"
+	}
+	conn, err := proto.DialLegacyAuth(ctx, cfg.Addr, cfg.User, cfg.Password)
+	if err != nil {
+		return nil, err
+	}
+	rsp, err := conn.ConnectLegacy(ctx, proto.LegacyConnectReq{
+		ClientVersion: legacyClientVersion, MsgVersion: legacyClientVersion,
+		AppName: app, PID: int32(os.Getpid()),
+	})
+	if err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	c := &Client2x{conn: conn, acctID: rsp.AccountID, serverVer: rsp.ServerVersion, db: cfg.DB}
+	if cfg.DB != "" {
+		if err := c.Use(ctx, cfg.DB); err != nil {
+			return nil, errors.Join(err, conn.Close())
+		}
+	}
+	return c, nil
+}
+
+// Close shuts the TCP session. Idempotent.
+func (c *Client2x) Close() error {
+	if c == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+// AccountID is the account string the mnode returned at CONNECT; 2.x names on
+// the wire are "acctId.dbName.tblName".
+func (c *Client2x) AccountID() string { return c.acctID }
+
+// ServerVersion is the version string from the CONNECT response.
+func (c *Client2x) ServerVersion() string { return c.serverVer }
+
+// DB is the current database, as set by Config2x.DB or Use.
+func (c *Client2x) DB() string { return c.db }
+
+// Ping issues the CM_HEARTBEAT keep-alive: the call the C client's activity
+// timer repeats, and what keeps SHOW CONNECTIONS honest about this session.
+func (c *Client2x) Ping(ctx context.Context) error {
+	_, err := c.conn.Heartbeat(ctx)
+	return err
+}
+
+// Use switches the session database so unqualified names resolve against it.
+func (c *Client2x) Use(ctx context.Context, db string) error {
+	if err := c.conn.UseDB(ctx, c.qualifyDB(db)); err != nil {
+		return err
+	}
+	c.db = db
+	return nil
+}
+
+// qualifyDB turns "db" into the 2.x full name "acctId.db".
+func (c *Client2x) qualifyDB(db string) string {
+	if c.acctID == "" || strings.HasPrefix(db, c.acctID+".") {
+		return db
+	}
+	return c.acctID + "." + db
+}
+
+// qualifyTable turns "tbl" or "db.tbl" into "acctId.db.tbl", taking the
+// unqualified form from the session database.
+func (c *Client2x) qualifyTable(db, table string) (string, error) {
+	if table == "" {
+		return "", errors.New("td: empty table name")
+	}
+	if db == "" {
+		i := strings.IndexByte(table, '.')
+		if i < 0 {
+			if c.db == "" {
+				return "", errors.New("td: native SELECT needs a database: qualify the table, set Config2x.DB, or Use one")
+			}
+			db = c.db
+		} else {
+			db, table = table[:i], table[i+1:]
+		}
+	}
+	return c.acctID + "." + db + "." + table, nil
+}
+
+// Exec runs a statement in the 2.x native subset (CREATE/DROP DATABASE,
+// DROP TABLE, INSERT) and returns the affected row count.
+func (c *Client2x) Exec(ctx context.Context, sql string) (int64, error) {
+	switch {
+	case par.IsDatabaseStatement(sql):
+		stmt, err := par.ParseDatabaseStatement(sql)
+		if err != nil {
+			return 0, fmt.Errorf("td: 2.x DDL parse: %w", err)
+		}
+		switch stmt.Op {
+		case par.CreateDatabase:
+			if stmt.Vgroups > 0 {
+				return 0, fmt.Errorf("td: CREATE DATABASE VGROUPS: %w", Err2xOutsideSubset)
+			}
+			return 0, c.conn.CreateDB(ctx, proto.LegacyCreateDBReq{DB: c.qualifyDB(stmt.Name), IgnoreExists: stmt.IfNotExists})
+		case par.DropDatabase:
+			return 0, c.conn.DropDB(ctx, c.qualifyDB(stmt.Name), stmt.IfExists)
+		}
+		return 0, Err2xOutsideSubset
+
+	case par.IsDropTableStatement(sql):
+		stmt, err := par.ParseDropTable(sql)
+		if err != nil {
+			return 0, fmt.Errorf("td: 2.x DROP parse: %w", err)
+		}
+		for _, t := range stmt.Targets {
+			full, err := c.qualifyTable(t.Database, t.Table)
+			if err != nil {
+				return 0, err
+			}
+			if err := c.conn.DropTable(ctx, full, false, stmt.IfExists); err != nil {
+				return 0, err
+			}
+		}
+		return 0, nil
+
+	case par.IsInsertStatement(sql):
+		return c.execInsert(ctx, sql)
+	}
+	return 0, fmt.Errorf("td: 2.x native Exec: %w", Err2xOutsideSubset)
+}
+
+// execInsert turns an INSERT template into one CM_SUBMIT batch: schema from
+// CM_TABLE_META (auto-creating the child table through the stable when the
+// statement uses USING ... TAGS), rows via the ported SMemRow encoder.
+func (c *Client2x) execInsert(ctx context.Context, sql string) (int64, error) {
+	t, err := par.ParseInsert(sql)
+	if err != nil {
+		return 0, fmt.Errorf("td: 2.x INSERT parse: %w", err)
+	}
+	if t.TableIsParam {
+		return 0, Err2xOutsideSubset
+	}
+	for _, col := range t.Columns {
+		if strings.EqualFold(col, "tbname") {
+			return 0, fmt.Errorf("td: tbname pseudo-column: %w", Err2xOutsideSubset)
+		}
+	}
+	full, err := c.qualifyTable(t.Database, t.Table)
+	if err != nil {
+		return 0, err
+	}
+
+	var tagData []byte
+	if t.AutoCreate() {
+		sfull, err := c.qualifyTable(t.StableDatabase, t.Stable)
+		if err != nil {
+			return 0, err
+		}
+		smeta, err := c.conn.TableMeta(ctx, sfull, false, nil)
+		if err != nil {
+			return 0, err
+		}
+		vals, err := c.bindFields(smeta.Tags, t.TagNames, t.TagValues, smeta.Precision)
+		if err != nil {
+			return 0, err
+		}
+		kv, err := proto.EncodeLegacyKVRow(smeta.Tags, vals)
+		if err != nil {
+			return 0, err
+		}
+		tagData = proto.EncodeLegacyTagData(sfull, kv)
+	}
+
+	meta, err := c.conn.TableMeta(ctx, full, t.AutoCreate(), tagData)
+	if err != nil {
+		return 0, err
+	}
+
+	var rows [][]byte
+	for _, fields := range t.Rows {
+		vals, err := c.bindFields(meta.Columns, t.Columns, fields, meta.Precision)
+		if err != nil {
+			return 0, err
+		}
+		ts, ok := vals[0].(int64)
+		if !ok {
+			if vals[0] != nil {
+				return 0, fmt.Errorf("td: the timestamp column needs an integer or now")
+			}
+			ts = nowTicks(meta.Precision)
+		}
+		r, err := proto.EncodeLegacyMemRow(meta.Columns, meta.SVersion, ts, vals[1:])
+		if err != nil {
+			return 0, err
+		}
+		rows = append(rows, r)
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	if _, err := c.conn.Submit(ctx, meta.VGroupID, [][]byte{proto.EncodeLegacySubmitBlk(meta.Uid, meta.Tid, meta.SVersion, rows)}); err != nil {
+		return 0, err
+	}
+	return int64(len(rows)), nil
+}
+
+// bindFields converts par values into the Go values EncodeLegacyMemRow
+// expects: one entry per schema column, unwritten columns NULL, values placed
+// at their schema position whether the statement named columns or not.
+func (c *Client2x) bindFields(cols []proto.LegacyField, names []string, fields []par.Field, precision uint8) ([]any, error) {
+	if len(names) > 0 && len(names) != len(fields) {
+		return nil, fmt.Errorf("td: %d values for %d columns", len(fields), len(names))
+	}
+	if len(fields) > len(cols) {
+		return nil, fmt.Errorf("td: %d values for a %d column table", len(fields), len(cols))
+	}
+	vals := make([]any, len(cols))
+	for i, f := range fields {
+		col, pos := cols[i], i
+		if len(names) > 0 {
+			found := -1
+			for j, cd := range cols {
+				if strings.EqualFold(cd.Name, names[i]) {
+					col, found = cd, j
+					break
+				}
+			}
+			if found < 0 {
+				return nil, fmt.Errorf("td: value for unknown column %q: %w", names[i], Err2xOutsideSubset)
+			}
+			pos = found
+		}
+		v, err := legacyFieldValue(col, f, precision)
+		if err != nil {
+			return nil, err
+		}
+		vals[pos] = v
+	}
+	return vals, nil
+}
+
+func legacyFieldValue(col proto.LegacyField, f par.Field, precision uint8) (any, error) {
+	switch f.Kind {
+	case par.FieldNull:
+		return nil, nil
+	case par.FieldBool:
+		return f.Text == "true", nil
+	case par.FieldInt:
+		n, err := strconv.ParseInt(f.Text, 0, 64)
+		if err != nil {
+			return nil, fmt.Errorf("td: integer value %q: %w", f.Text, err)
+		}
+		return n, nil
+	case par.FieldFloat:
+		n, err := strconv.ParseFloat(f.Text, 64)
+		if err != nil {
+			return nil, fmt.Errorf("td: float value %q: %w", f.Text, err)
+		}
+		return n, nil
+	case par.FieldStr, par.FieldDur:
+		return f.Text, nil
+	case par.FieldNow, par.FieldToday:
+		if f.Offset != "" {
+			return nil, fmt.Errorf("td: now offset %q: %w", f.Offset, Err2xOutsideSubset)
+		}
+		if col.Type != proto.LegacyTypeTime {
+			return nil, fmt.Errorf("td: now is only valid for a timestamp column")
+		}
+		return nowTicks(precision), nil
+	case par.FieldParam:
+		return nil, Err2xOutsideSubset
+	}
+	return nil, Err2xOutsideSubset
+}
+
+func nowTicks(precision uint8) int64 {
+	switch precision {
+	case 1:
+		return time.Now().UnixMicro()
+	case 2:
+		return time.Now().UnixNano()
+	}
+	return time.Now().UnixMilli()
+}
+
+// CreateTable issues CM_CREATE_TABLE for a normal table. 2.x CREATE TABLE SQL
+// has no parser in this driver yet, so schema-based creation is structured.
+func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.LegacyField) error {
+	full, err := c.qualifyTable("", table)
+	if err != nil {
+		return err
+	}
+	return c.conn.CreateTable(ctx, full, cols, nil, false, "")
+}
+
+// Query runs a single-table SELECT from the 2.x native subset and streams the
+// projected rows; read to the end or Close.
+func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
+	stmt, err := par.ParseSimpleSelect(sql)
+	if err != nil {
+		return nil, fmt.Errorf("td: 2.x SELECT parse: %w", err)
+	}
+	full, err := c.qualifyTable(stmt.Database, stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	meta, err := c.conn.TableMeta(ctx, full, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	selected, err := select2xColumns(stmt, meta)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]proto.LegacyQueryCol, len(selected))
+	fields := make([]Field, len(selected))
+	for i, col := range selected {
+		cols[i] = proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes)}
+		fields[i] = Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)}
+	}
+	order := int16(1)
+	if stmt.OrderDesc {
+		order = 2
+	}
+	var skey, ekey int64
+	if stmt.StartKey != nil {
+		skey = *stmt.StartKey
+	}
+	if stmt.EndKey != nil {
+		ekey = *stmt.EndKey
+	}
+	body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
+		VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, SQL: sql,
+		Skey: skey, Ekey: ekey, Order: order,
+		Limit: limitOf(stmt),
+	})
+	if err != nil {
+		return nil, err
+	}
+	rsp, err := c.conn.QueryLegacy(ctx, body)
+	if err != nil {
+		return nil, err
+	}
+	return &Rows2x{
+		conn: c.conn, vgroup: meta.VGroupID, qhandle: rsp.QHandle, cols: cols,
+		fields: fields, precision: types.Precision(meta.Precision), row: -1,
+	}, nil
+}
+
+func limitOf(stmt *par.SelectStatement) int64 {
+	if stmt.LimitSet {
+		return stmt.Limit
+	}
+	return 0
+}
+
+// select2xColumns resolves the projection against the table schema. SELECT *
+// is the column list, matching what the 2.x C client builds for a child table.
+func select2xColumns(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]proto.LegacyField, error) {
+	if stmt.AllColumns {
+		return append([]proto.LegacyField(nil), meta.Columns...), nil
+	}
+	out := make([]proto.LegacyField, 0, len(stmt.Columns))
+	for _, name := range stmt.Columns {
+		found := false
+		for _, col := range meta.Columns {
+			if strings.EqualFold(col.Name, name) {
+				out = append(out, col)
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("td: column %q is not in the table schema: %w", name, Err2xOutsideSubset)
+		}
+	}
+	return out, nil
+}
+
+// legacyTypeOf maps a 2.x TAOS_FIELD type id onto types.Type; the two agree
+// on 1..10 (BOOL..NCHAR), and anything else reads as NULL.
+func legacyTypeOf(t uint8) types.Type {
+	if t >= 1 && t <= 10 {
+		return types.Type(t)
+	}
+	return types.Null
+}
+
+// Rows2x walks a 2.x projection result. Each Next pulls the buffered vnode
+// block, fetching the next one when it runs out; reading to the end (or
+// Close) leaves the server to destroy the query handle, which is what the 2.x
+// vnode does at completion.
+type Rows2x struct {
+	conn      *proto.LegacyConn
+	vgroup    int32
+	qhandle   uint64
+	cols      []proto.LegacyQueryCol
+	fields    []Field
+	precision types.Precision
+
+	buf    []proto.LegacyTableRow
+	row    int
+	done   bool
+	err    error
+	closed bool
+}
+
+// Fields are the projected columns, ts first.
+func (r *Rows2x) Fields() []Field { return r.fields }
+
+// Precision is the timestamp unit of the source table.
+func (r *Rows2x) Precision() types.Precision { return r.precision }
+
+// Next advances to the next row, fetching more blocks as needed.
+func (r *Rows2x) Next(ctx context.Context) bool {
+	if r.err != nil || r.closed {
+		return false
+	}
+	for {
+		if r.row+1 < len(r.buf) {
+			r.row++
+			return true
+		}
+		if r.done {
+			return false
+		}
+		rsp, err := r.conn.FetchLegacy(ctx, r.vgroup, r.qhandle, false)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		rows, _, err := proto.DecodeLegacyProjectionRows(rsp, r.cols)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		r.buf, r.row = rows, -1
+		if rsp.Completed != 0 {
+			r.done = true
+		}
+	}
+}
+
+// Values returns the current row: values follow Fields order, with NULL
+// columns as nil. The slice is the stored row; do not mutate it.
+func (r *Rows2x) Values() []any {
+	if r.row < 0 || r.row >= len(r.buf) {
+		return nil
+	}
+	return r.buf[r.row]
+}
+
+// Err is why iteration stopped: nil once the result ended on its own.
+func (r *Rows2x) Err() error {
+	if r.err != nil {
+		return r.err
+	}
+	if r.closed {
+		return ErrClosed
+	}
+	return nil
+}
+
+// Close ends iteration. A 2.x handle is freed by the server when the last
+// block is delivered, so this is local state only; it stays safe to call
+// twice.
+func (r *Rows2x) Close() error {
+	r.closed = true
+	r.buf = nil
+	r.done = true
+	return nil
+}
