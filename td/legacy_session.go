@@ -54,3 +54,11 @@ func (s *legacySession) fetch(ctx context.Context, vgroup int32, handle uint64, 
 	}
 	return s.conn.FetchLegacy(ctx, vgroup, handle, free)
 }
+
+// heartbeat issues the 2.x CM_HEARTBEAT keep-alive on the mnode session.
+func (s *legacySession) heartbeat(ctx context.Context) (proto.LegacyHeartbeatRsp, error) {
+	if s == nil || s.conn == nil {
+		return proto.LegacyHeartbeatRsp{}, fmt.Errorf("td: TDengine 2.x native session is closed")
+	}
+	return s.conn.Heartbeat(ctx)
+}

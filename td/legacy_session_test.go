@@ -20,6 +20,9 @@ func TestLegacySessionClosed(t *testing.T) {
 	if _, err := s.fetch(context.Background(), 0, 1, false); err == nil {
 		t.Fatal("fetch on nil legacy session succeeded")
 	}
+	if _, err := s.heartbeat(context.Background()); err == nil {
+		t.Fatal("heartbeat on nil legacy session succeeded")
+	}
 	if _, err := s.connect(context.Background(), proto.LegacyConnectReq{}); err == nil {
 		t.Fatal("connect on nil legacy session succeeded")
 	}
