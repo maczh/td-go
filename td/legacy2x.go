@@ -376,8 +376,14 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		return nil, err
 	}
 	stable := meta.TableType == proto.LegacyTableSuper
-	if stable && (stmt.OrderDesc || stmt.LimitSet) {
-		return nil, fmt.Errorf("td: super table ORDER BY/LIMIT needs the C client's global merge: %w", Err2xOutsideSubset)
+	if stable && len(stmt.Aggs) > 0 && (stmt.OrderBy || stmt.LimitSet) {
+		return nil, fmt.Errorf("td: super table aggregate ORDER BY/LIMIT has no captured 2.6 fan-out plan: %w", Err2xOutsideSubset)
+	}
+	if stable && len(stmt.Aggs) == 0 && stmt.LimitSet && !stmt.OrderBy {
+		return nil, fmt.Errorf("td: super table LIMIT without ORDER BY is applied by vgroups, not merged: %w", Err2xOutsideSubset)
+	}
+	if !stable && stmt.OffsetSet {
+		return nil, fmt.Errorf("td: single table OFFSET wire form is not captured against 2.6: %w", Err2xOutsideSubset)
 	}
 	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) {
 		return nil, fmt.Errorf("td: the 2.6 client rejects mixing selectivity functions with plain columns: %w", Err2xOutsideSubset)
@@ -437,6 +443,17 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		ekey = *stmt.EndKey
 	}
 	var subs []legacy2xSub
+	// tscCreateSTableSubquery rewrites the ordered fan-out window: every vnode
+	// gets limit+offset rows and no offset; the client skips offset globally.
+	var subLimit int64
+	if stable && len(stmt.Aggs) == 0 && stmt.OrderBy {
+		if withTbname {
+			return nil, fmt.Errorf("td: ordered fan-out with a tbname projection is not captured against 2.6: %w", Err2xOutsideSubset)
+		}
+		if stmt.LimitSet {
+			subLimit = stmt.Limit + stmt.Offset
+		}
+	}
 	if stable {
 		_, svs, err := c.conn.TablesMeta(ctx, []string{full})
 		if err != nil {
@@ -459,6 +476,7 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 				TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
 				Skey: skey, Ekey: ekey, Order: order,
+				OrderBy: len(stmt.Aggs) == 0 && stmt.OrderBy, Limit: subLimit,
 				IncludeTbname: withTbname, StableScan: true,
 			})
 			if err != nil {
@@ -578,6 +596,37 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 			conn: c.conn, cols: decodeCols, fields: fields,
 			precision: types.Precision(meta.Precision),
 			buf:       []proto.LegacyTableRow{merged}, row: -1, done: true, fetch: fetches,
+		}, nil
+	}
+	if stable && len(stmt.Aggs) == 0 && stmt.OrderBy {
+		// The ordered fan-out legs are individually sorted by the vnode's
+		// OP_Order; the client then consumes the vgroup streams with a
+		// multi-way merge, applying the SQL offset and limit after the merge.
+		tsIdx := -1
+		for i, col := range decodeCols {
+			if col.ColID == 0 && col.Type == int16(proto.LegacyTypeTime) {
+				tsIdx = i
+				break
+			}
+		}
+		if tsIdx < 0 {
+			return nil, fmt.Errorf("td: super table ORDER BY merge needs ts among the projected columns: %w", Err2xOutsideSubset)
+		}
+		legs := make([]legacy2xMergeLeg, len(subs))
+		for i, s := range subs {
+			legs[i] = legacy2xMergeLeg{vgroup: s.vgroup, qhandle: s.qhandle}
+		}
+		limit := int64(-1)
+		if stmt.LimitSet {
+			limit = stmt.Limit
+		}
+		return &Rows2x{
+			conn: c.conn, cols: decodeCols, fields: fields,
+			precision: types.Precision(meta.Precision), row: -1,
+			merge: &legacy2xMerge{
+				legs: legs, cols: decodeCols, tsIdx: tsIdx,
+				desc: stmt.OrderDesc, skip: stmt.Offset, limit: limit,
+			},
 		}, nil
 	}
 	return &Rows2x{
@@ -1325,6 +1374,9 @@ type Rows2x struct {
 	fields    []Field
 	precision types.Precision
 
+	// merge switches iteration to the ordered super-table multi-way merge.
+	merge *legacy2xMerge
+
 	buf    []proto.LegacyTableRow
 	row    int
 	done   bool
@@ -1349,6 +1401,9 @@ func (r *Rows2x) Precision() types.Precision { return r.precision }
 func (r *Rows2x) Next(ctx context.Context) bool {
 	if r.err != nil || r.closed {
 		return false
+	}
+	if r.merge != nil {
+		return r.nextMerged(ctx)
 	}
 	for {
 		if r.row+1 < len(r.buf) {
@@ -1382,6 +1437,96 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 			s.done = true
 		}
 	}
+}
+
+// legacy2xMergeLeg is one vgroup stream's merge cursor: the per-subquery
+// fetch is kept alive independently of the other legs.
+type legacy2xMergeLeg struct {
+	vgroup  int32
+	qhandle uint64
+	queue   []proto.LegacyTableRow
+	done    bool
+}
+
+// legacy2xMerge is the ordered super-table state: every vgroup leg is
+// individually sorted by its OP_Order plan, so the client pops the global
+// extreme head row per step, then applies the SQL offset and limit.
+type legacy2xMerge struct {
+	legs    []legacy2xMergeLeg
+	cols    []proto.LegacyQueryCol
+	tsIdx   int
+	desc    bool
+	skip    int64
+	limit   int64 // -1 for no SQL LIMIT
+	emitted int64
+}
+
+func (r *Rows2x) nextMerged(ctx context.Context) bool {
+	m := r.merge
+	if r.done {
+		return false
+	}
+	for {
+		for i := range m.legs {
+			l := &m.legs[i]
+			for !l.done && len(l.queue) == 0 {
+				rsp, err := r.conn.FetchLegacy(ctx, l.vgroup, l.qhandle, false)
+				if err != nil {
+					r.err = err
+					return false
+				}
+				r.fetch++
+				rows, _, err := proto.DecodeLegacyProjectionRows(rsp, m.cols)
+				if err != nil {
+					r.err = err
+					return false
+				}
+				l.queue = append(l.queue, rows...)
+				if rsp.Completed != 0 {
+					l.done = true
+				}
+			}
+		}
+		best := -1
+		for i := range m.legs {
+			if len(m.legs[i].queue) == 0 {
+				continue
+			}
+			if best < 0 {
+				best = i
+				continue
+			}
+			a, b := m.legs[best].queue[0], m.legs[i].queue[0]
+			ta, tb := mergeTs(a[m.tsIdx]), mergeTs(b[m.tsIdx])
+			if (m.desc && tb > ta) || (!m.desc && tb < ta) {
+				best = i
+			}
+		}
+		if best < 0 {
+			r.done = true
+			return false
+		}
+		row := m.legs[best].queue[0]
+		m.legs[best].queue = m.legs[best].queue[1:]
+		if m.skip > 0 {
+			m.skip--
+			continue
+		}
+		if m.limit >= 0 && m.emitted >= m.limit {
+			r.done = true
+			return false
+		}
+		m.emitted++
+		r.buf, r.row = []proto.LegacyTableRow{row}, 0
+		return true
+	}
+}
+
+func mergeTs(v any) int64 {
+	if ts, ok := v.(int64); ok {
+		return ts
+	}
+	return 0
 }
 
 // Values returns the current row: values follow Fields order, with NULL

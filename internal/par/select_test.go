@@ -129,3 +129,42 @@ func TestParseSimpleSelectTopBot(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSimpleSelectOrderLimitOffset(t *testing.T) {
+	for _, tc := range []struct {
+		sql                   string
+		orderBy, desc, limSet bool
+		limit, offset         int64
+	}{
+		{"select ts from m6 order by ts", true, false, false, 0, 0},
+		{"select ts from m6 order by ts asc limit 2", true, false, true, 2, 0},
+		{"select ts from m6 order by ts desc limit 2", true, true, true, 2, 0},
+		{"select ts from m6 order by ts desc limit 2 offset 3", true, true, true, 2, 3},
+		{"select ts from m6 order by ts desc limit 3, 2", true, true, true, 2, 3},
+		{"select ts from m6 limit 5", false, false, true, 5, 0},
+	} {
+		stmt, err := ParseSimpleSelect(tc.sql)
+		if err != nil {
+			t.Errorf("%q: %v", tc.sql, err)
+			continue
+		}
+		if stmt.OrderBy != tc.orderBy || stmt.OrderDesc != tc.desc ||
+			stmt.LimitSet != tc.limSet || stmt.Limit != tc.limit || stmt.Offset != tc.offset ||
+			stmt.OffsetSet != (tc.offset > 0) {
+			t.Errorf("%q: OrderBy=%v desc=%v limit(%v)=%d offset=%d", tc.sql,
+				stmt.OrderBy, stmt.OrderDesc, stmt.LimitSet, stmt.Limit, stmt.Offset)
+		}
+	}
+	for _, bad := range []string{
+		"select ts from m6 order by ts limit",
+		"select ts from m6 order by ts limit 2 offset",
+		"select ts from m6 order by ts limit 2 offset x",
+		"select ts from m6 order by ts limit 2 offset -1",
+		"select ts from m6 order by ts limit 2, ",
+		"select ts from m6 order by ts limit 2, 3, 4",
+	} {
+		if _, err := ParseSimpleSelect(bad); err == nil {
+			t.Errorf("%q parsed, want syntax error", bad)
+		}
+	}
+}

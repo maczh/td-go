@@ -33,6 +33,12 @@ type LegacyQueryInput struct {
 	// Limit/Offset are the SQL semantics: 0 means "no limit" (wire -1).
 	Limit  int64
 	Offset int64
+	// OrderBy marks an explicit ORDER BY ts clause: the super-table fan-out
+	// plan inserts OP_Order between the projection and the limit operator so
+	// each vnode pre-sorts its partial stream for the client merge. Single
+	// table plans never carry it (captured child DESC+LIMIT has [OP_Project,
+	// OP_Limit] only).
+	OrderBy bool
 	// IncludeTbname adds the tbname pseudo-column as the first output
 	// expression (super-table scan): one SQueryTableMsg per vgroup carries it
 	// and the vnode materializes the column in the fetch payload.
@@ -101,6 +107,10 @@ const (
 	legacyQueryVer           = "2.6.0.12"
 	legacyQueryTypeTablePrj  = 0x08 | 0x40        // TSDB_QUERY_TYPE_TABLE_QUERY|PROJECTION_QUERY
 	legacyQueryTypeStablePrj = 0x02 | 0x10 | 0x40 // SUBQUERY|STABLE_QUERY|PROJECTION_QUERY (fan-out per vgroup)
+	// An ordered super-table projection fans out through
+	// tscCreateSTableSubquery, which also tags the message
+	// TSDB_QUERY_TYPE_STABLE_SUBQUERY (0x04).
+	legacyQueryTypeStableSub = 0x04
 	// Selectivity-function plans drop PROJECTION_QUERY; the fan-out form adds
 	// STABLE_SUBQUERY (the mnode merges the per-vgroup partial results).
 	legacyQueryTypeTableAgg  = 0x08
@@ -135,6 +145,7 @@ const (
 	legacyOpMultiTableAgg     = 14 // OP_MultiTableAggregate, stable fan-out in the trailing operator array
 	legacyOpDataBlocksOptScan = 2  // OP_DataBlocksOptScan, the tableScanOperator when the scan is reversed
 	legacyOpLimit             = 9  // OP_Limit, required for the server to honor limit/offset
+	legacyOpOrder             = 25 // OP_Order, the fan-out per-vnode presort for the client merge
 	// legacyDataSetFlag is 2.x's DATA_SET_FLAG (sizeof ','): the vnode writes
 	// it beside an aggregate partial result to mark the value as set
 	// (non-NULL). Observed live in the stable fan-out interResult regions of
@@ -209,11 +220,16 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if in.Offset > 0 && in.Limit <= 0 {
 		return nil, fmt.Errorf("proto: legacy query offset requires a limit")
 	}
-	// createExecOperatorPlan for a plain projection: OP_Project, plus OP_Limit
-	// when a limit/offset is set.
+	// createExecOperatorPlan for a plain projection: OP_Project, plus OP_Order
+	// for an ordered super-table fan-out and OP_Limit when a limit/offset is
+	// set (captured stable ORDER BY ts [LIMIT] plans carry [7, 25, 9]).
 	numOps := 1
+	opOrder := in.OrderBy && in.StableScan && !in.Aggregate
+	if opOrder {
+		numOps++
+	}
 	if in.Limit > 0 || in.Offset > 0 {
-		numOps = 2
+		numOps++
 	}
 	// section starts follow the client build cursor: tableCols, colCond,
 	// numOfOutput SSqlExpr blocks, one STableIdInfo, the tagCols section and
@@ -300,6 +316,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		if in.StableScan {
 			qType = legacyQueryTypeStableAgg
 		}
+	}
+	if opOrder {
+		qType |= legacyQueryTypeStableSub // tscCreateSTableSubquery's type mark
 	}
 	binary.BigEndian.PutUint32(b[165:], qType)
 	binary.BigEndian.PutUint16(b[169:], uint16(len(exprs))) // numOfOutput
@@ -421,8 +440,11 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 	}
 	binary.BigEndian.PutUint32(b[offOperator:], op)
-	if numOps == 2 {
-		binary.BigEndian.PutUint32(b[offOperator+4:], legacyOpLimit) // OP_Limit
+	if opOrder {
+		binary.BigEndian.PutUint32(b[offOperator+4:], legacyOpOrder) // OP_Order
+	}
+	if in.Limit > 0 || in.Offset > 0 {
+		binary.BigEndian.PutUint32(b[offOperator+4*numOps-4:], legacyOpLimit) // OP_Limit
 	}
 
 	copy(b[offSQL:], in.SQL)

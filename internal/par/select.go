@@ -20,8 +20,11 @@ type SelectStatement struct {
 	EndKey     *int64
 	ColConds   []ColCond
 	OrderDesc  bool
+	OrderBy    bool // any ORDER BY ts clause, ASC or DESC
 	Limit      int64
 	LimitSet   bool
+	Offset     int64
+	OffsetSet  bool
 
 	startSet, endSet bool
 }
@@ -170,6 +173,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 		}
 	}
 	if s.tok == tokOrder {
+		stmt.OrderBy = true
 		s.next()
 		if s.tok != tokBy {
 			return nil, s.err("expected BY")
@@ -199,6 +203,35 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 		stmt.Limit = n
 		stmt.LimitSet = true
 		s.next()
+		// The 2.6 grammar takes both `LIMIT <off>, <cnt>` and
+		// `LIMIT <cnt> OFFSET <off>` for the same window.
+		if s.tok == tokNkComma {
+			stmt.Offset = n
+			s.next()
+			if s.tok != tokNkInteger {
+				return nil, s.err("expected LIMIT count integer after the offset")
+			}
+			m, cerr := strconv.ParseInt(s.word(), 10, 64)
+			if cerr != nil || m < 0 {
+				return nil, s.err("expected LIMIT count integer")
+			}
+			stmt.Limit = m
+			s.next()
+		} else if s.tok == tokOffset {
+			s.next()
+			if s.tok != tokNkInteger {
+				return nil, s.err("expected OFFSET integer")
+			}
+			m, cerr := strconv.ParseInt(s.word(), 10, 64)
+			if cerr != nil || m < 0 {
+				return nil, s.err("expected OFFSET integer")
+			}
+			stmt.Offset = m
+			s.next()
+		}
+		if stmt.Offset > 0 {
+			stmt.OffsetSet = true
+		}
 	}
 	if s.tok == tokNkSemi {
 		s.next()

@@ -41,10 +41,23 @@
   fan-out partial 的 BINARY 单元为裸结构体字节（非 VARSTR），解码需 Raw 标记；
   服务端取证：min/max/top/bottom 仅数值列（min(note) 报 unsupported column types）、选择律函数
   不可作用于 tag（functions applied to tags are not allowed）、top/bottom 与其他选择律函数
-  混选报 functions or others can not be mixed up、k 取值范围 [1,100]（msg12）
+  混选报 functions or others can not be mixed up、k 取值范围 [1,100]（msg12）；
+  超级表 ORDER BY/LIMIT fan-out 取证要点（4 组金样：ASC+LIMIT、DESC+LIMIT、DESC+LIMIT+OFFSET、
+  ASC 无 LIMIT）：queryType@165 追加 0x04 TSDB_QUERY_TYPE_STABLE_SUBQUERY（taosdef.h:391，
+  tscCreateSTableSubquery@tscSubquery.c:3436 对超级表有序计划置位，0x52→0x56）、算子数组在
+  OP_Project(7) 后插 OP_Order=25（qExecutor.h:343-369；仅超级表非聚合有序计划出现，子表
+  DESC+LIMIT 金样算子链仍为 [7,9] 恒不含 OP_Order）、limit@149 重写为 SQL limit+offset 且
+  offset@157 恒 0（全局 OFFSET 由客户端合并后应用，tscSubquery.c:3426-3441）、无 LIMIT 形态
+  limit 写 -1 且不追加 OP_Limit、DESC 复用既有 @35/@43 窗口交换与续扫键
 - `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
   `scripts/td260api/` 实服验收；超级表投影 fan-out（逐 vgroup 一份 SQueryTableMsg + 顺序
-  FETCH）以 `scripts/td260fan/` 在 3-vgroup 库 `tdgo_fan6` 上端到端验证；列条件
+  FETCH）以 `scripts/td260fan/` 在 3-vgroup 库 `tdgo_fan6` 上端到端验证；超级表
+  `ORDER BY ts [ASC|DESC]`（+`LIMIT`/`OFFSET`）的跨 vgroup 全局归并以 Rows2x 合并模式为每
+  leg 维护 FETCH 队列、按投影 ts 列取全局头的 k 路归并（同值先到先得 leg）、合并后再应用全局
+  OFFSET/LIMIT，以 `scripts/td260fan/` 5 组有序查询（ASC+LIMIT、DESC+LIMIT、
+  DESC+LIMIT+OFFSET、无 LIMIT 全 9 行、时间窗+DESC+LIMIT）对 CLI 基线逐行验证，而超级表
+  LIMIT 无 ORDER BY、tbname+ORDER BY、排序列不在投影、子表 OFFSET（wire 形态未取证金样）
+  均按越界拒绝；列条件
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
   纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last/last_row
@@ -65,7 +78,8 @@
 
 **TDengine 2.6 可经由本驱动 2.x native 栈（`td.Client2x`）或 REST 通道连接**：native 路径
 按 SRpcHead + MD5 摘要直连 taosd:6030，实测覆盖 CONNECT、心跳保活、库表 DDL、INSERT（含
-`USING ... TAGS` 自动建子表）与单表投影 SELECT（时间窗、ORDER BY ts、LIMIT/OFFSET）；
+`USING ... TAGS` 自动建子表）、单表投影 SELECT（时间窗、ORDER BY ts、LIMIT）与超级表投影
+fan-out 的跨 vgroup `ORDER BY`/`LIMIT`/`OFFSET` 全局归并；
 2.6 的 taosadapter 仅有 2.x 自有 WS 桩（握手可过、查询不响应），3.x 帧也不被 2.6 taosd 接受。
 
 ## 部署
@@ -155,7 +169,9 @@ docker run -d --name td-go-td260 --hostname td260 \
   `go run ./scripts/td260query/ -table tdgo_ins.t1 -cols 0,2 [-desc] [-limit N] [-offset N]`
   （QUERY/FETCH 投影与空值/BINARY）→ `go run ./scripts/td260hb/`（心跳保活）→
   `go run ./scripts/td260api/ -bulk`（公开 API 全步骤，含 `USING ... TAGS` 与
-  10000 行跨 4 个结果块的 FETCH 流式读回）→ `go run ./scripts/td260meta/`（子表 TABLE_META 线格式）
+  10000 行跨 4 个结果块的 FETCH 流式读回）→ `go run ./scripts/td260meta/`（子表 TABLE_META 线格式）→
+  `go run ./scripts/td260fan/`（超级表 fan-out 投影与跨 vgroup ORDER BY/LIMIT/OFFSET 全局
+  归并：5 组有序查询对 CLI 基线逐行 + 4 组无金样形态越界拒绝）
 - 驱动侧 WS 尝试：`go run ./scripts/td260probe/`（3.x 默认路径 `/ws` 直接 404；
   `/rest/ws` 桩握手行为见上方连接矩阵，由 `td260protocols` 覆盖）
 - 容器清理：`docker rm -f td-go-td260`
