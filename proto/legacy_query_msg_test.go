@@ -2,6 +2,8 @@ package proto
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
 	"os"
 	"testing"
 )
@@ -191,5 +193,54 @@ func TestEncodeLegacyQueryStableGolden(t *testing.T) {
 			}
 		}
 		t.Fatalf("length mismatch: got %d want %d", len(got), len(golden))
+	}
+}
+
+// TestDecodeLegacyAggPartialRawCells covers the Raw flag: the 2.6 vnode
+// writes the super-table fan-out partials of avg/min/max/firstDst/lastDst as
+// raw structs into the BINARY slot (no VARSTR header). The payloads below are
+// the exact fetch bodies captured from the docker 2.6.0.12 for
+// select avg(cur), min(vol), max(vol), first(vol) from m6 (one vgroup).
+func TestDecodeLegacyAggPartialRawCells(t *testing.T) {
+	avg := []byte{0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x26, 0x40,
+		0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00} // + BE table count 0
+	rsp := LegacyRetrieveRsp{Rows: 1, Data: avg}
+	rows, _, err := DecodeLegacyProjectionRows(rsp, []LegacyQueryCol{
+		{ColID: 1, Type: 8, Bytes: 16, Agg: true, Fn: LegacyFuncAvg, ColType: 6, ColBytes: 4, Raw: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, ok := rows[0][0].([]byte)
+	if !ok || len(b) != 16 {
+		t.Fatalf("avg partial = %T %v", rows[0][0], rows[0][0])
+	}
+	if lo := binary.LittleEndian; math.Float64frombits(lo.Uint64(b)) <= 10.9 || lo.Uint64(b[8:]) != 4 {
+		t.Fatalf("avg partial = % x", b)
+	}
+	// Without Raw the same cell is VARSTR-decoded (length prefix 0x0000 ->
+	// empty string), which is what previously broke the fan-out merge.
+	rows, _, err = DecodeLegacyProjectionRows(rsp, []LegacyQueryCol{
+		{ColID: 1, Type: 8, Bytes: 16, Agg: true, Fn: LegacyFuncAvg, ColType: 6, ColBytes: 4},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := rows[0][0].(string); !ok || s != "" {
+		t.Fatalf("non-raw avg partial = %T %v", rows[0][0], rows[0][0])
+	}
+	mm := []byte{0x0a, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00,
+		0x28, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00}
+	rows, _, err = DecodeLegacyProjectionRows(LegacyRetrieveRsp{Rows: 1, Data: mm}, []LegacyQueryCol{
+		{ColID: 2, Type: 8, Bytes: 8, Agg: true, Fn: LegacyFuncMin, ColType: 4, ColBytes: 4, Raw: true},
+		{ColID: 2, Type: 8, Bytes: 8, Agg: true, Fn: LegacyFuncMax, ColType: 4, ColBytes: 4, Raw: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lo := binary.LittleEndian; lo.Uint32(rows[0][0].([]byte)) != 10 || lo.Uint32(rows[0][1].([]byte)) != 40 {
+		t.Fatalf("min/max partials = % x / % x", rows[0][0], rows[0][1])
 	}
 }

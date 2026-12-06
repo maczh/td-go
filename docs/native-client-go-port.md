@@ -43,7 +43,7 @@ response types before handing data to a decoder.
 | CONNECT(43/44) | `proto/legacy_connect.go` | 实服 acctID/版本正确返回 |
 | CREATE/DROP/USE DB、CREATE/DROP/ALTER TABLE、TABLE_META、SHOW/RETRIEVE | `proto/legacy_ddl.go`、`legacy_show.go` | `scripts/td260ddl/` 全步骤 |
 | SUBMIT(1) SMemRow/块编码（含 NULL、BINARY、自动建子表 KV/TagData） | `proto/legacy_submit.go` | `scripts/td260insert/` 写后读回一致 |
-| QUERY(3/4) SQueryTableMsg 规划器（含 colCond/tagCond 表达式树 blob：EXPR/COL/VALUE 节点、native-LE、tableCols 追加过滤列、numOfTags 段 + TSDB_FUNC_TAGPRJ 投影、count/sum 选择律函数 plan：simpleAgg@30、interBytes@672、OP_Aggregate/OP_MultiTableAggregate、NCHAR tagCond 字面量 UCS-4） | `proto/legacy_query_msg.go`、`legacy_expr.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B；5 组 colCond 报文金样：int/float/AND/BINARY/超级表 AND fan-out；5 组 tag 报文金样：子表 tag 投影/超级表 tbname+tag fan-out/tagCond ASCII/tagCond 中文/colCond+tagCond 混链；4 组聚合报文金样：子表 count/超级表 count fan-out/sum+count（派生 tableCols=[ts,cur]）/count+colCond；2 组 NCHAR tag 金样：tagCond='北京'/tag 前置投影） |
+| QUERY(3/4) SQueryTableMsg 规划器（含 colCond/tagCond 表达式树 blob：EXPR/COL/VALUE 节点、native-LE、tableCols 追加过滤列、numOfTags 段 + TSDB_FUNC_TAGPRJ 投影、count/sum/avg/min/max/first/last 选择律函数 plan：simpleAgg@30、interBytes@672、OP_Aggregate/OP_MultiTableAggregate、超级表 FIRST→FIRST_DST(25)/LAST→LAST_DST(26) 转换、last 的 DESC tVariant 参数、needReverseScan@33↔OP_DataBlocksOptScan、NCHAR tagCond 字面量 UCS-4） | `proto/legacy_query_msg.go`、`legacy_expr.go` | 对 tcpdump 金样**字节级一致**（ASC 投影 2609B、DESC+LIMIT 1878B、超级表 fan-out 含 tbname 伪列 2597B；5 组 colCond 报文金样：int/float/AND/BINARY/超级表 AND fan-out；5 组 tag 报文金样：子表 tag 投影/超级表 tbname+tag fan-out/tagCond ASCII/tagCond 中文/colCond+tagCond 混链；14 组聚合报文金样：子表 count/超级表 count fan-out/sum+count（派生 tableCols=[ts,cur]）/count+colCond；avg 子表 DOUBLE8 与 fan-out SAvgInfo BINARY16；min/max 子表原类型与 fan-out value+DATA_SET_FLAG(sizeof(',')==4)；first/last 子表 value+SFirstLastInfo 与 fan-out FIRST_DST/LAST_DST(BINARY, bytes+16)；last 单独 DESC 参数、first+last 混选、avg+min+max 混选；2 组 NCHAR tag 金样：tagCond='北京'/tag 前置投影） |
 | TABLES_META(87/88) 批量元数据 + 超级表 vgroup 清单（LZ4 one-stage 压缩响应、native-LE contLen/rawLen） | `proto/legacy_multimeta.go` | 金样解码字节闭合（fan6：vgroups 6/7/8 @ td260c1:6030），实服 `scripts/td260fan/` 端到端通过 |
 | FETCH(5/6) SRetrieveTableRsp 结果块（LE 列存、VARSTR/NChar、NULL 哨兵、STableIdInfo 续扫键） | `proto/legacy_query.go`、`legacy_query_msg.go` | 实服多块、空值、BINARY、边界窗全部读回正确 |
 | HEARTBEAT(103/104) | `proto/legacy_heartbeat.go` | 会话保活、HB 后继续出数 |
@@ -69,20 +69,28 @@ numOfTags 段；`WHERE tag <op> 字面量` 单独链式序列化进 tagCond blob
 算子段前，tsBuf.tsOffset 随之推移）；tag 仅出现在条件中不置 hasTagResults，投影 tag
 （或 tbname）才置位——均由金样固化；子表查询同样携带 tagCols 段；NCHAR tag 投影按 schema
 全字节宽（nchar(n)→4n+2）进表达式段，NCHAR tagCond 字面量为 UCS-4 小端码点 +
-i32 字节长，均经金样固化）、**count/sum 聚合**（选择律函数 plan：queryType 去掉
+i32 字节长，均经金样固化）、**count/sum/avg/min/max/first/last 聚合**（选择律函数 plan：queryType 去掉
 PROJECTION 位（子表 0x08 / fan-out 0x16）、simpleAgg@30 置位、算子数组写
-OP_Aggregate（子表）或 OP_MultiTableAggregate（fan-out）、interBytes=count→8/
-sum→sizeof(SSumInfo)=16、tableCols 按 C `tscInsertPrimaryTsSourceColumn` 恒含 ts；
-count 结果 BIGINT、sum 有符号整型→BIGINT / 浮点→DOUBLE；超级表 fan-out 各 vgroup 的
-单行 partial 由客户端按可加性合并——2.6 语义下 colCond 滤空时 count 直接返回 0 行；
-聚合与普通列混选、聚合 + tagCond、count/sum 之外的函数与 C client 行为不一致时按
-`Err2xOutsideSubset` 拒绝）。avg/first/last/min/max 等两阶段归并聚合、
+OP_Aggregate（子表）或 OP_MultiTableAggregate（fan-out）、needReverseScan@33（last/
+FIRST 与 ORDER 组合按 C `tscNeedReverseScan`）置位时 tableScanOperator 改
+OP_DataBlocksOptScan(2)、interBytes@672=count→8/sum,avg→16/min,max→bytes+4/
+first,last→bytes+16、tableCols 按 C `tscInsertPrimaryTsSourceColumn` 恒含 ts；
+last/lastDst 序列化 tVariant 参数 DESC(2)@numOfParams=1；count 结果 BIGINT、sum
+有符号整型→BIGINT / 浮点→DOUBLE、avg 子表 DOUBLE；超级表 fan-out 下 avg→BINARY16
+(SAvgInfo)、min/max→BINARY(bytes+4)、FIRST/LAST 转 FIRST_DST(25)/LAST_DST(26)→
+BINARY(bytes+16)，各 vgroup 的单行 partial 由客户端按可加性/SAvgInfo/值+DATA_SET_
+FLAG 逗号哨兵/SFirstLastInfo 时间戳极值合并（BINARY partial 单元为裸结构体字节，
+解码走 LegacyQueryCol.Raw 而非 VARSTR）——2.6 语义下 colCond 滤空时 count 直接返回
+0 行；min/max 仅数值列（非数值按 C client 拒绝），聚合与普通列混选、聚合 + tagCond
+与 C client 行为不一致时按 `Err2xOutsideSubset` 拒绝）。
 `INTERVAL/SESSION/STATE_WINDOW`、FETCH 的 LZ4 压缩载荷与服务端 `free` 提前释放尚未移植。
 实服验收 `scripts/td260col/`：9 组 colCond 查询与 taos CLI 基线逐行一致（含 fan-out 6 行 3 fetch）；
 `scripts/td260tag/`：5 组 tag 投影/过滤查询（子表 tag 投影、tbname+tag fan-out 9 行 3 fetch、
 tagCond fan-out、colCond+tagCond 混链、子表 tag 条件）与 CLI 基线逐行一致；
-`scripts/td260agg/`：6 组 count/sum/NCHAR tag 查询（含超级表 count fan-out 合并=9、
-sum+count 混合结果类型、count 空过滤 0 行、'北京' tagCond 往返）与 CLI 基线逐格一致。
+`scripts/td260agg/`：15 组聚合与 NCHAR tag 查询（超级表 count fan-out 合并=9、
+sum+count 混合、count 空过滤 0 行、avg 子表=1.100000024 与 fan-out=5.499999960、
+min/max 子表与 fan-out(10/90)、first/last 子表与 fan-out(10/90, note=ab)、
+avg+min+max 混选、'北京' tagCond 往返）与 CLI 基线逐格一致，另断言 4 组越界形态被拒。
 注意 2.6 的 tableType 枚举为 super=0/child=1/normal=2（taosdef.h），与 3.x 不同。
 ## 目标与约束
 
@@ -159,7 +167,7 @@ Client.Query / Exec
   3.3 旧版 scan `ColumnNode` 的 `dataBlockId/slotId` 与 legacy target 编码均按
   `addDataBlockSlots` 对齐。3.3.6.0 与 3.4.4.2 各插入 10,000 行并逐行读回
   `SELECT ts, sample`，跨 4096 行 fetch 批次验证通过；timestamp 范围条件已映射到 `TableScanAttrs`，ORDER BY ts 映射到 C planner 的 `scanSeq`，LIMIT 在 Rows 层截断并及时释放任务，两版实服均通过。该范围只覆盖当前 parser 支持的单表直接列扫描/投影、时间范围、排序和 LIMIT；
-  LIMIT、表达式、聚合、超级表跨 vgroup 合并等仍未实现或未验收。全量 SQL 与时序查询范围仍需
+  LIMIT、表达式、超级表跨 vgroup 全局归并等仍未实现或未验收。全量 SQL 与时序查询范围仍需
   按阶段移植，不能据此称为完整 native SQL client。
 
 ## TMQ 元数据 JSON 渲染（已移植）
@@ -202,7 +210,7 @@ scope 的一致性，`TestEncodeDropTableTail` 同时验证 3.3 形态在 `wire`
 2. **原生 DDL（部分完成）**：继续覆盖普通表/超表及子表创建、ALTER 等常见语句；通过两代实机执行。
 3. **native SELECT 首条闭环（部分完成）**：3.3.6.0 与 3.4.4.2 native-only 单表直接列扫描与投影
    已端到端读回正确值；再补时间范围过滤、排序和 LIMIT，并对照 C planner golden 固化节点编码。
-4. **时序查询扩展（部分完成）**：count/sum（含超级表 fan-out 客户端合并）与 NCHAR tag 已交付；剩余 avg/first/last/min/max 等两阶段归并聚合、GROUP/PARTITION、INTERVAL/SESSION/EVENT WINDOW、fill、错误重试和拓扑刷新逐类对照原生 C client。
+4. **时序查询扩展（部分完成）**：count/sum/avg/min/max/first/last（含超级表 fan-out SAvgInfo/DATA_SET_FLAG/SFirstLastInfo 两阶段客户端合并）与 NCHAR tag 已交付；剩余 last_row/top/bottom/stddev/percentile 等两阶段归并聚合、GROUP/PARTITION、INTERVAL/SESSION/EVENT WINDOW、fill、错误重试和拓扑刷新逐类对照原生 C client。
 5. **兼容与发布**：同一 SQL 用纯 Go 与官方 native client 在两代服务端交叉读写；`CGO_ENABLED=0` 依赖检查通过；文档准确标明 SQL 能力覆盖面。
 
 每一阶段保持 `CGO_ENABLED=0`，并且不依赖 adapter。当前普通 INSERT 的首条闭环是增量进展，

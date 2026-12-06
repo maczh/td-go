@@ -81,6 +81,11 @@ type LegacyQueryCol struct {
 	Fn       int16
 	ColType  int16
 	ColBytes int32
+	// Raw makes a Binary/NChar fetch cell decode to the stride bytes verbatim
+	// instead of a VARSTR string: the super-table fan-out partials of
+	// avg/min/max/first/last carry SAvgInfo, value+DATA_SET_FLAG and
+	// value+SFirstLastInfo structs written directly into the cell.
+	Raw bool
 }
 
 const (
@@ -97,14 +102,28 @@ const (
 	// STABLE_SUBQUERY (the mnode merges the per-vgroup partial results).
 	legacyQueryTypeTableAgg  = 0x08
 	legacyQueryTypeStableAgg = 0x02 | 0x04 | 0x10
-	legacyFuncCount          = 0  // TSDB_FUNC_COUNT
-	legacyFuncSum            = 1  // TSDB_FUNC_SUM
-	legacyFuncPrj            = 21 // TSDB_FUNC_PRJ
-	legacyFuncTagPrj         = 22 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
-	legacyOpProject          = 7  // OP_Project
-	legacyOpAggregate        = 6  // OP_Aggregate, single-table selectivity plan
-	legacyOpMultiTableAgg    = 14 // OP_MultiTableAggregate, stable fan-out in the trailing operator array
-	legacyOpLimit            = 9  // OP_Limit, required for the server to honor limit/offset
+	// Exported aliases so the td layer can plan partial-merge columns.
+	LegacyFuncAvg             = legacyFuncAvg
+	LegacyFuncMax             = legacyFuncMax
+	LegacyFuncMin             = legacyFuncMin
+	LegacyFuncFirstDst        = legacyFuncFirstDst
+	LegacyFuncLastDst         = legacyFuncLastDst
+	legacyFuncCount           = 0  // TSDB_FUNC_COUNT
+	legacyFuncSum             = 1  // TSDB_FUNC_SUM
+	legacyFuncAvg             = 2  // TSDB_FUNC_AVG
+	legacyFuncMin             = 3  // TSDB_FUNC_MIN
+	legacyFuncMax             = 4  // TSDB_FUNC_MAX
+	legacyFuncFirst           = 8  // TSDB_FUNC_FIRST, single-table form
+	legacyFuncLast            = 9  // TSDB_FUNC_LAST, single-table form
+	legacyFuncFirstDst        = 25 // TSDB_FUNC_FIRST_DST: stable fan-out partial form
+	legacyFuncLastDst         = 26 // TSDB_FUNC_LAST_DST: stable fan-out partial form
+	legacyFuncPrj             = 21 // TSDB_FUNC_PRJ
+	legacyFuncTagPrj          = 22 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
+	legacyOpProject           = 7  // OP_Project
+	legacyOpAggregate         = 6  // OP_Aggregate, single-table selectivity plan
+	legacyOpMultiTableAgg     = 14 // OP_MultiTableAggregate, stable fan-out in the trailing operator array
+	legacyOpDataBlocksOptScan = 2  // OP_DataBlocksOptScan, the tableScanOperator when the scan is reversed
+	legacyOpLimit             = 9  // OP_Limit, required for the server to honor limit/offset
 )
 
 // EncodeLegacyQuery serializes an SQueryTableMsg exactly as the 2.6.0.12 C
@@ -204,8 +223,20 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	if in.Aggregate {
 		b[30] = 1 // simpleAgg: the plan is selectivity functions only
+		// tscNeedReverseScan: last() wants the DESC block order, first() the
+		// opposite one when the query already scans DESC.
+		for _, c := range in.Cols {
+			if !c.Agg {
+				continue
+			}
+			if (c.Fn == legacyFuncLast || c.Fn == legacyFuncLastDst) && in.Order != 2 {
+				b[33] = 1
+			}
+			if (c.Fn == legacyFuncFirst || c.Fn == legacyFuncFirstDst) && in.Order == 2 {
+				b[33] = 1
+			}
+		}
 	}
-
 	skey, ekey := in.Skey, in.Ekey
 	if skey == 0 {
 		skey = -1 << 63
@@ -252,7 +283,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint32(b[205:], uint32(len(in.SQL)))     // sqlstrLen
 	// prevResultLen@209: zero.
 	binary.BigEndian.PutUint32(b[213:], uint32(numOps)) // numOfOperator
-	binary.BigEndian.PutUint32(b[217:], 1)              // tableScanOperator: OP_TableScan
+	// createTableScanPlan: a reverse scan switches to OP_DataBlocksOptScan.
+	scanOp := uint32(1) // OP_TableScan
+	if b[33] == 1 {
+		scanOp = legacyOpDataBlocksOptScan
+	}
+	binary.BigEndian.PutUint32(b[217:], scanOp) // tableScanOperator
 	// udfNum@221 udfContentOffset@225 udfContentLen@229: zero.
 
 	for i, c := range readCols {
@@ -296,14 +332,20 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		binary.BigEndian.PutUint16(b[o+666:], uint16(c.Type))  // resType
 		binary.BigEndian.PutUint16(b[o+668:], uint16(c.Bytes)) // resBytes
 		// interBytes mirrors the C client's tscExprAppend interSize: count
-		// carries its BIGINT result width, sum the 16-byte SSumInfo.
+		// carries its BIGINT result width, sum and avg the 16-byte SSumInfo /
+		// SAvgInfo, min/max the value plus the 4-byte DATA_SET_FLAG (sizeof
+		// ','), first/last the value plus the 16-byte SFirstLastInfo.
 		var interBytes int32
 		if c.Agg {
 			switch c.Fn {
 			case legacyFuncCount:
 				interBytes = 8
-			case legacyFuncSum:
+			case legacyFuncSum, legacyFuncAvg:
 				interBytes = 16
+			case legacyFuncMin, legacyFuncMax:
+				interBytes = c.ColBytes + 4
+			case legacyFuncFirst, legacyFuncLast, legacyFuncFirstDst, legacyFuncLastDst:
+				interBytes = c.ColBytes + 16
 			}
 		}
 		binary.BigEndian.PutUint32(b[o+672:], uint32(interBytes))
@@ -314,6 +356,14 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		binary.BigEndian.PutUint16(b[o+676:], uint16(colType))  // colType
 		binary.BigEndian.PutUint16(b[o+678:], uint16(colBytes)) // colBytes
 		// numOfParams@680, param[3]@688..735, offset@736: zero.
+		// setSelectivityFunc gives last() one tVariant parameter: the DESC
+		// block order it needs to find the final row.
+		if c.Agg && (c.Fn == legacyFuncLast || c.Fn == legacyFuncLastDst) {
+			binary.BigEndian.PutUint16(b[o+680:], 1) // numOfParams
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeInt))
+			binary.BigEndian.PutUint32(b[o+692:], 4) // nLen
+			binary.BigEndian.PutUint64(b[o+696:], 2) // TSDB_ORDER_DESC
+		}
 		binary.BigEndian.PutUint16(b[o+740:], uint16(int16(-5000-i))) // resColId
 		// flist.numOfFilters@742 = 0, filterInfo@744: zero.
 	}
@@ -402,7 +452,7 @@ func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([
 		if len(cur) < stride*rows {
 			return nil, nil, fmt.Errorf("proto: legacy fetch column %d block short: %d bytes, want %d", c.ColID, len(cur), stride*rows)
 		}
-		if err := legacyColumnValues(cur[:stride*rows], c.Type, stride, ci, rows, out); err != nil {
+		if err := legacyColumnValues(cur[:stride*rows], c, stride, ci, rows, out); err != nil {
 			return nil, nil, err
 		}
 		cur = cur[stride*rows:]
@@ -428,8 +478,9 @@ func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([
 // (stride = the schema length per row, VARSTR header included) into slot ci
 // of each row. Fixed-type NULLs are the type's minimum value, VARSTR NULLs a
 // 0x8000 length, mirroring tDataNullValueTypes and varDataLen in 2.6.
-func legacyColumnValues(blk []byte, typ int16, stride, ci, rows int, out []LegacyTableRow) error {
+func legacyColumnValues(blk []byte, col LegacyQueryCol, stride, ci, rows int, out []LegacyTableRow) error {
 	lo := binary.LittleEndian
+	typ := col.Type
 	for r := 0; r < rows; r++ {
 		p := blk[r*stride:]
 		var v any
@@ -477,6 +528,10 @@ func legacyColumnValues(blk []byte, typ int16, stride, ci, rows int, out []Legac
 				v = math.Float64frombits(bits)
 			}
 		case LegacyTypeBinary, LegacyTypeNChar, LegacyTypeJSON:
+			if col.Raw {
+				out[r][ci] = append([]byte(nil), p[:stride]...)
+				continue
+			}
 			ln := int(int16(lo.Uint16(p)))
 			switch {
 			case ln == math.MinInt16:

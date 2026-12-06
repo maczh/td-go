@@ -97,3 +97,102 @@ func TestEncodeLegacyQueryAggGoldens(t *testing.T) {
 		}
 	}
 }
+
+// The captures below extend the aggregate goldens to avg/min/max/first/last
+// (tcpdump of taos against the docker 2.6.0.12, testdata/legacy_q_agg_{avg,
+// minmax,firstlast,last,first,mix}*.bin). avg carries DOUBLE/8 on a child
+// table but the 16-byte SAvgInfo partial (BINARY/16) in a super-table fan-out;
+// min/max carry the value plus the 4-byte DATA_SET_FLAG (sizeof ','), and
+// first/last switch to the FIRST_DST/LAST_DST partials (BINARY/colBytes+16,
+// the SFirstLastInfo tail) on the fan-out. last() additionally serializes its
+// DESC scan order as tVariant param[0] and sets needReverseScan.
+func TestEncodeLegacyQueryAgg2Goldens(t *testing.T) {
+	const d1UID, d1TID = uint64(1688849877061629), int32(1)
+	const m6UID = uint64(17489292474156338304)
+	const d10UID, d10TID = uint64(2251799847287836), int32(2)
+	curCol := func(ty int16, bytes int32, fn int16) LegacyQueryCol {
+		return LegacyQueryCol{ColID: 1, Type: ty, Bytes: bytes, Agg: true, Fn: fn, ColType: 6, ColBytes: 4}
+	}
+	volCol := func(ty int16, bytes int32, fn int16) LegacyQueryCol {
+		return LegacyQueryCol{ColID: 2, Type: ty, Bytes: bytes, Agg: true, Fn: fn, ColType: 4, ColBytes: 4}
+	}
+	noteCol := func(fn int16) LegacyQueryCol {
+		return LegacyQueryCol{ColID: 1, Type: 8, Bytes: 18, Agg: true, Fn: fn, ColType: 8, ColBytes: 18}
+	}
+	for _, tc := range []struct {
+		file string
+		in   LegacyQueryInput
+	}{
+		{"testdata/legacy_q_agg_avg_child.bin", LegacyQueryInput{
+			VGroupId: 6, UID: d1UID, TID: d1TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(7, 8, legacyFuncAvg)},
+			SQL:  "select avg(cur) from tdgo_fan6.d1;",
+		}},
+		{"testdata/legacy_q_agg_avg_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(8, 16, legacyFuncAvg)},
+			SQL:  "select avg(cur) from tdgo_fan6.m6;",
+		}},
+		{"testdata/legacy_q_agg_minmax_child.bin", LegacyQueryInput{
+			VGroupId: 6, UID: d1UID, TID: d1TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(6, 4, legacyFuncMin), curCol(6, 4, legacyFuncMax)},
+			SQL:  "select min(cur), max(cur) from tdgo_fan6.d1;",
+		}},
+		{"testdata/legacy_q_agg_minmax_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{volCol(8, 8, legacyFuncMin), volCol(8, 8, legacyFuncMax)},
+			SQL:  "select min(vol), max(vol) from tdgo_fan6.m6;",
+		}},
+		{"testdata/legacy_q_agg_firstlast_child.bin", LegacyQueryInput{
+			VGroupId: 6, UID: d1UID, TID: d1TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(6, 4, legacyFuncFirst), curCol(6, 4, legacyFuncLast)},
+			SQL:  "select first(cur), last(cur) from tdgo_fan6.d1;",
+		}},
+		{"testdata/legacy_q_agg_firstlast_note_child.bin", LegacyQueryInput{
+			VGroupId: 8, UID: d10UID, TID: d10TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{noteCol(legacyFuncFirst), noteCol(legacyFuncLast)},
+			SQL:  "select first(note), last(note) from tdgo_fan6.d10;",
+		}},
+		{"testdata/legacy_q_agg_last_child.bin", LegacyQueryInput{
+			VGroupId: 6, UID: d1UID, TID: d1TID, Order: 1, Aggregate: true,
+			Cols: []LegacyQueryCol{curCol(6, 4, legacyFuncLast)},
+			SQL:  "select last(cur) from tdgo_fan6.d1;",
+		}},
+		{"testdata/legacy_q_agg_first_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{volCol(8, 20, legacyFuncFirstDst)},
+			SQL:  "select first(vol) from tdgo_fan6.m6;",
+		}},
+		{"testdata/legacy_q_agg_last_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{volCol(8, 20, legacyFuncLastDst)},
+			SQL:  "select last(vol) from tdgo_fan6.m6;",
+		}},
+		{"testdata/legacy_q_agg_mix_stable.bin", LegacyQueryInput{
+			VGroupId: 6, UID: m6UID, TID: 0, Order: 1, StableScan: true, Aggregate: true,
+			Cols: []LegacyQueryCol{
+				curCol(8, 16, legacyFuncAvg), curCol(8, 8, legacyFuncMin), curCol(8, 8, legacyFuncMax),
+			},
+			SQL: "select avg(cur), min(cur), max(cur) from tdgo_fan6.m6;",
+		}},
+	} {
+		got, err := EncodeLegacyQuery(tc.in)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+		want, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: encoded %d bytes, capture has %d", tc.file, len(got), len(want))
+			continue
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Errorf("%s: byte %d: got %02x want %02x", tc.file, i, got[i], want[i])
+				break
+			}
+		}
+	}
+}

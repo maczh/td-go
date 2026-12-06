@@ -47,6 +47,15 @@ func main() {
 		// 2.6 emits no partial row at all when the colCond filters out every
 		// row (the CLI baseline says "Query OK, 0 row(s)" for this count too).
 		{"select count(*) from d1 where cur > 2", 0},
+		{"select avg(cur) from d1", 1},
+		{"select avg(cur) from m6", 1},
+		{"select min(cur), max(cur) from d1", 1},
+		{"select min(vol), max(vol) from m6", 1},
+		{"select first(cur), last(cur) from d1", 1},
+		{"select first(vol) from m6", 1},
+		{"select last(vol) from m6", 1},
+		{"select first(note), last(note) from d10", 1},
+		{"select avg(cur), min(cur), max(cur) from m6", 1},
 		{"select ts, note from ms where note = '北京'", 1},
 		{"select note, cur from ms", 1},
 	} {
@@ -58,8 +67,9 @@ func main() {
 	// Forms the 2.6 C client rejects client-side must fail the same way.
 	for _, sql := range []string{
 		"select cur, count(*) from d1",           // mixed selectivity + plain column
-		"select min(cur) from d1",                // not planned natively
 		"select count(*) from ms where note='x'", // agg + tagCond two-stage merge
+		"select min(note) from d10",              // min/max numeric-only (2.6 rejects non-numeric)
+		"select max(vol) from m6 where note='x'", // agg + tagCond two-stage merge
 	} {
 		if _, err := c.Query(ctx, sql); !errors.Is(err, td.Err2xOutsideSubset) && err == nil {
 			fmt.Fprintf(os.Stderr, "%q: got no error, want rejection\n", sql)
@@ -103,10 +113,46 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 	case "select count(*) from m6":
 		return wantCount(got, 0, 9) // merged over 3 vgroups
 	case "select sum(cur), count(*) from d1":
-		if err := wantFloat(got, 0, float64(float32(1.1))); err != nil {
+		if err := wantFloat(got, 0, float64(float32(1.1)), 1e-9); err != nil {
 			return err
 		}
 		return wantCount(got, 1, 1)
+	case "select avg(cur) from d1":
+		return wantFloat(got, 0, 1.100000024, 1e-8)
+	case "select avg(cur) from m6":
+		return wantFloat(got, 0, 5.49999996, 1e-8)
+	case "select min(cur), max(cur) from d1":
+		if err := wantFloat(got, 0, float64(float32(1.1)), 1e-9); err != nil {
+			return err
+		}
+		return wantFloat(got, 1, float64(float32(1.1)), 1e-9)
+	case "select min(vol), max(vol) from m6":
+		if err := wantInt(got, 0, 10); err != nil {
+			return err
+		}
+		return wantInt(got, 1, 90)
+	case "select first(cur), last(cur) from d1":
+		if err := wantFloat(got, 0, float64(float32(1.1)), 1e-9); err != nil {
+			return err
+		}
+		return wantFloat(got, 1, float64(float32(1.1)), 1e-9)
+	case "select first(vol) from m6":
+		return wantInt(got, 0, 10)
+	case "select last(vol) from m6":
+		return wantInt(got, 0, 90)
+	case "select first(note), last(note) from d10":
+		if err := wantStr(got, 0, "ab"); err != nil {
+			return err
+		}
+		return wantStr(got, 1, "ab")
+	case "select avg(cur), min(cur), max(cur) from m6":
+		if err := wantFloat(got, 0, 5.49999996, 1e-8); err != nil {
+			return err
+		}
+		if err := wantFloat(got, 1, float64(float32(1.1)), 1e-9); err != nil {
+			return err
+		}
+		return wantFloat(got, 2, float64(float32(9.9)), 1e-9)
 	case "select count(*) from d1 where cur > 2":
 		if len(got) == 0 {
 			return nil
@@ -118,7 +164,7 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 		if err := wantNote(got, 0); err != nil {
 			return err
 		}
-		return wantFloat(got, 1, 1.5)
+		return wantFloat(got, 1, 1.5, 1e-9)
 	}
 	return nil
 }
@@ -131,7 +177,7 @@ func wantCount(got [][]any, idx int, want int64) error {
 	return nil
 }
 
-func wantFloat(got [][]any, idx int, want float64) error {
+func wantFloat(got [][]any, idx int, want float64, tol float64) error {
 	var v float64
 	switch x := got[0][idx].(type) {
 	case float64:
@@ -141,8 +187,31 @@ func wantFloat(got [][]any, idx int, want float64) error {
 	default:
 		return fmt.Errorf("cell %d = %v (%T), want %v", idx, got[0][idx], got[0][idx], want)
 	}
-	if math.Abs(v-want) > 1e-9 {
+	if math.Abs(v-want) > tol {
 		return fmt.Errorf("cell %d = %v, want %v", idx, v, want)
+	}
+	return nil
+}
+
+func wantInt(got [][]any, idx int, want int64) error {
+	switch x := got[0][idx].(type) {
+	case int32:
+		if int64(x) != want {
+			return fmt.Errorf("cell %d = %v, want %d", idx, x, want)
+		}
+	case int64:
+		if x != want {
+			return fmt.Errorf("cell %d = %v, want %d", idx, x, want)
+		}
+	default:
+		return fmt.Errorf("cell %d = %v (%T), want %d", idx, got[0][idx], got[0][idx], want)
+	}
+	return nil
+}
+
+func wantStr(got [][]any, idx int, want string) error {
+	if s, ok := got[0][idx].(string); !ok || s != want {
+		return fmt.Errorf("cell %d = %v (%T), want %q", idx, got[0][idx], got[0][idx], want)
 	}
 	return nil
 }

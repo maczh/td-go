@@ -21,7 +21,7 @@
 - `proto/version.go`：版本模型完整支持 2.x（`IsV2`、`ProtocolLegacyRPC`、pack 规则）
 - `proto/legacy_*.go`：SRpcHead 帧、MD5 认证摘要、CONNECT/CREATE·DROP·USE DB/CREATE·DROP·ALTER
   TABLE/SHOW/SUBMIT/QUERY(SQueryTableMsg 含 colCond/tagCond 表达式树下推、TSDB_FUNC_TAGPRJ
-  tag 投影与 count/sum 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
+  tag 投影与 count/sum/avg/min/max/first/last 选择律函数 plan)/TABLES_META(SMultiTableInfoMsg/SMultiTableMeta 含
   LZ4 one-stage 解压)/FETCH(含结果块解码)/HEARTBEAT 编解码**已对 tcpdump
   金样字节级对齐并经真实服务端验证**；colCond/tagCond 金样取证要点：SBufferWriter 为 native-LE、
   节点=type+字段+子树+resultType/resultBytes 尾、VALUE 载荷恒 8B（BINARY 例外：i32 长度+原文、
@@ -29,16 +29,27 @@
   整数→BIGINT/小数→DOUBLE、tagCols 段在 tableId 之后 tagCond 之前且 tsOffset 随两段推移、
   hasTagResults 仅在投影 tbname/tag 时置位、CLI 流量走 TCP:6030 而非 UDP；聚合 plan 取证要点：
   simpleAgg@30 置位、queryType 去 PROJECTION 位（子表 0x08/fan-out 0x16）、算子数组为
-  OP_Aggregate(6)/OP_MultiTableAggregate(14)、interBytes=count→8/sum→16(SSumInfo)、
-  tableCols 恒含 ts（tscInsertPrimaryTsSourceColumn）
+  OP_Aggregate(6)/OP_MultiTableAggregate(14)、interBytes=count→8/sum,avg→16
+  (SSumInfo/SAvgInfo)/min,max→bytes+4(DATA_SET_FLAG=sizeof(',')==4 的 int32 逗号哨兵)/
+  first,last→bytes+16(SFirstLastInfo)、tableCols 恒含 ts（tscInsertPrimaryTsSourceColumn）、
+  超级表 fan-out 下 FIRST→FIRST_DST(25)/LAST→LAST_DST(26) 且 avg/min/max 结果转 BINARY、
+  last/lastDst 携带 tVariant 参数 DESC(2)（numOfParams@680、nType/nLen/i64@688）、
+  needReverseScan@33（tscNeedReverseScan：first×ORDER=DESC 或 last×参数DESC≠ORDER）置位时
+  tableScanOperator@217 由 OP_TableScan(1) 改 OP_DataBlocksOptScan(2)；fetch 结果块中
+  fan-out partial 的 BINARY 单元为裸结构体字节（非 VARSTR），解码需 Raw 标记；
+  服务端取证：min/max 仅数值列（min(note) 报 unsupported column types）、选择律函数
+  不可作用于 tag（functions applied to tags are not allowed）
 - `td/legacy2x.go`：公开 API `td.Client2x`（Open2x/Ping/Use/Exec/Query+Rows2x）已接线并以
   `scripts/td260api/` 实服验收；超级表投影 fan-out（逐 vgroup 一份 SQueryTableMsg + 顺序
   FETCH）以 `scripts/td260fan/` 在 3-vgroup 库 `tdgo_fan6` 上端到端验证；列条件
   （`< > = <= >=` + AND 链 + 与时间窗混用 + BINARY 字面量）以 `scripts/td260col/`
   对 CLI 基线逐行验证；tag 投影/tagCond 下推（子表 tag 投影、tbname+tag fan-out、
-  纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum
-  聚合（子表单行、超级表 fan-out 客户端可加合并、sum+count 混合、count+colCond 空结果 0 行、
-  NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证，2.6 的 tableType
+  纯 tag 条件、colCond+tagCond 混链）以 `scripts/td260tag/` 对 CLI 基线逐行验证；count/sum/avg/min/max/first/last
+  聚合（子表单行、超级表 fan-out 客户端两阶段合并、sum+count/avg+min+max 混合、count+colCond 空结果 0 行、
+  NCHAR tag 投影与 '北京' tagCond 往返）以 `scripts/td260agg/` 对 CLI 基线逐格验证；avg/min/max/first/last（子表终值、超级表 fan-out 的 SAvgInfo 求和/
+  计数、value+逗号哨兵取极值、SFirstLastInfo 时间戳定 first/last、avg+min+max 混选、
+  min(note) 与聚合+tagCond 越界拒绝）同样以 `scripts/td260agg/` 15 组查询对 CLI 基线
+  逐格验证（fan-out 合并 avg=5.499999960、min/max(vol)=10/90、last(note)=ab），2.6 的 tableType
   枚举 super=0/child=1/normal=2（taosdef.h，与 3.x 的 1/2/3 不同）
 
 ## 结论一句话

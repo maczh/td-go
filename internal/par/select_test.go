@@ -31,7 +31,7 @@ func TestParseSimpleSelect(t *testing.T) {
 }
 
 func TestParseSimpleSelectRejectsUnplannedClauses(t *testing.T) {
-	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select min(ts) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
+	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select percentile(cur, 90) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
 		if _, err := ParseSimpleSelect(sql); err == nil {
 			t.Errorf("%q was accepted without a plan node", sql)
 		}
@@ -48,6 +48,19 @@ func TestParseSimpleSelectAggs(t *testing.T) {
 	}
 	if len(got.Columns) != 0 {
 		t.Fatalf("columns = %v, want none", got.Columns)
+	}
+	got, err = ParseSimpleSelect("select avg(cur), min(vol), max(vol), first(note), last(note) from t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AggItem{{Func: "avg", Col: "cur"}, {Func: "min", Col: "vol"}, {Func: "max", Col: "vol"}, {Func: "first", Col: "note"}, {Func: "last", Col: "note"}}
+	if len(got.Aggs) != len(want) {
+		t.Fatalf("aggs = %+v", got.Aggs)
+	}
+	for i := range want {
+		if got.Aggs[i] != want[i] {
+			t.Fatalf("aggs %d = %+v, want %+v", i, got.Aggs[i], want[i])
+		}
 	}
 	got, err = ParseSimpleSelect("select count(vol) from t where cur > 2")
 	if err != nil {

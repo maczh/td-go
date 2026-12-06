@@ -50,6 +50,10 @@ const legacyClientVersion = "2.6.0.12"
 // cover; unlike a server error it will never succeed on retry.
 var Err2xOutsideSubset = errors.New("td: statement is outside the TDengine 2.x native subset")
 
+// Err2xWireFormat fires when a 2.x server payload does not match the wire
+// layout the driver decodes.
+var Err2xWireFormat = errors.New("td: unexpected TDengine 2.x wire payload")
+
 // Open2x dials, authenticates and (when cfg.DB is set) selects the database.
 func Open2x(ctx context.Context, cfg Config2x) (*Client2x, error) {
 	if cfg.User == "" {
@@ -475,9 +479,24 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 		decodeCols = append([]proto.LegacyQueryCol{{ColID: -1, Type: int16(proto.LegacyTypeBinary), Bytes: 195}}, cols...)
 	}
 	if stable && len(stmt.Aggs) > 0 {
-		// tscMergeSubqueryRes for a count/sum fan-out: every vgroup returns one
-		// partial row and the client sums them (count and sum are additive).
-		merged := make(proto.LegacyTableRow, len(cols))
+		// tscMergeSubqueryRes for a selectivity fan-out: every vgroup returns
+		// one partial row; count/sum add up, avg merges the SAvgInfo partials,
+		// min/max pick off the value+flag partials, first/last keep the row at
+		// the extreme timestamp of their SFirstLastInfo partials. Those partial
+		// cells are raw struct bytes in the BINARY slot, not VARSTR strings.
+		partCols := make([]proto.LegacyQueryCol, len(decodeCols))
+		copy(partCols, decodeCols)
+		for i := range partCols {
+			c := &partCols[i]
+			if c.Agg && (c.Fn == proto.LegacyFuncAvg || c.Fn == proto.LegacyFuncMin || c.Fn == proto.LegacyFuncMax ||
+				c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst) {
+				c.Raw = true
+			}
+		}
+		accs := make([]legacy2xAggAcc, len(cols))
+		for i := range accs {
+			accs[i].col = cols[i]
+		}
 		fetches := 0
 		for _, s := range subs {
 			for {
@@ -486,19 +505,25 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 					return nil, err
 				}
 				fetches++
-				rows, _, err := proto.DecodeLegacyProjectionRows(rsp, decodeCols)
+				rows, _, err := proto.DecodeLegacyProjectionRows(rsp, partCols)
 				if err != nil {
 					return nil, err
 				}
 				for _, row := range rows {
 					for i, v := range row {
-						legacy2xAccum(&merged[i], v)
+						if err := accs[i].add(v); err != nil {
+							return nil, err
+						}
 					}
 				}
 				if rsp.Completed != 0 {
 					break
 				}
 			}
+		}
+		merged := make(proto.LegacyTableRow, len(cols))
+		for i := range accs {
+			merged[i] = accs[i].finish()
 		}
 		return &Rows2x{
 			conn: c.conn, cols: decodeCols, fields: fields,
@@ -539,6 +564,187 @@ func legacy2xAccum(dst *any, v any) {
 	default:
 		*dst = v
 	}
+}
+
+// legacy2xAggAcc merges the per-vgroup partial row of one selectivity
+// function of a super-table fan-out. The partial wire cell is the raw BINARY
+// payload written by the vnode: SAvgInfo (double sum + int64 count) for avg,
+// value+DATA_SET_FLAG for min/max, and value+SFirstLastInfo (hasResult byte,
+// timestamp) for the FIRST_DST/LAST_DST forms. count and sum stay additive.
+type legacy2xAggAcc struct {
+	col  proto.LegacyQueryCol
+	num  any     // count/sum running total
+	sum  float64 // avg partial sums
+	cnt  int64   // avg partial counts
+	best any     // min/max running winner
+	raw  []byte  // first/last winning value bytes
+	ts   int64   // first/last winning timestamp
+	set  bool    // first/last has a winner
+}
+
+func (ac *legacy2xAggAcc) add(v any) error {
+	lo := binary.LittleEndian
+	switch ac.col.Fn {
+	case 0, 1: // COUNT, SUM: additive numeric partials
+		legacy2xAccum(&ac.num, v)
+	case 2: // AVG: SAvgInfo partial
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		if err != nil || len(b) < 16 {
+			return fmt.Errorf("td: avg partial is %d bytes: %w", len(b), Err2xWireFormat)
+		}
+		ac.sum += math.Float64frombits(lo.Uint64(b))
+		ac.cnt += int64(lo.Uint64(b[8:]))
+	case 3, 4: // MIN, MAX: value + DATA_SET_FLAG partial
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		n := int(ac.col.ColBytes)
+		if err != nil || len(b) < n || b[n] != ',' {
+			return nil
+		}
+		x, err := partialScalar(b[:n], ac.col.ColType)
+		if err != nil {
+			return err
+		}
+		if !ac.set || (ac.col.Fn == 3 && legacy2xCompare(x, ac.best) < 0) || (ac.col.Fn == 4 && legacy2xCompare(x, ac.best) > 0) {
+			ac.best, ac.set = x, true
+		}
+	case 25, 26: // FIRST_DST, LAST_DST: value + SFirstLastInfo partial
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		n := int(ac.col.ColBytes)
+		if err != nil || len(b) < n+16 {
+			return fmt.Errorf("td: first/last partial is %d bytes, want %d: %w", len(b), n+16, Err2xWireFormat)
+		}
+		if b[n] != ',' {
+			return nil
+		}
+		ts := int64(lo.Uint64(b[n+8:]))
+		if !ac.set || (ac.col.Fn == 25 && ts < ac.ts) || (ac.col.Fn == 26 && ts > ac.ts) {
+			ac.raw, ac.ts, ac.set = b[:n], ts, true
+		}
+	default:
+		return fmt.Errorf("td: aggregate fn %d has no fan-out merge: %w", ac.col.Fn, Err2xOutsideSubset)
+	}
+	return nil
+}
+
+func (ac *legacy2xAggAcc) finish() any {
+	switch ac.col.Fn {
+	case 0, 1:
+		return ac.num
+	case 2:
+		if ac.cnt == 0 {
+			return nil
+		}
+		return ac.sum / float64(ac.cnt)
+	case 3, 4:
+		if !ac.set {
+			return nil
+		}
+		return ac.best
+	case 25, 26:
+		if !ac.set {
+			return nil
+		}
+		v, err := partialScalar(ac.raw, ac.col.ColType)
+		if err != nil {
+			return nil
+		}
+		return v
+	}
+	return nil
+}
+
+func partialBytes(v any) ([]byte, error) {
+	switch x := v.(type) {
+	case string:
+		return []byte(x), nil
+	case []byte:
+		return x, nil
+	}
+	return nil, fmt.Errorf("td: aggregate partial cell holds %T, expected raw bytes: %w", v, Err2xWireFormat)
+}
+
+// partialScalar decodes a fixed-width operand value the way the result block
+// decoder presents it (int8/int16/int32/int64/float32/float64, VARSTR for
+// BINARY and UCS-4 VARSTR for NCHAR).
+func partialScalar(b []byte, typ int16) (any, error) {
+	lo := binary.LittleEndian
+	switch uint8(typ) {
+	case proto.LegacyTypeBool:
+		return b[0] != 0, nil
+	case proto.LegacyTypeTinyInt:
+		return int8(b[0]), nil
+	case proto.LegacyTypeSmallInt:
+		return int16(lo.Uint16(b)), nil
+	case proto.LegacyTypeInt:
+		return int32(lo.Uint32(b)), nil
+	case proto.LegacyTypeBigInt, proto.LegacyTypeTime:
+		return int64(lo.Uint64(b)), nil
+	case proto.LegacyTypeFloat:
+		return math.Float32frombits(lo.Uint32(b)), nil
+	case proto.LegacyTypeDouble:
+		return math.Float64frombits(lo.Uint64(b)), nil
+	case proto.LegacyTypeBinary, proto.LegacyTypeJSON:
+		if len(b) < 2 {
+			return nil, fmt.Errorf("td: varstr partial is %d bytes: %w", len(b), Err2xWireFormat)
+		}
+		ln := int(int16(lo.Uint16(b)))
+		if ln < 0 || 2+ln > len(b) {
+			return nil, fmt.Errorf("td: varstr partial length %d over %d bytes: %w", ln, len(b), Err2xWireFormat)
+		}
+		return string(b[2 : 2+ln]), nil
+	case proto.LegacyTypeNChar:
+		if len(b) < 2 {
+			return nil, fmt.Errorf("td: nchar partial is %d bytes: %w", len(b), Err2xWireFormat)
+		}
+		ln := int(int16(lo.Uint16(b)))
+		if ln < 0 || 2+ln > len(b) || ln%4 != 0 {
+			return nil, fmt.Errorf("td: nchar partial length %d over %d bytes: %w", ln, len(b), Err2xWireFormat)
+		}
+		runes := make([]rune, 0, ln/4)
+		for i := 0; i+4 <= ln; i += 4 {
+			runes = append(runes, rune(lo.Uint32(b[2+i:])))
+		}
+		return string(runes), nil
+	}
+	return nil, fmt.Errorf("td: partial value of type %d: %w", typ, Err2xOutsideSubset)
+}
+
+// legacy2xCompare orders two partial scalars of the same operand type.
+func legacy2xCompare(x, y any) int {
+	switch xa := x.(type) {
+	case int8:
+		return cmpOrdered(xa, y.(int8))
+	case int16:
+		return cmpOrdered(xa, y.(int16))
+	case int32:
+		return cmpOrdered(xa, y.(int32))
+	case int64:
+		return cmpOrdered(xa, y.(int64))
+	case float32:
+		return cmpOrdered(xa, y.(float32))
+	case float64:
+		return cmpOrdered(xa, y.(float64))
+	}
+	return 0
+}
+
+func cmpOrdered[T int8 | int16 | int32 | int64 | float32 | float64](a, b T) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
 }
 
 func limitOf(stmt *par.SelectStatement) int64 {
@@ -752,47 +958,93 @@ func legacyCondVal(col proto.LegacyField, f par.Field) (*proto.LegacyExprNode, e
 	return &proto.LegacyExprNode{Val: variant}, nil
 }
 
-// select2xAggs plans count/sum projections the way setSelectivityFunc does:
-// count(*) counts the primary timestamp column and count(col) the stored
-// column, both answering BIGINT; sum answers BIGINT over signed integers and
-// DOUBLE over floating columns (getResultDataInfo).
+// select2xAggs plans selectivity-function projections the way
+// setSelectivityFunc and getResultDataInfo do: count answers BIGINT, sum
+// BIGINT over signed integers and DOUBLE over floating columns, avg DOUBLE,
+// min/max/first/last take the operand column type. On a super-table fan-out
+// the wire columns become the partial forms the vnodes emit: avg and min/max
+// switch to BINARY SAvgInfo / value+DATA_SET_FLAG payloads, first/last to the
+// FIRST_DST/LAST_DST forms carrying the SFirstLastInfo tail; the client then
+// merges the per-vgroup partial rows into the single final row.
 func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]proto.LegacyQueryCol, []Field, error) {
+	stable := meta.TableType == proto.LegacyTableSuper
 	cols := make([]proto.LegacyQueryCol, 0, len(stmt.Aggs))
 	fields := make([]Field, 0, len(stmt.Aggs))
 	for _, a := range stmt.Aggs {
-		fn := int16(0)
-		res := int16(proto.LegacyTypeBigInt)
 		operand := proto.LegacyField{ColId: 0, Type: proto.LegacyTypeTime, Bytes: 8}
-		if a.Func == "sum" {
-			fn = 1
+		numeric := operand.Type >= proto.LegacyTypeTinyInt && operand.Type <= proto.LegacyTypeDouble
+		if a.Func != "count" || a.Col != "*" {
 			col, err := aggOperand(a.Col, meta)
 			if err != nil {
 				return nil, nil, err
 			}
 			operand = col
-			switch {
-			case operand.Type >= proto.LegacyTypeTinyInt && operand.Type <= proto.LegacyTypeBigInt:
-			case operand.Type == proto.LegacyTypeFloat || operand.Type == proto.LegacyTypeDouble:
-				res = int16(proto.LegacyTypeDouble)
-			default:
+			numeric = operand.Type >= proto.LegacyTypeTinyInt && operand.Type <= proto.LegacyTypeDouble
+		}
+		var fn int16
+		var res int16 = int16(proto.LegacyTypeBigInt)
+		var resBytes int32 = 8
+		var finT uint8 = proto.LegacyTypeBigInt
+		var finB int32 = 8
+		var name string
+		switch a.Func {
+		case "count":
+			fn = 0
+			name = "count(" + a.Col + ")"
+		case "sum":
+			fn = 1
+			if !numeric {
 				return nil, nil, fmt.Errorf("td: sum over a %d column: %w", operand.Type, Err2xOutsideSubset)
 			}
-		} else if a.Col != "*" {
-			col, err := aggOperand(a.Col, meta)
-			if err != nil {
-				return nil, nil, err
+			if operand.Type == proto.LegacyTypeFloat || operand.Type == proto.LegacyTypeDouble {
+				res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
 			}
-			operand = col
+			name = "sum(" + a.Col + ")"
+		case "avg":
+			fn = 2
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: avg over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			res, finT = int16(proto.LegacyTypeDouble), proto.LegacyTypeDouble
+			if stable {
+				res, resBytes = int16(proto.LegacyTypeBinary), 16 // SAvgInfo partial
+			}
+			name = "avg(" + a.Col + ")"
+		case "min", "max":
+			if !numeric {
+				return nil, nil, fmt.Errorf("td: %s over a %d column: the 2.6 server rejects non-numeric operands: %w", a.Func, operand.Type, Err2xOutsideSubset)
+			}
+			if a.Func == "min" {
+				fn = 3
+			} else {
+				fn = 4
+			}
+			res, resBytes = int16(operand.Type), int32(operand.Bytes)
+			finT, finB = operand.Type, int32(operand.Bytes)
+			if stable {
+				res, resBytes = int16(proto.LegacyTypeBinary), int32(operand.Bytes)+4 // value + DATA_SET_FLAG
+			}
+			name = a.Func + "(" + a.Col + ")"
+		case "first", "last":
+			fn = 8
+			if a.Func == "last" {
+				fn = 9
+			}
+			res, resBytes = int16(operand.Type), int32(operand.Bytes)
+			finT, finB = operand.Type, int32(operand.Bytes)
+			if stable {
+				fn += 17 // TSDB_FUNC_FIRST_DST / TSDB_FUNC_LAST_DST
+				res, resBytes = int16(proto.LegacyTypeBinary), int32(operand.Bytes)+16
+			}
+			name = operand.Name // the CLI titles first/last by the column name
+		default:
+			return nil, nil, fmt.Errorf("td: aggregate %q has no 2.x plan mapping: %w", a.Func, Err2xOutsideSubset)
 		}
 		cols = append(cols, proto.LegacyQueryCol{
-			ColID: operand.ColId, Type: res, Bytes: 8, Agg: true, Fn: fn,
+			ColID: operand.ColId, Type: res, Bytes: resBytes, Agg: true, Fn: fn,
 			ColType: int16(operand.Type), ColBytes: int32(operand.Bytes),
 		})
-		args := "*"
-		if a.Func == "sum" {
-			args = a.Col
-		}
-		fields = append(fields, Field{Name: a.Func + "(" + args + ")", Type: legacyTypeOf(uint8(res)), Bytes: 8})
+		fields = append(fields, Field{Name: name, Type: legacyTypeOf(finT), Bytes: int64(finB)})
 	}
 	return cols, fields, nil
 }
