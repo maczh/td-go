@@ -154,7 +154,7 @@
   content>tsCompressMsgSize(512KiB) 时以 SRpcComp 信封（int32 保留 0 + BE 原文长 + raw LZ4 块）替换正文、
   byte0 高半字节置 comp，解压发生在认证校验之后；C CLI 两组金样（SUBMIT 请求、FETCH 响应）信封与原文
   字节闭合，实服 compressMsgSize=1024 环境下驱动 901941B SUBMIT 压至 38337B 被服务端接受、comp=1 的
-  TABLE_META/FETCH 响应透明解压，4200 行写入读取与线路抓包对账全部通过
+  TABLE_META/FETCH 响应透明解压，4200 行写入读取与线路抓包对账全部通过（`scripts/td260comp/` 可复跑）
 
 ## 结论一句话
 
