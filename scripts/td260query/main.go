@@ -120,6 +120,8 @@ func main() {
 		SQL:      sql,
 		Skey:     *skeyF,
 		Ekey:     *ekeyF,
+		SkeySet:  *skeyF != 0,
+		EkeySet:  *ekeyF != 0,
 		Limit:    *limF,
 		Offset:   *offF,
 		Order:    order,

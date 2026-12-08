@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
 	"time"
 
+	"github.com/maczh/td-go/v2/errs"
 	"github.com/maczh/td-go/v2/transport"
 )
 
@@ -54,7 +56,9 @@ func (e *LegacyRPCError) Error() string {
 func (c *LegacyConn) ProbeLegacy(ctx context.Context) error {
 	_, _, err := c.Do(ctx, LegacyRequest{MsgType: legacyProbeMsg, Body: make([]byte, 4)})
 	if err == nil {
-		c.probed = true
+		c.mu.Lock()
+		c.probed = c.c != nil
+		c.mu.Unlock()
 	}
 	return err
 }
@@ -70,7 +74,9 @@ func (c *LegacyConn) ConnectLegacy(ctx context.Context, req LegacyConnectReq) (L
 	if err != nil {
 		return LegacyConnectRsp{}, err
 	}
-	c.connected = true
+	c.mu.Lock()
+	c.connected = c.c != nil
+	c.mu.Unlock()
 	return rsp, nil
 }
 
@@ -101,6 +107,10 @@ func (c *LegacyConn) Close() error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.closeLocked()
+}
+
+func (c *LegacyConn) closeLocked() error {
 	if c.c == nil {
 		return nil
 	}
@@ -111,23 +121,40 @@ func (c *LegacyConn) Close() error {
 }
 
 // Connected reports whether the 2.x CONNECT exchange completed successfully.
-func (c *LegacyConn) Connected() bool { return c != nil && c.connected }
+func (c *LegacyConn) Connected() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.connected
+}
 
 // Probed reports whether the RPC peer probe completed successfully.
-func (c *LegacyConn) Probed() bool { return c != nil && c.probed }
+func (c *LegacyConn) Probed() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.probed
+}
 
 // Do writes one legacy RPC request and reads its response.
-func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader, []byte, error) {
+func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (_ LegacyRPCHeader, _ []byte, retErr error) {
 	if c == nil {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy connection is closed")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return LegacyRPCHeader{}, nil, err
+	}
 	if c.c == nil {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy connection is closed")
 	}
 	if err := setLegacyDeadline(c.c, ctx); err != nil {
-		return LegacyRPCHeader{}, nil, err
+		return LegacyRPCHeader{}, nil, errors.Join(fmt.Errorf("proto: set legacy deadline: %w", err), c.closeLocked())
 	}
 	c.tran++
 	// rpcSendRequest runs rpcCompressRpcMsg before the header is built (rpcMain.c:415):
@@ -166,8 +193,32 @@ func (c *LegacyConn) Do(ctx context.Context, req LegacyRequest) (LegacyRPCHeader
 	} else {
 		frame = append(EncodeLegacyRPCHeader(h), body...)
 	}
-	if _, err := c.c.Write(frame); err != nil {
+	if err := ctx.Err(); err != nil {
+		return LegacyRPCHeader{}, nil, err
+	}
+	socket := c.c
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = socket.SetDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+		var rpcErr *LegacyRPCError
+		if retErr != nil && !errors.As(retErr, &rpcErr) {
+			// A partial exchange can leave an old reply on the TCP stream.
+			_ = c.closeLocked()
+			if err := ctx.Err(); err != nil {
+				retErr = err
+			}
+		}
+	}()
+	if n, err := socket.Write(frame); err != nil {
 		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy write: %w", err)
+	} else if n != len(frame) {
+		return LegacyRPCHeader{}, nil, fmt.Errorf("proto: legacy write: %w", io.ErrShortWrite)
 	}
 	raw, err := readLegacyHeaderBytes(c.c)
 	if err != nil {
@@ -288,6 +339,15 @@ func (c *LegacyConn) FetchLegacy(ctx context.Context, vgroup int32, qhandle uint
 		flag = 1
 	}
 	_, body, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgFetch, Body: EncodeLegacyRetrieveReq(LegacyRetrieveReq{ContLen: LegacyRetrieveReqLen, VGroup: uint32(vgroup), Extend: 1, QHandle: qhandle, Free: flag})})
+	if free {
+		// vnodeRead.c acknowledges successful release with QUERY_CANCELLED.
+		// An invalid handle is already gone, so there is nothing left to free.
+		var rpcErr *LegacyRPCError
+		if errors.As(err, &rpcErr) && (rpcErr.Code == int32(errs.TscQueryCancelled) || rpcErr.Code == int32(errs.QryInvalidQhandle)) {
+			err = nil
+		}
+		return LegacyRetrieveRsp{}, err
+	}
 	if err != nil {
 		return LegacyRetrieveRsp{}, err
 	}
@@ -410,6 +470,25 @@ func (c *LegacyConn) ShowRows(ctx context.Context, qhandle uint64) (LegacyRetrie
 	return c.retrieveLegacy(ctx, qhandle, false)
 }
 
+// FreeShow releases an mnode SHOW handle before its last result block.
+func (c *LegacyConn) FreeShow(ctx context.Context, qhandle uint64) error {
+	if qhandle == 0 {
+		return nil
+	}
+	if !c.Connected() {
+		return ErrLegacyNotConnected
+	}
+	_, err := c.retrieveLegacy(ctx, qhandle, true)
+	var rpcErr *LegacyRPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == int32(errs.MndInvalidShowobj) {
+		return nil
+	}
+	return err
+}
+
+// LegacyQueryBodyLimit is the client's limit for an uncompressed 2.x query body.
+const LegacyQueryBodyLimit = 16 << 20
+
 // QueryLegacy sends a caller-encoded SQueryTableMsg and returns its query
 // handle. The query planner/serializer is intentionally separate because the
 // 2.x message contains variable table, column and filter arrays.
@@ -420,7 +499,7 @@ func (c *LegacyConn) QueryLegacy(ctx context.Context, body []byte) (LegacyQueryR
 	if len(body) == 0 {
 		return LegacyQueryRsp{}, fmt.Errorf("proto: legacy query body is empty")
 	}
-	if len(body) > 16<<20 {
+	if len(body) > LegacyQueryBodyLimit {
 		return LegacyQueryRsp{}, fmt.Errorf("proto: legacy query body is %d bytes, exceeds 16 MiB", len(body))
 	}
 	_, payload, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgQuery, Body: body})

@@ -2,6 +2,7 @@ package par
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,8 @@ type SelectStatement struct {
 	// SessionGap marks a SESSION(ts, <dur>) clause, mutually exclusive with
 	// INTERVAL in the 2.6 grammar.
 	SessionGap string
+	// StateWindowColumn records STATE_WINDOW(column) for the native 2.x planner.
+	StateWindowColumn string
 	// FillSet marks a FILL clause (only valid on a window query, see
 	// validateFillNode); FillMode is the lower-cased mode word and
 	// FillValue the integer literal text of fill(VALUE, <n>).
@@ -58,10 +61,11 @@ type SelectStatement struct {
 // AggItem is one selectivity-function projection item: `count(*)`,
 // `count(col)`, `sum(col)` or the two-argument `top(col, k)` / `bottom(col, k)`.
 type AggItem struct {
-	Func string // lower-cased function name
-	Col  string // "*" or the operand column name
-	K    int64  // row count of top/bottom or mavg window, valid when KSet
-	KSet bool
+	Func  string // lower-cased function name
+	Col   string // "*" or the operand column name
+	Alias string // explicit AS result name
+	K     int64  // row count of top/bottom or mavg window, valid when KSet
+	KSet  bool
 	// Percent is the (0, 100) bound of percentile/apercentile, valid when
 	// PercentSet.
 	Percent    float64
@@ -336,6 +340,15 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 					return nil, s.err("expected ) after the function argument")
 				}
 				s.next()
+				if s.tok == tokAs {
+					s.next()
+					alias, ok := s.name()
+					if !ok || alias == "" {
+						return nil, s.err("expected an aggregate alias after AS")
+					}
+					item.Alias = alias
+					s.next()
+				}
 				stmt.Aggs = append(stmt.Aggs, item)
 			} else {
 				stmt.Columns = append(stmt.Columns, name)
@@ -385,6 +398,26 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 		if err := stmt.parseInterval(s); err != nil {
 			return nil, err
 		}
+	}
+	if s.tok == tokStateWindow {
+		if stmt.IntervalSet || stmt.SessionGap != "" {
+			return nil, s.err("STATE_WINDOW cannot be combined with INTERVAL or SESSION")
+		}
+		s.next()
+		if s.tok != tokNkLp {
+			return nil, s.err("expected ( after STATE_WINDOW")
+		}
+		s.next()
+		name, ok := s.name()
+		if !ok {
+			return nil, s.err("STATE_WINDOW needs a column")
+		}
+		stmt.StateWindowColumn = name
+		s.next()
+		if s.tok != tokNkRp {
+			return nil, s.err("expected ) after STATE_WINDOW column")
+		}
+		s.next()
 	}
 	if s.tok == tokSliding {
 		// The 2.6 grammar rejects SLIDING without INTERVAL outright.
@@ -585,6 +618,9 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 			}
 			lo := n
 			if op == CondGt {
+				if n == math.MaxInt64 {
+					return s.err("strict timestamp lower bound overflows int64")
+				}
 				lo++
 			}
 			stmt.StartKey = &lo
@@ -600,6 +636,9 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 			}
 			hi := n
 			if op == CondLt {
+				if n == math.MinInt64 {
+					return s.err("strict timestamp upper bound overflows int64")
+				}
 				hi--
 			}
 			stmt.EndKey = &hi

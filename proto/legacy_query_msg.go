@@ -21,9 +21,12 @@ type LegacyQueryInput struct {
 	Cols     []LegacyQueryCol
 	SQL      string
 
-	// Skey/Ekey bound the scan window; zero means the full (-INT64_MAX..INT64_MAX] range.
-	Skey int64
-	Ekey int64
+	// Skey/Ekey bound the scan window. The Set flags distinguish an explicit
+	// epoch-zero bound from the zero-value meaning of an unbounded endpoint.
+	Skey    int64
+	Ekey    int64
+	SkeySet bool
+	EkeySet bool
 	// TzOffsetSeconds is the SInterval.tz timezone offset the C client embeds.
 	TzOffsetSeconds int32
 	// Order is the wire order flag (TSDB_ORDER_ASC=1, TSDB_ORDER_DESC=2);
@@ -77,6 +80,13 @@ type LegacyQueryInput struct {
 	// the plan has no window. In 2.6 the second INTERVAL argument is the
 	// offset and SLIDING is a separate clause (sliding defaults to interval).
 	Window *LegacyQueryWindow
+	// StateWindow selects OP_StateWindow in the execution plan. GroupCols
+	// carries the state column's schema ID and table column index.
+	StateWindow    bool
+	GroupCols      []LegacyGroupCol
+	GroupOrderType int16
+	// PrevResult holds the serialized first-round result for a multi-round query.
+	PrevResult []byte
 	// FillType is the wire TSDB_FILL_* code (NULL=1, SET_VALUE=2, PREV=4,
 	// NEXT=5); 0 keeps the plan unfilled. A filled window plan appends
 	// OP_Fill to the operator array and carries one be64 fill value per
@@ -101,6 +111,15 @@ type LegacyQueryWindow struct {
 	Offset       int64
 	OffsetUnit   byte
 	SessionGap   int64
+}
+
+// LegacyGroupCol is one SColIndex appended after table metadata for GROUP BY
+// and STATE_WINDOW plans.
+type LegacyGroupCol struct {
+	ColID  int16
+	ColIdx int16
+	Flag   int16
+	Name   string
 }
 
 // LegacyQueryCol is one projected column: the same entry is written to the
@@ -194,6 +213,7 @@ const (
 	LegacyFuncElapsed         = legacyFuncElapsed
 	LegacyFuncTsDummy         = legacyFuncTsDummy
 	LegacyFuncStddev          = legacyFuncStddev
+	LegacyFuncStddevDst       = legacyFuncStddevDst
 	LegacyFuncSpread          = legacyFuncSpread
 	LegacyFuncTwa             = legacyFuncTwa
 	LegacyFuncAvg             = legacyFuncAvg
@@ -209,6 +229,7 @@ const (
 	legacyFuncSum             = 1  // TSDB_FUNC_SUM
 	legacyFuncAvg             = 2  // TSDB_FUNC_AVG
 	legacyFuncStddev          = 5  // TSDB_FUNC_STDDEV: single-table final form
+	legacyFuncStddevDst       = 27 // TSDB_FUNC_STDDEV_DST: second-round super-table partial
 	legacyFuncSpread          = 13 // TSDB_FUNC_SPREAD: same id in the fan-out partial
 	legacyFuncTwa             = 14 // TSDB_FUNC_TWA: single-table only (2.6 bars it on stables)
 	legacyFuncMin             = 3  // TSDB_FUNC_MIN
@@ -247,6 +268,7 @@ const (
 	legacyOpOrder             = 25 // OP_Order, the fan-out per-vnode presort for the client merge
 	legacyOpTimeWindow        = 11 // OP_TimeWindow, the single operator of an INTERVAL plan
 	legacyOpSessionWindow     = 12 // OP_SessionWindow, the single operator of a SESSION plan
+	legacyOpStateWindow       = 22 // OP_StateWindow, state-value grouping in 2.6
 	legacyOpFill              = 13 // OP_Fill, appended when the window plan has FILL
 	// legacyOpStableTimeWindow is OP_MultiTableTimeInterval, the single
 	// operator of a stable INTERVAL fan-out leg (captured sw/00).
@@ -263,8 +285,39 @@ const (
 // client does on the wire (verified byte-for-byte against a tcpdump capture of
 // `select * from tdgo_ins.d3;`, see testdata/legacy_query_select.bin).
 func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
+	// Bound every variable section before deriving int offsets. This keeps the
+	// multiplications below safe on both 32-bit and 64-bit platforms and avoids
+	// narrowing oversized section counts into the wire fields.
+	if len(in.Cols) > math.MaxUint16 || len(in.GroupCols) > math.MaxUint16 ||
+		len(in.FilterCols) > int(LegacyQueryBodyLimit)/legacyColumnInfoLen ||
+		len(in.Cols) > int(LegacyQueryBodyLimit)/legacyExprBlockLen ||
+		len(in.TagCols) > int(LegacyQueryBodyLimit)/legacyColumnInfoLen ||
+		len(in.GroupCols) > int(LegacyQueryBodyLimit)/71 ||
+		len(in.ColCond) > int(LegacyQueryBodyLimit) || len(in.TagCond) > int(LegacyQueryBodyLimit) ||
+		len(in.PrevResult) > int(LegacyQueryBodyLimit) {
+		return nil, fmt.Errorf("proto: legacy query section exceeds 16 MiB or wire count limit")
+	}
 	if len(in.Cols) == 0 {
 		return nil, fmt.Errorf("proto: legacy query needs at least one column")
+	}
+	if in.StateWindow {
+		if in.Window != nil || in.FillType != 0 || in.StableScan {
+			return nil, fmt.Errorf("proto: legacy state-window plan requires a single table without another window or fill")
+		}
+		if len(in.GroupCols) != 1 {
+			return nil, fmt.Errorf("proto: legacy state-window query needs exactly one group column")
+		}
+		if in.GroupOrderType != 0 && in.GroupOrderType != 1 {
+			return nil, fmt.Errorf("proto: legacy state-window group order must be ascending")
+		}
+	}
+	for _, group := range in.GroupCols {
+		if group.ColID < 0 || group.ColIdx < 0 {
+			return nil, fmt.Errorf("proto: legacy group column indexes must be non-negative")
+		}
+		if len(group.Name) > 64 {
+			return nil, fmt.Errorf("proto: legacy group column name too long: %d", len(group.Name))
+		}
 	}
 	if len(in.SQL) > 1<<20 {
 		return nil, fmt.Errorf("proto: legacy query sql too long: %d", len(in.SQL))
@@ -300,6 +353,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 		readCols = filtered
 	}
+	if len(readCols) > int(LegacyQueryBodyLimit)/legacyColumnInfoLen {
+		return nil, fmt.Errorf("proto: too many legacy query read columns: %d", len(readCols))
+	}
 	n := len(readCols)
 	// The output expression list is the projection plus the tbname
 	// pseudo-column (super-table scans only); tableCols is the read set.
@@ -314,6 +370,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		} else {
 			exprs = append([]LegacyQueryCol{tb}, in.Cols...)
 		}
+	}
+	if len(exprs) > math.MaxUint16 {
+		return nil, fmt.Errorf("proto: too many legacy query output expressions: %d", len(exprs))
 	}
 	hasTagExpr := false
 	for _, c := range in.Cols {
@@ -367,6 +426,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	stateOperLen := 0
 	for _, c := range exprs {
 		if !c.Agg && (c.Fn == legacyFuncStateCount || c.Fn == legacyFuncStateDuration) {
+			if len(c.StateOper) > int(LegacyQueryBodyLimit)-stateOperLen {
+				return nil, fmt.Errorf("proto: legacy state operator section exceeds 16 MiB")
+			}
 			stateOperLen += len(c.StateOper)
 		}
 	}
@@ -381,14 +443,27 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 		fillValLen = 8 * len(exprs)
 	}
-	offFillVals := offTableId + legacyTableIdInfoLen
+	offGroup := offTableId + legacyTableIdInfoLen
+	groupLen := len(in.GroupCols) * 71 // int16 colId/index/flag + 65-byte name
+	offFillVals := offGroup + groupLen
 	offTagCols := offFillVals + fillValLen
 	offTagCond := offTagCols + len(in.TagCols)*legacyColumnInfoLen
-	offOperator := offTagCond + len(in.TagCond)
+	offPrevResult := offTagCond + len(in.TagCond)
+	// Reserve the operator array, SQL, and TLV before sizing the previous
+	// result. Apply the same uncompressed body limit as QueryLegacy.
+	fixedSize := int64(offPrevResult) + int64(numOps)*4 + int64(len(in.SQL)) +
+		legacyQueryTLVLen
+	if int64(len(in.PrevResult)) > LegacyQueryBodyLimit-fixedSize {
+		return nil, fmt.Errorf("proto: legacy query body exceeds 16 MiB (previous result: %d bytes)", len(in.PrevResult))
+	}
+	offOperator := offPrevResult + len(in.PrevResult)
 	offSQL := offOperator + 4*numOps
 	// tscBuildQueryMsg copies strlen(sql) bytes without a NUL terminator.
 	offTLV := offSQL + len(in.SQL)
 	total := offTLV + legacyQueryTLVLen
+	if int64(total) > LegacyQueryBodyLimit {
+		return nil, fmt.Errorf("proto: legacy query body exceeds 16 MiB (%d bytes)", total)
+	}
 
 	b := make([]byte, total)
 	be16 := func(o int, v int16) { binary.BigEndian.PutUint16(b[o:], uint16(v)) }
@@ -401,6 +476,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	copy(b[9:21], legacyQueryVer)
 	if in.StableScan {
 		b[21] = 1 // stableQuery
+	}
+	if in.StateWindow {
+		b[34] = 1 // stateWindow
 	}
 	if topBot {
 		b[22] = 1 // topBotQuery
@@ -421,7 +499,10 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		if !c.Agg {
 			continue
 		}
-		if (c.Fn == legacyFuncLast || c.Fn == legacyFuncLastDst) && in.Order != 2 {
+		if in.StableScan && c.Fn == legacyFuncStddevDst {
+			b[28] = 1 // stabledev: vnode initializes its mean parameters
+		}
+		if (c.Fn == legacyFuncLast || c.Fn == legacyFuncLastDst) && in.Order != in.lastScanOrder() {
 			b[33] = 1
 		}
 		if (c.Fn == legacyFuncFirst || c.Fn == legacyFuncFirstDst) && in.Order == 2 {
@@ -429,10 +510,10 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 	}
 	skey, ekey := in.Skey, in.Ekey
-	if skey == 0 {
+	if !in.SkeySet && skey == 0 {
 		skey = -1 << 63
 	}
-	if ekey == 0 {
+	if !in.EkeySet && ekey == 0 {
 		ekey = 1<<63 - 1
 	}
 	if in.Order == 2 { // TSDB_ORDER_DESC: tsc hands the vnode (high, low]
@@ -467,6 +548,12 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// groupOrderType@137 vgroupLimit@139 prjOrder@147: zero.
 	binary.BigEndian.PutUint32(b[125:], uint32(len(in.TagCond))) // tagCondLen
 	binary.BigEndian.PutUint32(b[129:], uint32(len(in.ColCond))) // colCondLen
+	binary.BigEndian.PutUint16(b[133:], uint16(len(in.GroupCols)))
+	groupOrder := in.GroupOrderType
+	if in.StateWindow && groupOrder == 0 {
+		groupOrder = 1 // TSDB_ORDER_ASC, set by validateStateWindowNode
+	}
+	binary.BigEndian.PutUint16(b[137:], uint16(groupOrder))
 	be64(149, limit)
 	be64(157, in.Offset)
 	qType := uint32(legacyQueryTypeTablePrj)
@@ -498,7 +585,7 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// tsBuf len@189 blocks@193 order@197: zero.
 	binary.BigEndian.PutUint32(b[201:], uint32(len(in.TagCols))) // numOfTags
 	binary.BigEndian.PutUint32(b[205:], uint32(len(in.SQL)))     // sqlstrLen
-	// prevResultLen@209: zero.
+	binary.BigEndian.PutUint32(b[209:], uint32(len(in.PrevResult)))
 	binary.BigEndian.PutUint32(b[213:], uint32(numOps)) // numOfOperator
 	// createTableScanPlan: a reverse scan switches to OP_DataBlocksOptScan.
 	scanOp := uint32(1) // OP_TableScan
@@ -579,7 +666,7 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			binary.BigEndian.PutUint16(b[o+680:], 1) // numOfParams
 			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeInt))
 			binary.BigEndian.PutUint32(b[o+692:], 4) // nLen
-			binary.BigEndian.PutUint64(b[o+696:], 2) // TSDB_ORDER_DESC
+			binary.BigEndian.PutUint64(b[o+696:], uint64(in.lastScanOrder()))
 		}
 		// percentile/apercentile carry the percentile as a DOUBLE tVariant.
 		if c.Agg && (c.Fn == legacyFuncPercentile || c.Fn == legacyFuncAPerct) {
@@ -691,7 +778,16 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 
 	if in.FillType != 0 {
 		for i, v := range in.FillVals {
-			be64(offFillVals+i*8, v)
+			// The legacy client stores fill values in an int64-sized union.  For
+			// floating result expressions the active union member is a double,
+			// even when the source column is FLOAT; integer expressions keep the
+			// numeric value in the signed slot.  NULL's sentinel is already an
+			// encoded int64 and must not be converted to a floating NaN.
+			if v != -1<<63 && legacyFillUsesDouble(exprs[i]) {
+				be64(offFillVals+i*8, int64(math.Float64bits(float64(v))))
+			} else {
+				be64(offFillVals+i*8, v)
+			}
 		}
 	}
 
@@ -702,6 +798,14 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		be16(o+4, int16(t.Bytes))
 	}
 	copy(b[offTagCond:], in.TagCond)
+	groupOff := offGroup
+	for _, g := range in.GroupCols {
+		be16(groupOff, g.ColID)
+		be16(groupOff+2, g.ColIdx)
+		be16(groupOff+4, g.Flag)
+		copy(b[groupOff+6:groupOff+71], g.Name)
+		groupOff += 71
+	}
 
 	// A selectivity-function plan replaces OP_Project with the aggregate
 	// operator: OP_Aggregate for a single table, OP_MultiTableAggregate for
@@ -724,6 +828,8 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			// INTERVAL plan over a super table (captured sw/00).
 			op = legacyOpStableTimeWindow
 		}
+	} else if in.StateWindow {
+		op = legacyOpStateWindow
 	}
 	binary.BigEndian.PutUint32(b[offOperator:], op)
 	next := offOperator + 4
@@ -736,13 +842,14 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	if opOrder {
 		binary.BigEndian.PutUint32(b[next:], legacyOpOrder) // OP_Order
 	}
-	// A window plan has no OP_Project, so OP_Limit lands in the second slot
+	// A window/state plan has no OP_Project, so OP_Limit lands in the second slot
 	// (captured sw/12: [OP_MultiTableTimeInterval, OP_Limit]).
 	if in.Limit > 0 || in.Offset > 0 {
 		binary.BigEndian.PutUint32(b[offOperator+4*numOps-4:], legacyOpLimit) // OP_Limit
 	}
 
 	copy(b[offSQL:], in.SQL)
+	copy(b[offPrevResult:offOperator], in.PrevResult)
 	tlv := b[offTLV:]
 	binary.BigEndian.PutUint16(tlv[0:], 1)       // TLV_TYPE_META_VERSION
 	binary.BigEndian.PutUint32(tlv[2:], 4)       // len: sversion + tversion
@@ -751,6 +858,27 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	binary.BigEndian.PutUint16(tlv[10:], 0xFFFF) // TLV_TYPE_END_MARK
 	binary.BigEndian.PutUint32(tlv[12:], 0)      // len
 	return b, nil
+}
+
+func (in LegacyQueryInput) lastScanOrder() int16 {
+	if in.StateWindow {
+		return 1 // updateLastScanOrderIfNeeded keeps state-window scans ascending.
+	}
+	return 2
+}
+
+// legacyFillUsesDouble reports the result functions whose fill union member is
+// a double in TDengine 2.x.  The server stores these bits, rather than the
+// integer spelling used by the public input helper.
+func legacyFillUsesDouble(c LegacyQueryCol) bool {
+	switch c.Fn {
+	case legacyFuncAvg, legacyFuncStddev, legacyFuncSpread, legacyFuncTwa,
+		legacyFuncPercentile, legacyFuncAPerct, legacyFuncLeastSqr,
+		legacyFuncRate, legacyFuncIRate:
+		return true
+	default:
+		return false
+	}
 }
 
 // LegacyTableRow is one decoded projection row: values follow the column
@@ -799,6 +927,8 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 		return 8
 	case legacyFuncSum, legacyFuncAvg:
 		return 16
+	case legacyFuncStddevDst:
+		return 16 // sizeof(SStddevdstInfo)
 	case legacyFuncStddev:
 		// sizeof(SStddevInfo) {avg, num, res, stage} rounded to 32.
 		return 32

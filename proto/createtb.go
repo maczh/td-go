@@ -1,8 +1,6 @@
 // Creating a table natively comes in two shapes: the standalone TDMT_VND_CREATE_TABLE batch, and the
 // same SVCreateTbReq embedded in a submit so one round trip creates a child table and fills it. This
-// file ports tEncodeSVCreateTbReq (source/common/src/msg/tmsg.c:21642) for the child-table arm, which
-// is the only arm a write path needs: a normal table has to be created by DDL before rows can go to
-// it, and so does a stable.
+// file ports tEncodeSVCreateTbReq (source/common/src/msg/tmsg.c:21642) for child and normal tables.
 //
 // 3.4 appended fields where 3.3.6.0's encoder stops (tag tmsg.c:11039-11044). For a child table only
 // two are reached: the batch-meta transaction id and its status (tmsg.c:21705-21708), both zero
@@ -16,7 +14,9 @@ package proto
 import (
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/maczh/td-go/v2/types"
 	"github.com/maczh/td-go/v2/wire"
 )
 
@@ -57,6 +57,73 @@ var (
 	// ErrBadCreateRsp reports a create-table response that cannot be read.
 	ErrBadCreateRsp = errors.New("proto: create table response is malformed")
 )
+
+// CreateNormalTableReq is the normal-table arm of SVCreateTbReq. It deliberately
+// exposes only the fields needed by an application-created, non-virtual table.
+type CreateNormalTableReq struct {
+	Name        string
+	Columns     []Field
+	IfNotExists bool
+	TTL         int32
+}
+
+// Encode returns one-item TDMT_VND_CREATE_TABLE batch for a normal table.
+func (r CreateNormalTableReq) Encode() ([]byte, error) {
+	if r.Name == "" || len(r.Name) > 270 || strings.ContainsRune(r.Name, 0) || len(r.Columns) < 2 || len(r.Columns) > 4096 || r.Columns[0].Type != types.Timestamp {
+		return nil, fmt.Errorf("proto: invalid normal table definition")
+	}
+	seen := make(map[string]bool, len(r.Columns))
+	cols := make([]Schema, len(r.Columns))
+	for i, f := range r.Columns {
+		key := strings.ToLower(f.Name)
+		if key == "" || len(f.Name) > 64 || strings.ContainsRune(f.Name, 0) || seen[key] || !f.Type.Valid() || f.Type == types.Null || f.Bytes <= 0 {
+			return nil, fmt.Errorf("proto: invalid field %q", f.Name)
+		}
+		if w := f.Type.Size(); w > 0 && int32(w) != f.Bytes {
+			return nil, fmt.Errorf("proto: invalid width for %s", f.Name)
+		}
+		seen[key] = true
+		// TDengine reserves column id zero; user columns start at one.
+		cols[i] = Schema{Type: f.Type, Bytes: f.Bytes, CID: int16(i + 1), Name: f.Name}
+	}
+	e := wire.NewEncoder()
+	e.Start()
+	e.I32v(1)
+	e.Start()
+	flags := int32(0)
+	if r.IfNotExists {
+		flags = 1
+	}
+	e.I32v(flags)
+	e.CStr(r.Name)
+	e.I64(0) // uid assigned by vnode
+	e.I64(0) // btime
+	e.I32(r.TTL)
+	e.U8(normalTableType)
+	e.I32(createCommentUnset)
+	if err := (&SchemaWrapper{NCols: int32(len(cols)), Version: 1, Cols: cols}).encode(e); err != nil {
+		return nil, err
+	}
+	e.I32(0) // SQL text length
+	// The wrapper carries one default (zero algorithm) entry per column. The server
+	// selects each column's type-specific codec from this zero value.
+	e.I32v(int32(len(cols)))
+	e.I32v(0)
+	for i := range cols {
+		e.I16v(int16(i + 1))
+		e.U32(0)
+	}
+	e.U8(0)   // no extended schema modifiers
+	e.I64v(0) // userId
+	e.I64(0)  // batch-meta txnId
+	e.I8(0)   // batch-meta txnStatus
+	e.End()
+	e.I8(reqFromApp)
+	e.End()
+	return e.Bytes(), nil
+}
+
+const normalTableType = 3
 
 // CreateTbReq is the child-table arm of SVCreateTbReq (tmsg.h:6509-6547).
 type CreateTbReq struct {

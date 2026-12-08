@@ -123,14 +123,58 @@ fan-out top/bottom 可与 tagCond 同报文单阶段下推（tagCols 段 + 条�
 q7 金样取证），其余聚合 + tagCond 的两阶段合并仍拒绝；
 top/bottom 仅限数值列、且 2.6 服务端不允许与其他选择律函数（含彼此）混选，ORDER BY/LIMIT
 组合未取证，均按 `Err2xOutsideSubset` 拒绝；子表 top/bottom 由 vnode 直接终态化，走流式解码。
-`STATE_WINDOW/EVENT WINDOW` 与服务端 `free` 提前释放尚未移植；FETCH/SUBMIT 的
+2.6 C client 的 `tscMultiRoundQuery` 判定目前确认仅对超级表 `STDDEV_DST` 返回 true；其余
+`MODE/HYPERLOGLOG/RATE/IRATE` 走各自的执行路径。超级表 `STDDEV` 先由 C client 查询全局均值，再由 vnode 的 `STDDEV_DST`
+使用这些均值计算平方偏差并返回 `SStddevdstInfo`（见 2.6 `tscUtil.c` 和 `qAggMain.c`）。
+Go 已接通无窗口的超级表 `STDDEV`，复用 fan-out `AVG` 取得各列全局均值，再下发均值并合并平方偏差。
+超级表 `INTERVAL` 规划也已接入两轮路径。首轮按窗口起点收集均值，各源列的均值序列以窗口起点为键下发，
+第二轮复用窗口归并，最后应用 `LIMIT`。这条窗口路径尚待字节级与实服回归验证。
+窗口验收数据见 `scripts/td260agg/stddev-window.sql`。加载到 `minTablesPerVnode=4` 的
+2.6 测试实例后，通过 `SHOW VGROUPS` 确认子表跨 vgroup，再设置
+`TD260AGG_CASE=stddev-window`、`TD260AGG_DB=tdgo_stddev_window` 和对应的 `TD260AGG_NATIVE`
+运行 `go run ./scripts/td260agg`，核对两个窗口的起点、总体标准差、计数与 `LIMIT 1`。
+支持多列 `STDDEV` 与 `COUNT/SUM/AVG/MIN/MAX/SPREAD` 混选。实服五列表达式
+`stddev(current), count(*), stddev(voltage), avg(current), sum(voltage)` 按列与 C Client 一致。
+实服 `min(current), stddev(current), max(current), spread(voltage)` 的值也逐列一致。
+两轮共用时间范围与普通列过滤条件。实服组合条件 `ts >= 1796600000050 and current > 15`
+返回 `1.707825127659933`，与 C Client 显示值 `1.707825128` 一致。
+两轮也共用标签过滤。实服 `group_id=1` 返回 5，与列条件 `current>15` 混用返回 0，
+无匹配的 `group_id=99` 返回零行并跳过第二轮，三种结果均与 C Client 一致。
+2.6.0.12 实服单 vgroup 的 `tdgo_fan2.meters` 查询与 C Client 显示精度一致。
+隔离容器设置 `minTablesPerVnode=4`，将 12 张各含一行的子表分布到 3 个 vgroup，
+写入整数 0、10、…、110 后查询 `stddev(v)`。Go 第二轮完成 3 次 FETCH，返回
+`34.52052529534663`，与 C Client 显示值 `34.520525295` 一致。
+无子表、有空子表、以及只有一行 NULL 的超级表也已在 2.6.0.12 实服对照。
+三种情况下 C Client 和 Go 均返回零行，Go 跳过第二轮 FETCH。
+`STATE_WINDOW` 已接入普通表和子表的聚合查询规划。Go 将状态列加入 vnode 读取集合，
+下发 `OP_StateWindow`，并沿用现有 FETCH 路径读取 vnode 状态窗口结果。对照 2.6
+`tscSQLParser.c` 的 `doFunctionsCompatibleCheck` 后，纯普通列/`*` 投影会被 C client 拒绝；Go
+dispatch 现也拒绝该形态。协议编码器保留投影消息布局测试，但这不表示 SQL 层支持投影查询。
+状态列限 BOOL/整数（含无符号整数）；timestamp、浮点和变长列按 C 端规则拒绝。
+当前 Go 白名单为 `COUNT/SUM/AVG/STDDEV/MIN/MAX/FIRST/LAST/LAST_ROW/SPREAD/TWA/DIFF/DERIVATIVE/ELAPSED/RATE/IRATE/PERCENTILE/APERCENTILE/MODE/HYPERLOGLOG/LEASTSQUARES/TOP/BOTTOM`；
+新增的 `STDDEV`、`LAST_ROW`、`TWA`、`DIFF`、`DERIVATIVE`、`ELAPSED`、`RATE`、`IRATE`、`PERCENTILE`、`APERCENTILE`、`MODE`、`HYPERLOGLOG`、`LEASTSQUARES`、`TOP` 与 `BOTTOM` 仍待实服验收。
+`TOP/BOTTOM` 仍限单函数且不带 ORDER BY/LIMIT，沿用现有 2.6 约束。
+`STDDEV` 行内累积复用单表实现。
+`LAST_ROW` 仅接受没有时间范围或普通列过滤的形态；
+C 会把带这些条件的 `LAST_ROW` 转成 `LAST`，Go 对该转换暂按子集外拒绝。状态窗口的 `LAST` 使用 C Client 的升序参数，
+`LIMIT/OFFSET` 放在状态窗口算子之后，`LIMIT 0` 在客户端直接返回。
+实服验收夹具见 `scripts/td260agg/state-window.sql`，
+对应脚本模式为 `TD260AGG_CASE=state-window`，数据库为 `tdgo_state_window`；SQL 结果路径仍待实服验收。
+`Rows2x.Close` 已接入 2.6 vnode `FETCH free=1` 提前释放。已完成的句柄跳过释放，
+查询终止回执按成功处理；创建 fan-out 子查询失败、行迭代 FETCH/解码失败，以及主动 Close
+都会尝试释放仍活动的句柄。实服验收仍待执行。
+顺序和有序 fan-out 达到全局 `LIMIT` 后停止 FETCH 并释放剩余句柄。
+协议层提供 `FreeShow` 提前释放 mnode SHOW 句柄，取消中的 TCP 请求会丢弃已中断的连接，
+避免迟到回执影响后续 RPC。
+2.6 官方 client 源码未包含 `EVENT WINDOW` 语法；FETCH/SUBMIT 的
 RPC 层 LZ4 压缩载荷已移植（见上表金样行，实服 compressMsgSize=1024 双向线路验证）；
 INTERVAL/SESSION 已交付普通表/子表形态（含 ts 边界下推与单表 FILL none/null/value/prev/next）与超级表 INTERVAL 窗口 fan-out（共 32 组字节级金样 +
 `scripts/td260sw/` 10 组 CLI 基线逐格 + 5 组越界拒绝：客户端按窗口起点分组两阶段合并 FIRST_DST/LAST_DST/
 SSumInfo/SAvgInfo/SSpreadInfo partial，tbname 取窗口内胜出腿的部分值，LIMIT 在合并后截断，跨腿同 ts 平局
 按 C 同为不确定序）；超级表 SESSION、窗口 + ORDER BY/ts 边界/offset 混用、列投影/非白名单函数
 （percentile 等）、超级表/SESSION 入窗的 FILL 与 fill(linear) 按 `Err2xOutsideSubset` 拒绝；
-FILL 按 C `checkQueryRangeForFill` 增加客户端护栏：缺 ts 两侧边界或窗数达 1e7 拒绝。
+FILL 按 C `checkQueryRangeForFill` 增加客户端护栏：缺 ts 两侧边界、时间跨度为零或窗数达 1e7 时拒绝。
+INTERVAL/SESSION 固定时长后缀 `a/u/b` 分别按毫秒/微秒/纳秒换算到库精度 tick；换算放大时会拒绝 int64 溢出。
 带引号 datetime ts 边界（`2026-12-06 08:15:53.000[.mmm]`）由解析器保留原文、td 层按库精度与本地时区换算并做严格 ±1 tick。
 实服验收 `scripts/td260sw/`：超级表 sw（5 子表跨 vgroup 11/12，24+3 行）INTERVAL 窗口 10 组查询
 （count/first+last+sum+count/vol>25 colCond/city='a' tagCond/interval(2s,1s)/interval(4s) sliding(2s)/
@@ -204,7 +248,10 @@ Client.Query / Exec
 - `Exec` 已实现常见 `CREATE DATABASE` / `DROP DATABASE` 的 native mnode payload，识别 IF
   EXISTS、IF NOT EXISTS、FORCE 和 VGROUPS。
 - `DROP TABLE [IF EXISTS] db.table[, ...]` 已转到已有 native DropTable 协议路径。
-- 有 native session 时 `Exec` 先按语句族分派（insert / database DDL / drop table），任一 parser 在触达
+- 普通表创建已新增 `proto.CreateNormalTableReq`、`Client.CreateTable` 和 `Exec` 的窄 SQL 入口，支持
+  `CREATE TABLE [IF NOT EXISTS] [db.]t (ts TIMESTAMP, ...)`、常见定长类型（含 UNSIGNED 整数）及带长度的 BINARY/VARCHAR/NCHAR/VARBINARY。
+  协议顺序按 `tEncodeSVCreateTbReq` 普通表分支实现；fake server 和两代实服验收尚未完成，暂不列为已验收能力。
+- 有 native session 时 `Exec` 先按语句族分派（insert / database DDL / create table / drop table），任一 parser 在触达
   服务端之前判定语句超出可建模范围会返回 `par.ErrOutsideNativeSubset`，`Exec` 只在这种“未产生副作用”
   的拒绝上把语句交给 adapter；没有 adapter 时该错误原样返回。三条 parser 都不认领的语句同样走 adapter，
   不会被当作 native 成功而静默吞掉。

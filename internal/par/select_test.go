@@ -2,6 +2,31 @@ package par
 
 import "testing"
 
+func TestParseSimpleSelectAggregateAliases(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select spread(v) as width, stddev(v) as sigma from t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stmt.Aggs) != 2 || stmt.Aggs[0].Alias != "width" || stmt.Aggs[1].Alias != "sigma" {
+		t.Fatalf("unexpected aggregate aliases: %+v", stmt.Aggs)
+	}
+}
+
+func TestParseSimpleSelectStateWindowProjection(t *testing.T) {
+	for _, sql := range []string{
+		"select v from samples state_window(st)",
+		"select * from samples state_window(st)",
+	} {
+		stmt, err := ParseSimpleSelect(sql)
+		if err != nil {
+			t.Fatalf("ParseSimpleSelect(%q): %v", sql, err)
+		}
+		if stmt.StateWindowColumn != "st" || len(stmt.Aggs) != 0 {
+			t.Fatalf("ParseSimpleSelect(%q) = %+v, want state projection", sql, stmt)
+		}
+	}
+}
+
 func TestParseSimpleSelect(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string

@@ -103,3 +103,25 @@ func (c *Client) execNativeDropTables(ctx context.Context, sql string) (int64, e
 	}
 	return 0, nil
 }
+
+func (c *Client) execNativeCreateTable(ctx context.Context, sql string) (int64, error) {
+	stmt, err := par.ParseCreateTable(sql)
+	if err != nil {
+		return 0, fmt.Errorf("td: native CREATE TABLE parse: %w", err)
+	}
+	db := stmt.Database
+	if db == "" {
+		db = c.DB()
+	}
+	if db == "" {
+		return 0, errors.New("td: native CREATE TABLE needs a database: qualify the table name, set Config.DB, or Use one")
+	}
+	cols := make([]DDLField, len(stmt.Columns))
+	for i, col := range stmt.Columns {
+		cols[i] = DDLField{Name: col.Name, Type: col.Type, Bytes: col.Bytes}
+	}
+	if err := c.CreateTable(ctx, db, stmt.Table, cols, stmt.IfNotExists); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}

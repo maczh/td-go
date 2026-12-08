@@ -193,3 +193,60 @@ func TestLegacyFillSlot(t *testing.T) {
 		t.Fatalf("binary NULL fill err = %v", err)
 	}
 }
+
+func TestLegacyFillRangeTooLarge(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		start, end, interval int64
+		want                 bool
+	}{
+		{name: "full timestamp span", start: math.MinInt64, end: math.MaxInt64, interval: 1, want: true},
+		{name: "reversed short span", start: 10, end: 9, interval: 1},
+		{name: "reversed at limit", start: 10_000_000, end: 0, interval: 1, want: true},
+		{name: "at limit", start: 0, end: 10_000_000, interval: 1, want: true},
+		{name: "below limit", start: 0, end: 9_999_999, interval: 1},
+		{name: "full span reversed", start: math.MaxInt64, end: math.MinInt64, interval: 1, want: true},
+		{name: "invalid interval", start: 0, end: 1, interval: 0, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := legacyFillRangeTooLarge(tc.start, tc.end, tc.interval); got != tc.want {
+				t.Fatalf("legacyFillRangeTooLarge() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLegacyStateWindowTypeSupported(t *testing.T) {
+	for _, tc := range []struct {
+		typ  uint8
+		want bool
+	}{
+		{proto.LegacyTypeBool, true}, {proto.LegacyTypeTinyInt, true},
+		{proto.LegacyTypeSmallInt, true}, {proto.LegacyTypeInt, true},
+		{proto.LegacyTypeBigInt, true}, {proto.LegacyTypeUTinyInt, true},
+		{proto.LegacyTypeUSmallInt, true}, {proto.LegacyTypeUInt, true},
+		{proto.LegacyTypeUBigInt, true}, {proto.LegacyTypeFloat, false},
+		{proto.LegacyTypeDouble, false}, {proto.LegacyTypeBinary, false},
+		{proto.LegacyTypeTime, false}, {proto.LegacyTypeNChar, false},
+		{proto.LegacyTypeJSON, false},
+	} {
+		if got := legacyStateWindowTypeSupported(tc.typ); got != tc.want {
+			t.Errorf("legacyStateWindowTypeSupported(%d) = %v, want %v", tc.typ, got, tc.want)
+		}
+	}
+}
+
+func TestLegacyStateWindowAggregateSupported(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"count", true}, {"sum", true}, {"avg", true}, {"min", true},
+		{"max", true}, {"first", true}, {"last", true}, {"spread", true},
+		{"csum", false}, {"mavg", false}, {"histogram", false},
+	} {
+		if got := legacyStateWindowAggregateSupported(tc.name); got != tc.want {
+			t.Errorf("legacyStateWindowAggregateSupported(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

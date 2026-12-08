@@ -296,11 +296,11 @@ func legacyPutFixedLE(p []byte, t uint8, v any) error {
 		}
 		putI(1, uint64(int8(n)))
 	case LegacyTypeUTinyInt:
-		n, ok := v.(int64)
-		if !ok {
-			return fmt.Errorf("want int64, got %T", v)
+		n, err := legacyUnsignedValue(v)
+		if err != nil {
+			return err
 		}
-		putI(1, uint64(uint8(n)))
+		putI(1, n)
 	case LegacyTypeSmallInt:
 		n, ok := v.(int64)
 		if !ok {
@@ -308,11 +308,11 @@ func legacyPutFixedLE(p []byte, t uint8, v any) error {
 		}
 		putI(2, uint64(int16(n)))
 	case LegacyTypeUSmallInt:
-		n, ok := v.(int64)
-		if !ok {
-			return fmt.Errorf("want int64, got %T", v)
+		n, err := legacyUnsignedValue(v)
+		if err != nil {
+			return err
 		}
-		putI(2, uint64(uint16(n)))
+		putI(2, n)
 	case LegacyTypeInt:
 		n, ok := v.(int64)
 		if !ok {
@@ -320,11 +320,11 @@ func legacyPutFixedLE(p []byte, t uint8, v any) error {
 		}
 		putI(4, uint64(int32(n)))
 	case LegacyTypeUInt:
-		n, ok := v.(int64)
-		if !ok {
-			return fmt.Errorf("want int64, got %T", v)
+		n, err := legacyUnsignedValue(v)
+		if err != nil {
+			return err
 		}
-		putI(4, uint64(uint32(n)))
+		putI(4, n)
 	case LegacyTypeBigInt, LegacyTypeTime:
 		n, ok := v.(int64)
 		if !ok {
@@ -332,11 +332,11 @@ func legacyPutFixedLE(p []byte, t uint8, v any) error {
 		}
 		putI(8, uint64(n))
 	case LegacyTypeUBigInt:
-		n, ok := v.(int64)
-		if !ok {
-			return fmt.Errorf("want int64, got %T", v)
+		n, err := legacyUnsignedValue(v)
+		if err != nil {
+			return err
 		}
-		putI(8, uint64(n))
+		putI(8, n)
 	case LegacyTypeFloat:
 		f, ok := v.(float64)
 		if !ok {
@@ -353,6 +353,17 @@ func legacyPutFixedLE(p []byte, t uint8, v any) error {
 		return fmt.Errorf("proto: unsupported legacy column type %d", t)
 	}
 	return nil
+}
+
+func legacyUnsignedValue(v any) (uint64, error) {
+	switch n := v.(type) {
+	case uint64:
+		return n, nil
+	case int64: // Keep compatibility with callers that already pass signed values.
+		return uint64(n), nil
+	default:
+		return 0, fmt.Errorf("want uint64 or int64, got %T", v)
+	}
 }
 
 // legacyEncodeUCS4 renders a Go string as a 2.x nchar payload (UCS-4 little-

@@ -73,6 +73,67 @@ func (c *Client) CreateStable(ctx context.Context, db string, s Stable) error {
 	delete(n.metas, proto.TableName(n.qualified(db), s.Name))
 	return e
 }
+
+// CreateTable creates a normal table on the vgroup selected by the database's hash layout.
+func (c *Client) CreateTable(ctx context.Context, db, table string, columns []DDLField, ifNotExists bool) error {
+	n, db, e := c.ddlSession(db)
+	if e != nil {
+		return e
+	}
+	if e = ddlName(table); e != nil {
+		return e
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if e = n.ensure(ctx); e != nil {
+		return e
+	}
+	l, e := n.layout(ctx, db)
+	if e != nil {
+		return e
+	}
+	vg, e := l.Route(table, n.mgmt)
+	if e != nil {
+		return e
+	}
+	addr, e := epAddr(vg)
+	if e != nil {
+		return e
+	}
+	conn, e := n.connFor(ctx, addr)
+	if e != nil {
+		return e
+	}
+	body, e := (proto.CreateNormalTableReq{
+		Name: table, Columns: columns, IfNotExists: ifNotExists,
+	}).Encode()
+	if e != nil {
+		return e
+	}
+	r, e := conn.Do(ctx, &transport.Request{Type: uint32(msgtype.VndCreateTable), Body: body})
+	if e == nil && r == nil {
+		return errors.New("td: missing create table response")
+	}
+	if e = nativeResult(r, e); e != nil {
+		return e
+	}
+	if len(r.Body) == 0 {
+		return errors.New("td: missing create table response")
+	}
+	rsps, e := proto.DecodeCreateTbBatchRsp(r.Body, n.version.AtLeast34())
+	if e != nil {
+		return e
+	}
+	if len(rsps) != 1 {
+		return fmt.Errorf("td: expected one create table response, got %d", len(rsps))
+	}
+	if rsps[0].Code != 0 {
+		return errs.FromWire(uint32(rsps[0].Code))
+	}
+	delete(n.metas, proto.TableName(l.DBFName, table))
+	return nil
+}
+
 func (c *Client) CreateTagIndex(ctx context.Context, db, stable, column, index string) error {
 	n, db, e := c.ddlSession(db)
 	if e != nil {

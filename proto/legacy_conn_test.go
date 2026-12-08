@@ -2,11 +2,78 @@ package proto
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/maczh/td-go/v2/errs"
 )
+
+func TestLegacyInFlightCancellationDiscardsConnection(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	c := &LegacyConn{c: client, connected: true}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	read := make(chan error, 1)
+	go func() {
+		_, err := readLegacyHeader(server)
+		read <- err
+		cancel()
+	}()
+	if _, _, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgFetch}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled in-flight request returned %v", err)
+	}
+	if err := <-read; err != nil {
+		t.Fatal(err)
+	}
+	if c.Connected() {
+		t.Fatal("connection remained usable after an interrupted exchange")
+	}
+}
+
+func TestLegacyFetchFreeAcknowledgement(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	c := &LegacyConn{c: client, connected: true}
+	done := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		h, err := readLegacyHeader(server)
+		if err != nil {
+			done <- err
+			return
+		}
+		body := make([]byte, LegacyRetrieveReqLen)
+		if _, err := io.ReadFull(server, body); err != nil {
+			done <- err
+			return
+		}
+		req, err := DecodeLegacyRetrieveReq(body)
+		if err != nil || h.MsgType != LegacyMsgFetch || req.Free != 1 || req.VGroup != 3 || req.QHandle != 42 {
+			done <- fmt.Errorf("unexpected free request: header=%+v body=%+v error=%v", h, req, err)
+			return
+		}
+		h.MsgType++
+		h.MsgLen = LegacyRPCHeaderLen
+		h.Code = int32(errs.TscQueryCancelled)
+		_, err = server.Write(EncodeLegacyRPCHeader(h))
+		done <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := c.FetchLegacy(ctx, 3, 42, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestLegacyConnDo(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

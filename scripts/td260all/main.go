@@ -645,7 +645,7 @@ func sectionNative(db string) {
 		"select _wstart, sum(v) from " + name + " interval(1m)",
 		"select v from " + name + " group by v",
 		"select count(*) from " + stable + " where grp = 7", // needs the two-stage merge
-		"select * from " + stable + " order by ts desc limit 2",
+		"select v + 1 from " + name,
 	}
 	for _, sql := range refusals {
 		_, err := c.Query(ctx, sql)

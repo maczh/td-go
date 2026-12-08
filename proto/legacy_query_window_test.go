@@ -13,11 +13,118 @@ package proto
 // and only carries the gap in SSessionWindow.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"os"
 	"testing"
 )
+
+func TestEncodeLegacyStateWindowPlan(t *testing.T) {
+	const uid = 42
+	b, err := EncodeLegacyQuery(LegacyQueryInput{
+		UID: uid, TID: 1, VGroupId: 3, Order: 1, Aggregate: true,
+		StateWindow: true,
+		GroupCols:   []LegacyGroupCol{{ColID: 7, ColIdx: 2}},
+		Cols:        []LegacyQueryCol{{Type: 5, Bytes: 8, Agg: true, Fn: legacyFuncCount, ColType: 9, ColBytes: 8}},
+		FilterCols:  []LegacyQueryCol{{ColID: 7, Type: 4, Bytes: 4}},
+		SQL:         "select count(*) from samples state_window(st)",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := binary.BigEndian
+	op := int(be.Uint32(b[185:]))
+	group := op - 71
+	if b[34] != 1 || be.Uint64(b[109:]) != 0 || be.Uint32(b[117:]) != 0 ||
+		be.Uint16(b[133:]) != 1 || be.Uint16(b[137:]) != 1 ||
+		be.Uint32(b[217:]) != 1 || be.Uint32(b[op:]) != legacyOpStateWindow ||
+		be.Uint64(b[group-legacyTableIdInfoLen:]) != uid ||
+		be.Uint16(b[group:]) != 7 || be.Uint16(b[group+2:]) != 2 ||
+		!bytes.Equal(b[group+4:op], make([]byte, 67)) {
+		t.Fatal("incorrect STATE_WINDOW scan, group descriptor or operator")
+	}
+}
+
+func TestEncodeLegacyStateWindowProjectionPlan(t *testing.T) {
+	b, err := EncodeLegacyQuery(LegacyQueryInput{
+		Order: 1, StateWindow: true,
+		GroupCols:  []LegacyGroupCol{{ColID: 7, ColIdx: 2}},
+		Cols:       []LegacyQueryCol{{ColID: 2, Type: 4, Bytes: 4}},
+		FilterCols: []LegacyQueryCol{{ColID: 7, Type: 4, Bytes: 4}},
+		SQL:        "select v from samples state_window(st)",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := binary.BigEndian
+	op := int(be.Uint32(b[185:]))
+	if b[34] != 1 || be.Uint32(b[165:]) != legacyQueryTypeTablePrj ||
+		be.Uint32(b[213:]) != 1 || be.Uint32(b[op:]) != legacyOpStateWindow {
+		t.Fatal("projection STATE_WINDOW did not encode a single state-window operator")
+	}
+}
+
+func TestEncodeLegacyStateWindowProjectionLimitOrder(t *testing.T) {
+	b, err := EncodeLegacyQuery(LegacyQueryInput{
+		Order: 1, StateWindow: true, Limit: 2,
+		GroupCols: []LegacyGroupCol{{ColID: 7, ColIdx: 2}},
+		Cols:      []LegacyQueryCol{{ColID: 2, Type: 4, Bytes: 4}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := binary.BigEndian
+	op := int(be.Uint32(b[185:]))
+	if be.Uint32(b[213:]) != 2 || be.Uint32(b[op:]) != legacyOpStateWindow ||
+		be.Uint32(b[op+4:]) != legacyOpLimit {
+		t.Fatal("STATE_WINDOW projection LIMIT must follow the state-window operator")
+	}
+}
+
+func TestEncodeLegacyStateWindowLastAndLimit(t *testing.T) {
+	b, err := EncodeLegacyQuery(LegacyQueryInput{
+		Order: 1, Aggregate: true, StateWindow: true, Limit: 1, Offset: 1,
+		GroupCols: []LegacyGroupCol{{ColID: 7, ColIdx: 2}},
+		Cols: []LegacyQueryCol{{ColID: 1, Type: 4, Bytes: 4, Agg: true,
+			Fn: legacyFuncLast, ColType: 4, ColBytes: 4}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := binary.BigEndian
+	op := int(be.Uint32(b[185:]))
+	expr := op - 71 - legacyTableIdInfoLen - legacyExprBlockLen
+	if b[33] != 0 || be.Uint32(b[217:]) != 1 || be.Uint64(b[expr+696:]) != 1 ||
+		be.Uint32(b[op:]) != legacyOpStateWindow || be.Uint32(b[op+4:]) != legacyOpLimit {
+		t.Fatal("STATE_WINDOW LAST must use ascending scan and apply LIMIT after aggregation")
+	}
+}
+
+func TestEncodeLegacyQueryPreviousResult(t *testing.T) {
+	in := LegacyQueryInput{
+		SQL:  "select v from t",
+		Cols: []LegacyQueryCol{{ColID: 1, Type: 4, Bytes: 4}},
+	}
+	base, err := EncodeLegacyQuery(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.PrevResult = []byte{1, 0, 2}
+	got, err := EncodeLegacyQuery(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOp := int(binary.BigEndian.Uint32(base[185:]))
+	newOp := int(binary.BigEndian.Uint32(got[185:]))
+	if newOp != oldOp+len(in.PrevResult) ||
+		int(binary.BigEndian.Uint32(got[209:])) != len(in.PrevResult) ||
+		int(binary.BigEndian.Uint32(got)) != len(got) ||
+		!bytes.Equal(got[oldOp:newOp], in.PrevResult) ||
+		!bytes.Equal(got[newOp:], base[oldOp:]) {
+		t.Fatal("previous result must extend the query immediately before the operator array")
+	}
+}
 
 func TestEncodeLegacyQueryWindowGoldens(t *testing.T) {
 	const winUID, winTID, winVG = uint64(2533274807351421), int32(1), int32(9)

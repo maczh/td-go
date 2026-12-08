@@ -325,6 +325,8 @@ func (c *Client) Exec(ctx context.Context, sql string) (int64, error) {
 			run = c.execNativeInsert
 		case par.IsDatabaseStatement(sql):
 			run = c.execNativeDatabaseDDL
+		case par.IsCreateTableStatement(sql):
+			run = c.execNativeCreateTable
 		case par.IsDropTableStatement(sql):
 			run = c.execNativeDropTables
 		}

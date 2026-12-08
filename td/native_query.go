@@ -25,6 +25,9 @@ func (c *Client) queryNative(ctx context.Context, sql string) (*Rows, error) {
 	if err != nil {
 		return nil, fmt.Errorf("td: native SELECT parse: %w", err)
 	}
+	if stmt.StateWindowColumn != "" {
+		return nil, fmt.Errorf("td: 3.x native planner does not support STATE_WINDOW: %w", par.ErrOutsideNativeSubset)
+	}
 	n := c.native
 	if n == nil {
 		return nil, ErrNoNative

@@ -38,6 +38,45 @@ func main() {
 	defer c.Close()
 	fmt.Printf("connected acct=%s server=%s\n", c.AccountID(), c.ServerVersion())
 
+	switch os.Getenv("TD260AGG_CASE") {
+	case "state-window":
+		for _, tc := range []struct {
+			sql  string
+			rows int
+		}{{stateWindowSQL, 3}, {stateWindowEndsSQL, 1}, {stateWindowEmptySQL, 0}} {
+			if err := run(ctx, c, tc.sql, tc.rows); err != nil {
+				fmt.Fprintln(os.Stderr, "agg failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "stddev-mixed":
+		for _, sql := range []string{stddevMixedSQL, stddevExtremaSQL, stddevAliasSQL} {
+			if err := run(ctx, c, sql, 1); err != nil {
+				fmt.Fprintln(os.Stderr, "agg failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "stddev-window":
+		for _, tc := range []struct {
+			sql  string
+			rows int
+		}{
+			{stddevWindowSQL, 2},
+			{stddevWindowSQL + " limit 1", 1},
+			{stddevWindowSQL + " limit 0", 0},
+			{stddevWindowSQL + " limit 1 offset 1", 1},
+			{stddevWindowSQL + " limit 1 offset 9", 0},
+		} {
+			if err := run(ctx, c, tc.sql, tc.rows); err != nil {
+				fmt.Fprintln(os.Stderr, "agg failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	}
+
 	for _, tc := range []struct {
 		sql  string
 		want int
@@ -139,7 +178,7 @@ func main() {
 		"select csum(cur) from m6",
 		"select mavg(note,2) from d10",                             // non-numeric operand
 		"select spread(note) from d10",                             // spread bars var/bool operands (2.6 rejects)
-		"select stddev(cur) from m6",                               // stable stddev takes the 2.x tscMultiRoundQuery two-stage form
+		"select stddev(cur), first(cur) from m6",                   // selectivity mixes are outside the stable stddev subset
 		"select stddev(note) from d10",                             // stddev numeric-only
 		"select percentile(cur,50) from m6",                        // 2.6 bars percentile on super table queries
 		"select apercentile(cur,50) from m6",                       // same for apercentile
@@ -180,6 +219,15 @@ func main() {
 	fmt.Println("AGG OK")
 }
 
+// stddevMixedSQL uses the tdgo_fan2.meters fixture and the 2.6.0.12 CLI baseline.
+const stddevMixedSQL = "select stddev(current), count(*), stddev(voltage), stddev(current) from meters"
+const stddevExtremaSQL = "select min(current), stddev(current), max(current), spread(voltage) from meters"
+const stddevAliasSQL = "select min(current), stddev(current) as sigma, max(current), spread(voltage) as width from meters"
+const stddevWindowSQL = "select stddev(v), count(*) from samples interval(1s)"
+const stateWindowSQL = "select count(*), sum(v), avg(v) from samples state_window(st)"
+const stateWindowEndsSQL = "select first(v) as head, last(v) as tail from state_child state_window(st) limit 1 offset 1"
+const stateWindowEmptySQL = "select first(v) as head, last(v) as tail from state_child state_window(st) limit 0"
+
 func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 	rows, err := c.Query(ctx, sql)
 	if err != nil {
@@ -204,6 +252,97 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 	}
 	fmt.Printf("%q -> %v %v, %d fetches\n", sql, names, got, rows.Fetches())
 	switch sql {
+	case stateWindowEndsSQL:
+		if len(names) != 2 || names[0] != "head" || names[1] != "tail" || len(got[0]) != 2 {
+			return fmt.Errorf("state window FIRST/LAST: fields = %v, row = %v", names, got[0])
+		}
+		if err := wantCellInt(got, 0, 0, 8); err != nil {
+			return err
+		}
+		return wantCellInt(got, 0, 1, 10)
+	case stateWindowEmptySQL:
+		if rows.Fetches() != 0 || len(names) != 2 {
+			return fmt.Errorf("state window LIMIT 0: fields = %v, FETCH requests = %d", names, rows.Fetches())
+		}
+		return nil
+	case stateWindowSQL:
+		for i, row := range got {
+			if len(row) != 3 {
+				return fmt.Errorf("state window %d: got %d columns, want 3", i, len(row))
+			}
+			count := []int64{2, 2, 1}[i]
+			sum := []int64{6, 18, 15}[i]
+			if err := wantCellInt(got, i, 0, count); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, i, 1, sum); err != nil {
+				return err
+			}
+			if err := wantCellFloat(got, i, 2, float64(sum)/float64(count), 1e-9); err != nil {
+				return err
+			}
+		}
+		return nil
+	case stddevWindowSQL + " limit 0":
+		if rows.Fetches() != 0 {
+			return fmt.Errorf("stddev window LIMIT 0: got %d FETCH requests, want 0", rows.Fetches())
+		}
+		if len(names) != 3 {
+			return fmt.Errorf("stddev window LIMIT 0: fields = %v, want window timestamp and two aggregates", names)
+		}
+		return nil
+	case stddevWindowSQL, stddevWindowSQL + " limit 1",
+		stddevWindowSQL + " limit 1 offset 1", stddevWindowSQL + " limit 1 offset 9":
+		var offset int64
+		if sql == stddevWindowSQL+" limit 1 offset 1" {
+			offset = 1
+		}
+		for i, row := range got {
+			if len(row) != 3 {
+				return fmt.Errorf("stddev window %d: got %d columns, want 3", i, len(row))
+			}
+			window := offset + int64(i)
+			if err := wantCellInt(got, i, 0, 1796600000000+window*1000); err != nil {
+				return err
+			}
+			if err := wantCellFloat(got, i, 1, math.Sqrt(8)*float64(window+1), 1e-9); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, i, 2, 6); err != nil {
+				return err
+			}
+		}
+		return nil
+	case stddevExtremaSQL, stddevAliasSQL:
+		if len(got[0]) != 4 {
+			return fmt.Errorf("stddev with extrema: got %d columns, want 4", len(got[0]))
+		}
+		wantStddev, wantSpread := "stddev(current)", "voltage"
+		if sql == stddevAliasSQL {
+			wantStddev, wantSpread = "sigma", "width"
+		}
+		if len(names) != 4 || names[1] != wantStddev || names[3] != wantSpread {
+			return fmt.Errorf("stddev with extrema: fields = %v, want %q and %q for STDDEV and SPREAD", names, wantStddev, wantSpread)
+		}
+		for col, want := range []float64{11, 5.283622495, 26, 15} {
+			if err := wantFloat(got, col, want, 1e-9); err != nil {
+				return err
+			}
+		}
+		return nil
+	case stddevMixedSQL:
+		if len(got[0]) != 4 {
+			return fmt.Errorf("mixed stddev: got %d columns, want 4", len(got[0]))
+		}
+		if err := wantCount(got, 1, 12); err != nil {
+			return err
+		}
+		for _, col := range []int{0, 2, 3} {
+			if err := wantFloat(got, col, 5.283622495, 1e-9); err != nil {
+				return err
+			}
+		}
+		return nil
 	case "select count(*) from d1":
 		return wantCount(got, 0, 1)
 	case "select count(*) from m6":
