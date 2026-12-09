@@ -9,13 +9,14 @@ import (
 	"github.com/maczh/td-go/v2/errs"
 )
 
-// SelectStatement is the first native read-plan shape: a projection of stored
-// columns from one physical table, with no expression or filter nodes.
+// SelectStatement is the parsed input for the supported native 2.x SELECT
+// plan shapes. The td planner validates each combination before encoding it.
 type SelectStatement struct {
 	Database   string
 	Table      string
 	Columns    []string
 	Aggs       []AggItem
+	Scalar     *ScalarProjection
 	AllColumns bool
 	StartKey   *int64
 	EndKey     *int64
@@ -30,8 +31,11 @@ type SelectStatement struct {
 	EndStrict    bool
 	EndTextSet   bool
 	ColConds     []ColCond
+	GroupBy      []string
+	PartitionBy  []string
 	OrderDesc    bool
-	OrderBy      bool // any ORDER BY ts clause, ASC or DESC
+	OrderBy      bool // any ORDER BY clause, ASC or DESC
+	OrderColumn  string
 	Limit        int64
 	LimitSet     bool
 	Offset       int64
@@ -56,6 +60,126 @@ type SelectStatement struct {
 	FillValue string
 
 	startSet, endSet bool
+}
+
+// ScalarProjection is one numeric column operation with a literal or column
+// operand, such as `voltage + 1` or `voltage + current`.
+type ScalarProjection struct {
+	Column      string
+	Operator    string
+	Literal     string
+	RightColumn string
+	Expr        *ScalarExprNode // non-nil for nested/multi-operator expressions
+	Alias       string
+}
+
+// ScalarExprNode is a numeric scalar expression leaf or binary operator.
+// Leaves set Column or Literal; operator nodes set Op and both children.
+type ScalarExprNode struct {
+	Column, Literal string
+	Op              string
+	Left, Right     *ScalarExprNode
+}
+
+func scalarOperator(tok Token) (string, int) {
+	switch tok {
+	case tokNkPlus:
+		return "+", 1
+	case tokMinus, tokNkMinus:
+		return "-", 1
+	case tokNkStar:
+		return "*", 2
+	case tokNkSlash:
+		return "/", 2
+	default:
+		return "", 0
+	}
+}
+
+func parseScalarExprRest(s *scanner, left *ScalarExprNode, minPrec int) (*ScalarExprNode, error) {
+	for {
+		op, prec := scalarOperator(s.tok)
+		if prec < minPrec {
+			return left, nil
+		}
+		s.next()
+		right, err := parseScalarExprAtom(s)
+		if err != nil {
+			return nil, err
+		}
+		if _, nextPrec := scalarOperator(s.tok); nextPrec > prec {
+			right, err = parseScalarExprRest(s, right, prec+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		left = &ScalarExprNode{Op: op, Left: left, Right: right}
+	}
+}
+
+func parseScalarExprAtom(s *scanner) (*ScalarExprNode, error) {
+	sign := ""
+	if s.tok == tokNkMinus || s.tok == tokNkPlus {
+		sign = s.word()
+		s.next()
+	}
+	switch s.tok {
+	case tokNkInteger, tokNkFloat:
+		literal := sign + s.word()
+		if s.tok == tokNkInteger {
+			if _, err := strconv.ParseInt(literal, 10, 64); err != nil {
+				return nil, s.err("arithmetic integer literal is out of range")
+			}
+		} else if _, err := strconv.ParseFloat(literal, 64); err != nil {
+			return nil, s.err("bad arithmetic float literal")
+		}
+		s.next()
+		return &ScalarExprNode{Literal: literal}, nil
+	case tokNkLp:
+		if sign != "" {
+			return nil, s.err("unary sign in scalar expressions must precede a numeric literal")
+		}
+		s.next()
+		left, err := parseScalarExprAtom(s)
+		if err != nil {
+			return nil, err
+		}
+		left, err = parseScalarExprRest(s, left, 1)
+		if err != nil {
+			return nil, err
+		}
+		if s.tok != tokNkRp {
+			return nil, s.err("expected ) in scalar expression")
+		}
+		s.next()
+		return left, nil
+	default:
+		if sign != "" {
+			return nil, s.err("unary sign in scalar expressions must precede a numeric literal")
+		}
+		column, ok := s.name()
+		if !ok {
+			return nil, s.err("expected numeric literal, column, or ( in scalar expression")
+		}
+		s.next()
+		return &ScalarExprNode{Column: column}, nil
+	}
+}
+
+func scalarProjectionOf(expr *ScalarExprNode) *ScalarProjection {
+	if expr == nil || expr.Op == "" || expr.Left == nil || expr.Right == nil || expr.Left.Column == "" {
+		return nil
+	}
+	p := &ScalarProjection{Column: expr.Left.Column, Operator: expr.Op}
+	if expr.Right.Column != "" && expr.Right.Op == "" && expr.Right.Literal == "" {
+		p.RightColumn = expr.Right.Column
+		return p
+	}
+	if expr.Right.Op == "" && expr.Right.Literal != "" && expr.Right.Column == "" {
+		p.Literal = expr.Right.Literal
+		return p
+	}
+	return nil
 }
 
 // AggItem is one selectivity-function projection item: `count(*)`,
@@ -105,14 +229,21 @@ const (
 	CondLe
 	CondGe
 	CondNe
+	CondIn
+	CondLike
+	CondBetween
 )
 
-// ColCond is one `column <op> literal` condition. Conditions joined by AND
-// form a chain; the driver serializes the whole chain as one expr tree.
+// ColCond is one `column <op> literal` condition with its join to the previous
+// WHERE term. The planner builds AND-before-OR trees from this flat sequence.
 type ColCond struct {
-	Col string
-	Op  CondOp
-	Val Field
+	Col    string
+	Op     CondOp
+	Val    Field
+	Values []Field // set for IN; one condition whose alternatives are grouped
+	// Or joins this condition to the previous WHERE condition with OR;
+	// otherwise the join is AND.
+	Or bool
 }
 
 func IsSelectStatement(sql string) bool {
@@ -121,9 +252,9 @@ func IsSelectStatement(sql string) bool {
 	return s.tok == tokSelect
 }
 
-// ParseSimpleSelect accepts SELECT * or a comma-separated column list from one
-// table. Clauses that need additional physical plan nodes are rejected, never
-// silently dropped from the request.
+// ParseSimpleSelect parses the supported one-table SELECT subset, including
+// filters, aggregates, windows and grouping clauses. Planner-only combinations
+// are retained here and validated before a native request is sent.
 func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 	s := &scanner{src: []byte(sql)}
 	s.next()
@@ -137,11 +268,65 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 		s.next()
 	} else {
 		for {
-			name, ok := s.name()
-			if !ok {
+			var name string
+			var expr *ScalarExprNode
+			if s.tok == tokNkLp {
+				var err error
+				expr, err = parseScalarExprAtom(s)
+				if err != nil {
+					return nil, err
+				}
+				expr, err = parseScalarExprRest(s, expr, 1)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				var ok bool
+				name, ok = s.name()
+				if !ok {
+					return nil, s.err("expected a projected column")
+				}
+				s.next()
+			}
+			if expr != nil || s.tok == tokNkPlus || s.tok == tokMinus || s.tok == tokNkMinus || s.tok == tokNkStar || s.tok == tokNkSlash {
+				if stmt.Scalar != nil || len(stmt.Columns) != 0 || len(stmt.Aggs) != 0 || stmt.AllColumns {
+					return nil, fmt.Errorf("%w: arithmetic projections currently require one scalar expression", ErrOutsideNativeSubset)
+				}
+				if expr == nil {
+					var err error
+					expr, err = parseScalarExprRest(s, &ScalarExprNode{Column: name}, 1)
+					if err != nil {
+						return nil, err
+					}
+				}
+				projection := scalarProjectionOf(expr)
+				if projection == nil {
+					projection = &ScalarProjection{Column: name, Expr: expr}
+					if projection.Column == "" {
+						projection.Column = expr.Column
+					}
+				}
+				stmt.Scalar = projection
+				if s.tok == tokAs {
+					s.next()
+					alias, ok := s.name()
+					if !ok || alias == "" {
+						return nil, s.err("expected a scalar expression alias after AS")
+					}
+					stmt.Scalar.Alias = alias
+					s.next()
+				}
+				if stmt.Scalar.Expr != nil && stmt.Scalar.Alias == "" {
+					return nil, fmt.Errorf("%w: nested scalar expressions require an explicit alias", ErrOutsideNativeSubset)
+				}
+				if s.tok == tokNkComma {
+					return nil, fmt.Errorf("%w: arithmetic projection cannot be mixed with other projections", ErrOutsideNativeSubset)
+				}
+				break
+			}
+			if name == "" {
 				return nil, s.err("expected a projected column")
 			}
-			s.next()
 			if s.tok == tokNkLp {
 				fn := strings.ToLower(name)
 				switch fn {
@@ -380,15 +565,58 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 	}
 	if s.tok == tokWhere {
 		s.next()
+		joinOr := false
 		for {
+			before := len(stmt.ColConds)
 			if err := stmt.parseWhereCond(s); err != nil {
 				return nil, err
 			}
-			if s.tok != tokAnd {
+			if len(stmt.ColConds) == before {
+				if joinOr {
+					return nil, fmt.Errorf("%w: OR mixed with timestamp bounds has no captured 2.6 plan", ErrOutsideNativeSubset)
+				}
+			} else {
+				stmt.ColConds[len(stmt.ColConds)-1].Or = joinOr
+			}
+			if s.tok != tokAnd && s.tok != tokOr {
+				break
+			}
+			joinOr = s.tok == tokOr
+			if joinOr && (stmt.startSet || stmt.endSet || stmt.StartTextSet || stmt.EndTextSet) {
+				return nil, fmt.Errorf("%w: OR mixed with timestamp bounds has no captured 2.6 plan", ErrOutsideNativeSubset)
+			}
+			s.next()
+		}
+	}
+	if s.tok == tokGroup || s.tok == tokPartition {
+		partition := s.tok == tokPartition
+		clause := "GROUP BY"
+		if partition {
+			clause = "PARTITION BY"
+		}
+		s.next()
+		if s.tok != tokBy {
+			return nil, s.err("expected BY after " + clause[:len(clause)-3])
+		}
+		s.next()
+		var names []string
+		for {
+			name, ok := s.name()
+			if !ok {
+				return nil, s.err("expected column after " + clause)
+			}
+			names = append(names, name)
+			s.next()
+			if s.tok != tokNkComma {
 				break
 			}
 			s.next()
 		}
+		if partition {
+			stmt.PartitionBy = names
+			return nil, fmt.Errorf("%w: PARTITION BY is not implemented by the native 2.x planner", ErrOutsideNativeSubset)
+		}
+		stmt.GroupBy = names
 	}
 	if s.tok == tokSession {
 		if err := stmt.parseSession(s); err != nil {
@@ -453,9 +681,20 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 		}
 		s.next()
 		name, ok := s.name()
-		if !ok || name != "ts" {
-			return nil, s.err("ORDER BY only supports ts")
+		if !ok {
+			return nil, s.err("expected an ORDER BY column")
 		}
+		groupKey := false
+		for _, key := range stmt.GroupBy {
+			if strings.EqualFold(name, key) {
+				groupKey = true
+				break
+			}
+		}
+		if len(stmt.GroupBy) > 0 && !groupKey || len(stmt.GroupBy) == 0 && !strings.EqualFold(name, "ts") {
+			return nil, s.err("ORDER BY only supports ts or a GROUP BY key")
+		}
+		stmt.OrderColumn = name
 		s.next()
 		if s.tok == tokDesc {
 			stmt.OrderDesc = true
@@ -512,7 +751,7 @@ func ParseSimpleSelect(sql string) (*SelectStatement, error) {
 	if s.tok != tokEOF {
 		return nil, fmt.Errorf("%w: native single-table SELECT does not yet support trailing clauses", errs.TscSqlSyntaxError)
 	}
-	if !stmt.AllColumns && len(stmt.Columns) == 0 && len(stmt.Aggs) == 0 {
+	if !stmt.AllColumns && len(stmt.Columns) == 0 && len(stmt.Aggs) == 0 && stmt.Scalar == nil {
 		return nil, fmt.Errorf("%w: SELECT needs at least one column", errs.TscSqlSyntaxError)
 	}
 	return stmt, nil
@@ -542,7 +781,7 @@ func isLegacyTsLiteral(v string) bool {
 	return true
 }
 
-// parseWhereCond consumes one ANDed WHERE condition: a ts bound goes to the
+// parseWhereCond consumes one WHERE condition: a ts bound goes to the
 // scan window — integer epoch literals collapse to StartKey/EndKey, quoted
 // datetime literals stay as text for the td layer's precision-aware
 // conversion — and every other `column <op> literal` goes to the ColConds
@@ -553,6 +792,56 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 		return s.err("expected a column name in WHERE")
 	}
 	s.next()
+	if s.tok == tokBetween {
+		if strings.EqualFold(name, "ts") {
+			return fmt.Errorf("%w: timestamp BETWEEN has no captured 2.6 plan", ErrOutsideNativeSubset)
+		}
+		s.next()
+		low, err := s.field()
+		if err != nil {
+			return err
+		}
+		s.next()
+		if s.tok != tokAnd {
+			return s.err("expected AND in BETWEEN range")
+		}
+		s.next()
+		high, err := s.field()
+		if err != nil {
+			return err
+		}
+		s.next()
+		stmt.ColConds = append(stmt.ColConds, ColCond{Col: name, Op: CondBetween, Values: []Field{low, high}})
+		return nil
+	}
+	if s.tok == tokIn {
+		if strings.EqualFold(name, "ts") {
+			return fmt.Errorf("%w: timestamp IN has no captured 2.6 plan", ErrOutsideNativeSubset)
+		}
+		s.next()
+		if s.tok != tokNkLp {
+			return s.err("expected ( after IN")
+		}
+		var values []Field
+		for {
+			s.next()
+			value, err := s.field()
+			if err != nil {
+				return err
+			}
+			values = append(values, value)
+			s.next()
+			if s.tok == tokNkRp {
+				s.next()
+				break
+			}
+			if s.tok != tokNkComma {
+				return s.err("expected , or ) in IN list")
+			}
+		}
+		stmt.ColConds = append(stmt.ColConds, ColCond{Col: name, Op: CondIn, Values: values})
+		return nil
+	}
 	var op CondOp
 	switch s.tok {
 	case tokNkLt:
@@ -565,6 +854,8 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 		op = CondLe
 	case tokNkGe:
 		op = CondGe
+	case tokLike:
+		op = CondLike
 	case tokNkNe, tokNkBangNe:
 		op = CondNe
 	default:
@@ -649,7 +940,8 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 		return nil
 	}
 	if op == CondNe {
-		return s.err("column != needs a plan node outside the native subset")
+		return fmt.Errorf("%w: column not-equal relation has no verified native query plan at offset %d in %s",
+			ErrOutsideNativeSubset, s.pos, s.abbrev())
 	}
 	switch f.Kind {
 	case FieldInt, FieldFloat, FieldStr, FieldBool:

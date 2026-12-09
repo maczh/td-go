@@ -22,6 +22,145 @@
 
 ## 验证命令与结果
 
+### P2 进度（未完成）
+
+- 2026-12-09：单普通表数值投影新增 `+ - * /` scalar expression tree，右侧可为数值常量或数值列
+  （`TSDB_FUNC_SCALAR_EXPR` + BINARY expr-tree 参数）。单运算符表达式已在 2.6.0.12 `tdgo_fan2.f1`
+  实测；嵌套/多运算符表达式支持显式 `AS` 别名，解析优先级、括号、表达式树以及 schema 顺序读取列
+  已有离线测试，并已加入 `scalar-arithmetic` 实服夹具用例 `(voltage + 2.5) * current as ratio`
+  （期望值 2458.5、4903.5）与负数常量 `voltage + -1`；待 2.6 实服恢复后对拍。混合投影、stable
+  和窗口组合明确拒绝；ORDER BY 只接受 ts。
+- 2026-12-09：WHERE 条件新增 `OR`，以扁平条件链记录连接符并按 AND 优先于 OR 构建 2.6 expr tree；
+  时间范围与 OR 混用、stored-column 与 tag 条件跨域 OR 明确拒绝。优先级树 golden、解析边界和
+  planner 单测通过；`tdgo_fan2.f1` 的 `voltage < 222 OR voltage > 230 AND voltage > 230`
+  实服返回 `[221, 231]`，符合 SQL 优先级。
+- 2026-12-09：普通列 `IN (literal, ...)` 已解析为单个分组条件，规划时展开成相等判断的 OR 子树，
+  再与外层 AND/OR 保持正确分组；时间戳 IN 和空/畸形列表拒绝。`tdgo_fan2.f1` 的
+  `voltage IN (221,231)` 与 C CLI 返回相同两行；编码结构单测通过。
+- 2026-12-09：WHERE `LIKE` 映射到 2.6 `TSDB_RELATION_LIKE` 节点；stable TAG 过滤
+  `location LIKE 'city1'` 在 `tdgo_fan2` 返回 `[221,231]`，与 C CLI 逐行一致。parser 和 planner
+  定向测试通过。
+- 2026-12-09：普通列 `BETWEEN low AND high` 编码为闭区间 `>= AND <=` 的分组子树，
+  可正确嵌入外层 AND/OR 条件；时间戳 BETWEEN 与畸形边界拒绝。`tdgo_fan2.f1` 的
+  `voltage BETWEEN 220 AND 230` 返回 `[221]`，与 C CLI 一致。
+- 2026-12-09：stable/normal GROUP BY fan-out 改为 FETCH 到一行就按 typed key 累加，丢弃原始 partial
+  行；byte-slice 分组键在保留时复制，避免保留整个 fetch block。增量合并、重复分组和键生命周期
+  单测通过。此 refactor 需在 2.6 fixture 恢复后重跑 group-normal/stable-group 实服回归。
+- 2026-12-09：分组键排序在调用排序器前先检查每列键类型一致，避免排序比较器遇到异构键时违反排序契约；
+  NULL 仍可与同列任意单一非 NULL 类型并存。类型混杂错误和升/降序用例通过，全量 Go suite 通过。
+- 2026-12-09：增量分组归并中的 FIRST/LAST 获胜值改为复制进 accumulator，避免保留或受 FETCH 原始缓冲区
+  复用影响；分组 merger 对输入键和 `Rows()` 返回键都做所有权隔离；新增缓冲复用与返回值突变回归。
+- 2026-12-09：分组 COUNT/SUM partial 累加现在拒绝非数值 wire cell 与有符号整数溢出，并用
+  `Err2xWireFormat` 显式报告；COUNT 拒绝负值/浮点 partial，AVG 校验 count 非负及溢出，SUM 校验
+  result flag；数值合并、AVG/MIN/MAX/SPREAD/FIRST/LAST 混合 partial、短分组行、未支持聚合函数、
+  畸形 partial 与溢出回归通过。
+  最近一次零 CGO 全量测试、`go vet ./...` 和 `git diff --check` 均通过。
+- 2026-12-09：WHERE literal 编码增加列类型校验，避免数字常量用于 BINARY、字符串用于数值列、
+  数字用于 BOOL 等组合被错误序列化后交给服务端；类型不匹配在发请求前返回子集错误，边界单测通过。
+- 2026-12-09：核实 C CLI 接受 `!=`，但 Go 的关系节点试发后 native 连接返回 EOF；只读查看容器日志发现
+  紧随探测的 `taosd` 崩溃栈为 `qFilter.c:2035 filterAddUnitRange` 的
+  `type == TSDB_DATA_TYPE_BOOL` 断言失败，随后 SIGABRT、容器 exit 134。时间线高度相关，按该报文触发
+  服务端崩溃处理：Go parser 继续在发送前拒绝 `!=`，并增加 `!=`/`<>` parser 回归，不再对容器重试。
+- 同次只读检查确认 `/var/lib/taos` 使用 Docker 持久卷；但重启可能再次执行崩溃恢复流程。在用户明确授权前
+  不启动容器、不操作数据目录。后续离线工作继续推进。
+
+### P3 进度（未完成）
+
+- 2026-12-09：排序 fan-out 的 `LIMIT + OFFSET` 加入 int64 wire 范围校验与边界单测；
+  排序归并拒绝错误类型/索引的时间键；MIN/MAX、SPREAD 区分 NULL/无结果与畸形 partial，避免
+  静默吞掉损坏数据；TOP/BOTTOM 拒绝负 partial 行数；Rows Close 缺少可释放连接时返回 `ErrClosed`，
+  并保持重复 Close 幂等。
+  相应单测、最新 `CGO_ENABLED=0 go test ./...` 与 `git diff --check` 均通过。
+- 2026-12-09：`Rows2x` 句柄释放依赖收窄为 `QueryLegacy/FetchLegacy` 接口，并新增 fake FETCH
+  覆盖跨 subs/seq/merge 结构的重复 `(vgroup,qhandle)` 去重、已完成句柄跳过，以及主 FETCH 错误与
+  free 错误同时保留；定向 `go test ./td -run 'Rows2xReleaseActive|Rows2xFailJoins'` 通过。
+- 2026-12-09：stable INTERVAL 全局 partial 合并后补窗已实现，支持 NULL/VALUE/PREV/NEXT/NONE，
+  并在补窗后统一应用 OFFSET/LIMIT；新增空输入、NONE、窗口对齐与边界覆盖。针对本次新用例的
+  `CGO_ENABLED=0 go test ./td -run 'TestLegacy2xFill'` 与 `git diff --check` 通过。未提权的全量测试
+  因监听 `127.0.0.1:0` 受限而失败，随后获准在沙箱外重跑，`CGO_ENABLED=0 go test ./...` 全绿。
+  此前 Docker 只读检查曾显示 2.6 容器在线，但无现成跨 vgroup fixture；该实现仍待 C client 金样和至少双
+  vgroup native 实服验收。
+- 2.6.0.12 实服 `tdgo_fan2` 上，STDDEV mixed 的三条查询返回值与 C CLI 基线一致。
+  该库 `vgroups=1`，不能作为 P3 跨 vgroup 验收。
+- C CLI 已确认 stable INTERVAL `FILL(NULL)` 合法；1 秒范围、200ms 窗口返回首窗 count=12、
+  其余四窗 NULL。`TZ=UTC TD260AGG_CASE=stable-fill` 在 2.6 单 vgroup fixture 上通过
+  NULL/VALUE/PREV/NEXT 及 LIMIT/OFFSET，与 C CLI 对拍；FILL(NONE) 有离线覆盖。C 源码显示 Fill
+  属于 global merge plan；跨 vgroup FILL 仍待验收。
+- 已有跨 vgroup 夹具 `tdgo_fan6` 无法连接；此前尝试通过 CLI 建立临时 `VGROUPS 3` 数据库时，
+  2.6 server 返回 syntax error，不能据此生成 fixture。后续 2.6 native 探测期间 `td-go-td260`
+  退出码为 134，当前没有可用的 2.6 实服；未获授权前不启动或重建容器。
+- 2026-12-09：通过可访问的 2.6 C CLI 复核 stable 聚合边界：`tscMultiRoundQuery` 仅为
+  `STDDEV_DST` 开启第二轮；`tdgo_fan2` 上 C CLI 接受 HYPERLOGLOG/MODE/RATE，拒绝 IRATE。
+  Go 的 HYPERLOGLOG 已合并各 vnode 的 16,384 个寄存器并计算基数；本轮 `stable-hll` 在 2.6
+  `tdgo_fan2` 实服返回 12，与 C CLI 基线一致（该 fixture 只有一个 vgroup）。本轮另接入 48B
+  `SRateInfo` 解码和 RATE finalizer，`stable-rate` 返回 1238.095238095，与 C CLI 一致；跨 vgroup
+  RATE 对拍仍待 fixture。MODE 仍返回 `Err2xOutsideSubset`，因为 C CLI 基线为 NULL、当前 Go partial
+  原型会选出非空值；
+  `td260agg` 和源码注释已改正此前将其误称为相同“多轮查询”的说明。该 fixture 只有一个 vgroup，
+  本轮结果不能替代跨 vgroup 结果对拍。
+- 对 MODE 的 2.6 BINARY partial 已完成离线布局/计数合并原型和畸形输入测试；但 C CLI 在当前 fixture
+  对 `mode(current)`（子表 `f1` 和超表 `meters`）均返回 NULL，而 Go 按 partial 频次合并得到 26。
+  因无法与 C client 对齐，stable MODE 仍明确拒绝；这不是实服验收通过。
+- P3 仍需核对 MODE/HYPERLOGLOG/RATE/IRATE stable 路径、空腿/NULL partial/部分 FETCH/重定向清理、
+  stable INTERVAL FILL，以及至少两个 vgroup 的 C client 逐列结果与 fetch 次数。详见
+  [P3 执行清单](native-client-go-port.md#p3超级表-fan-out-与全局归并)。
+- 2026-12-09：新增 ordered fan-out FETCH 故障注入回归，验证首个 vgroup FETCH 失败后，仍会向所有
+  未完成句柄发送释放请求并保留主错误；这补齐一条离线错误路径，不替代协议级重定向或多 vgroup 实服验收。
+- 2026-12-09：`tdgo_fan2` 上 `COUNT(*)` 的稳定表过滤条件无匹配行时，C CLI 返回 0 行；Go fan-out
+  原先合成一行 NULL。现当所有腿均无 partial 时返回空 Rows，live `stable-empty` 与 C 基线一致（1 次 FETCH）。
+
+最近一轮回归中发现测试仍引用缺失的 `legacyStateWindowAggregateSupported`，已补回
+2.6 STATE_WINDOW 聚合白名单函数；修复后 `CGO_ENABLED=0 go test ./...`、`go vet ./...`
+及 `git diff --check` 均通过。
+
+P2 增量回归：GROUP/PARTITION parser 边界、复杂投影表达式拒绝、`SGroupbyExpr/SColIndex`
+字段校验及非法 group order 均已覆盖，零 CGO 全量测试与 vet 通过；这些属于 planner 接入前的
+协议防护，不代表 GROUP/PARTITION 已能在 native 2.6 服务端执行。
+
+2026-12-09 P2：补充 stable GROUP BY 的 `GroupCols`、`GroupByColumn` 与
+`GroupOrderType` 编码尝试及协议回归校验（stable/group 标志、分组列数、顺序类型和 query type）。
+`CGO_ENABLED=0 go test ./proto ./td` 通过（沙箱内运行受本地 TCP 监听限制，授权后在沙箱外通过）。
+此记录仅代表本地编码覆盖，服务端尚未接受该请求，P2 仍未完成。
+
+进一步读取 C CLI 抓包后确认 stable tag GROUP BY 的 queryType 是 `0x56`，descriptor 包含
+`group_id` 的列 ID、tag 相对索引、tag 标志及列名，输出表达式数为 3。编码和测试已恢复为此金样；
+此外抓包确认 `groupOrderType=1`，group key 和隐藏 TAG 表达式都使用完整 tag schema 的相对索引 1；
+`groupbyColumn` 位于 header byte 24（tag 分组为 0），byte 25 `hasTagResults=1`。这些字段已修正并加断言；
+此前推导的 `0x14` 不符合实包。最初请求仍返回 `QryInvalidMsg`，后续将 C CLI pcap 与 Go 实际请求逐字段
+对照，补齐 grouped tag 输出函数 `TAG`、COUNT(*) 的普通列读取依赖，以及 454 字节零填充的
+`SGroupbyExpr` 尾部，并确认 stable scan order/orderCol 沿用 C 的默认值 `1/0`。修正后 2.6.0.12
+`tdgo_fan2` 查询返回 6 行，逐行
+key/count/tag-result 为 `[[1,2,1], ... , [6,2,6]]`，与 C CLI 一致；该单 vgroup fixture 仍不能满足跨
+vgroup 标准。
+
+2026-12-09 P2：普通表 GROUP BY 抓包/实服回归继续推进。`OP_Groupby=8` 修正后，
+`select voltage, count(*) from f1 group by voltage` 已返回 `[[221 1] [231 1]]`，与 C CLI 一致；
+省略分组键的 `select count(*) from f1 group by voltage` 在 wire 上仍含隐藏键，现由 `Rows2x.Next`
+按隐藏键前缀剥离，实服结果为 `[[1] [1]]`，字段只有 `count(*)`。普通 GROUP BY 验收脚本通过，
+`CGO_ENABLED=0 GOCACHE=/tmp/td-go-gocache go test ./...` 与 `git diff --check` 通过。
+stable GROUP BY 当时的 `QryInvalidMsg` 已由后续抓包比对定位并修复；目前 GROUP BY 实服仅有单 vgroup 覆盖。
+后续按 stable tag GROUP BY 抓包修正隐藏 `TAG` 表达式的 `colIndex`：此前误用查询投影 tag 列索引，
+现改为完整 tag schema 相对索引并将测试设置为 planner 的真实输入（`GroupKey=false, Fn=TAG`）。
+协议测试及后续 stable GROUP BY 实服通过；隐藏 TAG 表达式索引修正是完整 wire 对齐的一部分。
+
+2026-12-09 P2：首次在 2.6.0.12 上运行已有 STATE_WINDOW 专用验收夹具。Go 对
+`COUNT/SUM/AVG` 的三个状态段结果 `[[2,6,3],[2,18,9],[1,15,15]]`、FIRST/LAST 的
+`LIMIT 1 OFFSET 1` 结果 `[8,10]` 及 `LIMIT 0` 零 FETCH 均与 C CLI 基线一致；更正此前文档中
+“SQL 结果层尚未接入”的过期状态。P2 仍因 GROUP BY 跨 vgroup 对拍、PARTITION 等其他缺口未完成。
+
+同日 2.6 C CLI 对普通表和子表 `PARTITION BY` 查询均返回 syntax error（含与 INTERVAL 组合的形式），
+确认该版本不应由 native parser 接受此语法；Go 继续返回结构化 `ErrOutsideNativeSubset`，与目标 C
+client 行为一致。
+
+同日继续补齐 GROUP BY 合并排序：全部 vgroup partial 合并后按 typed group key 升序稳定排序，
+再应用全局 OFFSET/LIMIT；排序对 NULL、数值、字符串和字节键有显式规则，并拒绝不同类型键混杂。
+新增升/降序及错误类型单测，定向 `CGO_ENABLED=0 go test ./proto ./td -run
+'Legacy(Group|Grouped)|LegacyStableGroupPlan|SortLegacyGroupedRows' -count=1` 通过。随后补上普通表
+`GROUP BY key ORDER BY key [ASC|DESC]` 的解析、wire groupOrderType（DESC=2）和最终排序；`f1`
+单 vgroup 的 `ORDER BY voltage DESC` 与 2.6 C CLI 一致。随后将分组键排序扩展到 stable tag，
+`meters GROUP BY group_id ORDER BY group_id DESC` 在单 vgroup 返回 6 到 1，与 C CLI 逐行一致；
+GROUP BY 跨 vgroup 对拍仍待 fixture。
+
 - `go test ./...`：通过。
 - `go test -race ./...`：通过；生命周期精简后也重新检查了受影响包。
 - `go vet ./...`：通过。

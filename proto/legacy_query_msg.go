@@ -2,8 +2,10 @@ package proto
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // LegacyQueryInput describes the minimal 2.x vnode projection query:
@@ -76,6 +78,9 @@ type LegacyQueryInput struct {
 	// Aggregate marks a selectivity-function plan: the queryType loses
 	// PROJECTION_QUERY and gains STABLE_SUBQUERY on the fan-out form.
 	Aggregate bool
+	// GroupByColumn marks tscSQLParser's groupbyColumn flag. It is distinct
+	// from numOfGroupCols: vnode uses it to select the column-group operator.
+	GroupByColumn bool
 	// Window carries the INTERVAL/SESSION time-window attributes; nil means
 	// the plan has no window. In 2.6 the second INTERVAL argument is the
 	// offset and SLIDING is a separate clause (sliding defaults to interval).
@@ -130,13 +135,27 @@ type LegacyQueryCol struct {
 	ColID int16
 	Type  int16
 	Bytes int32
+	// ColIndex overrides the expression's source index. Scalar expressions
+	// carry an intermediate ColID and preserve their primary-key source index.
+	ColIndex    int16
+	ColIndexSet bool
+	// ScalarExpr is the serialized exprTreeToBinary payload carried as a
+	// BINARY parameter by TSDB_FUNC_SCALAR_EXPR.
+	ScalarExpr []byte
+	// TagIndex is the column's relative position in the complete stable tag
+	// schema. It differs from its position in the query's projected TagCols.
+	TagIndex int16
 	// Tag marks a super-table tag column: the expression becomes a TSDB_FUNC_
 	// TAGPRJ node with the tag flag, mirroring how the C client projects city.
 	Tag bool
 	// Agg makes the expression a selectivity function (Fn: TSDB_FUNC_COUNT or
 	// TSDB_FUNC_SUM): Type/Bytes describe the result (BIGINT/8, DOUBLE/8),
 	// ColType/ColBytes the operand column the vnode reads.
-	Agg      bool
+	Agg bool
+	// GroupKey marks the internal projection inserted by the C planner for a
+	// GROUP BY normal column; it carries the projection parameter that limits
+	// the grouped output column.
+	GroupKey bool
 	Fn       int16
 	ColType  int16
 	ColBytes int32
@@ -179,11 +198,14 @@ type LegacyQueryCol struct {
 
 const (
 	// legacyQueryFixedLen is SQueryTableMsg.tableCols per the 2.6.0.12 DWARF.
-	legacyQueryFixedLen      = 233
-	legacyColumnInfoLen      = 18  // wire SColumnInfo: colId, type, bytes (u16 BE each), then zero flist
-	legacyExprBlockLen       = 752 // wire sizeof(SSqlExpr)
-	legacyTableIdInfoLen     = 20  // wire STableIdInfo: uid(8) tid(4) key(8)
-	legacyQueryTLVLen        = 16  // META_VERSION TLV (10B) + END_MARK TLV (6B)
+	legacyQueryFixedLen  = 233
+	legacyColumnInfoLen  = 18  // wire SColumnInfo: colId, type, bytes (u16 BE each), then zero flist
+	legacyExprBlockLen   = 752 // wire sizeof(SSqlExpr)
+	legacyTableIdInfoLen = 20  // wire STableIdInfo: uid(8) tid(4) key(8)
+	// Stable GROUP BY's C client reserves the 454-byte tail of SGroupbyExpr
+	// after the variable 71-byte descriptors (captured 2.6.0.12).
+	legacyStableGroupTailLen = 454
+	legacyQueryTLVLen        = 16 // META_VERSION TLV (10B) + END_MARK TLV (6B)
 	legacyQueryVer           = "2.6.0.12"
 	legacyQueryTypeTablePrj  = 0x08 | 0x40        // TSDB_QUERY_TYPE_TABLE_QUERY|PROJECTION_QUERY
 	legacyQueryTypeStablePrj = 0x02 | 0x10 | 0x40 // SUBQUERY|STABLE_QUERY|PROJECTION_QUERY (fan-out per vgroup)
@@ -206,6 +228,7 @@ const (
 	LegacyFuncDerivative      = legacyFuncDerivative
 	LegacyFuncStateCount      = legacyFuncStateCount
 	LegacyFuncStateDuration   = legacyFuncStateDuration
+	LegacyFuncScalarExpr      = legacyFuncScalarExpr
 	LegacyFuncPrj             = legacyFuncPrj
 	LegacyFuncDiff            = legacyFuncDiff
 	LegacyFuncCsum            = legacyFuncCsum
@@ -214,6 +237,7 @@ const (
 	LegacyFuncTsDummy         = legacyFuncTsDummy
 	LegacyFuncStddev          = legacyFuncStddev
 	LegacyFuncStddevDst       = legacyFuncStddevDst
+	LegacyFuncTag             = legacyFuncTag
 	LegacyFuncSpread          = legacyFuncSpread
 	LegacyFuncTwa             = legacyFuncTwa
 	LegacyFuncAvg             = legacyFuncAvg
@@ -242,7 +266,7 @@ const (
 	legacyFuncTop             = 11 // TSDB_FUNC_TOP: k rows via the STopBotInfo partial
 	legacyFuncBottom          = 12 // TSDB_FUNC_BOTTOM
 	legacyFuncTs              = 16 // TSDB_FUNC_TS: the per-pair ts column top/bottom project
-	legacyFuncMode            = 40 // TSDB_FUNC_MODE: single-table final form; stables take the 0x16 multi-round BINARY-partial plan
+	legacyFuncMode            = 40 // TSDB_FUNC_MODE: stable plans use a BINARY frequency-table partial
 	legacyFuncHll             = 50 // TSDB_FUNC_HYPERLOGLOG: single-table final form; stables take the 0x16 multi-round BINARY-partial plan
 	legacyFuncPercentile      = 6  // TSDB_FUNC_PERCT: single-table final form (2.6 bars it on stables)
 	legacyFuncAPerct          = 7  // TSDB_FUNC_APERCT: same
@@ -257,10 +281,12 @@ const (
 	legacyFuncMavg            = 34 // TSDB_FUNC_MAVG: row function with an int window param
 	legacyFuncElapsed         = 37 // TSDB_FUNC_ELAPSED: selectivity form returning one row
 	legacyFuncTsDummy         = 17 // TSDB_FUNC_TS_DUMMY: the ts column auto-prepended to row-function plans
+	legacyFuncScalarExpr      = 23 // TSDB_FUNC_SCALAR_EXPR: serialized arithmetic expression
 	legacyFuncPrj             = 21 // TSDB_FUNC_PRJ
 	legacyFuncTagPrj          = 22 // TSDB_FUNC_TAGPRJ: tbname pseudo-column and real tag columns
 	legacyOpProject           = 7  // OP_Project
 	legacyOpAggregate         = 6  // OP_Aggregate, single-table selectivity plan
+	legacyOpGroupBy           = 8  // OP_Groupby, normal-column GROUP BY
 	legacyOpMultiTableAgg     = 14 // OP_MultiTableAggregate, stable fan-out in the trailing operator array
 	legacyOpDataBlocksOptScan = 2  // OP_DataBlocksOptScan, the tableScanOperator when the scan is reversed
 	legacyOpRowDataScan       = 3  // OP_RowDataScan, the tableScanOperator for row-function plans
@@ -274,12 +300,15 @@ const (
 	// operator of a stable INTERVAL fan-out leg (captured sw/00).
 	legacyOpStableTimeWindow = 15
 	legacyFuncTagDummy       = 18 // TSDB_FUNC_TAG_DUMMY: tbname inside a window plan
+	legacyFuncTag            = 20 // TSDB_FUNC_TAG: hidden tag key in grouped stable results
 	// legacyDataSetFlag is 2.x's DATA_SET_FLAG (sizeof ','): the vnode writes
 	// it beside an aggregate partial result to mark the value as set
 	// (non-NULL). Observed live in the stable fan-out interResult regions of
 	// sum/min/max on 2.6.0.12.
 	legacyDataSetFlag = int32(',')
 )
+
+var ErrBadLegacyGroupColumn = errors.New("proto: invalid legacy group column")
 
 // EncodeLegacyQuery serializes an SQueryTableMsg exactly as the 2.6.0.12 C
 // client does on the wire (verified byte-for-byte against a tcpdump capture of
@@ -311,12 +340,18 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			return nil, fmt.Errorf("proto: legacy state-window group order must be ascending")
 		}
 	}
+	if len(in.GroupCols) > 0 && in.GroupOrderType != 0 && in.GroupOrderType != 1 && in.GroupOrderType != 2 {
+		return nil, fmt.Errorf("%w: order type %d is invalid", ErrBadLegacyGroupColumn, in.GroupOrderType)
+	}
 	for _, group := range in.GroupCols {
 		if group.ColID < 0 || group.ColIdx < 0 {
-			return nil, fmt.Errorf("proto: legacy group column indexes must be non-negative")
+			return nil, fmt.Errorf("%w: indexes must be non-negative", ErrBadLegacyGroupColumn)
 		}
 		if len(group.Name) > 64 {
-			return nil, fmt.Errorf("proto: legacy group column name too long: %d", len(group.Name))
+			return nil, fmt.Errorf("%w: name too long: %d", ErrBadLegacyGroupColumn, len(group.Name))
+		}
+		if strings.IndexByte(group.Name, 0) >= 0 {
+			return nil, fmt.Errorf("%w: name contains NUL", ErrBadLegacyGroupColumn)
 		}
 	}
 	if len(in.SQL) > 1<<20 {
@@ -424,6 +459,8 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// the end of the expression region (captured stg6/q0: "ge" right before
 	// the STableIdInfo block).
 	stateOperLen := 0
+	scalarExprLen := 0
+	scalarExprCount := 0
 	for _, c := range exprs {
 		if !c.Agg && (c.Fn == legacyFuncStateCount || c.Fn == legacyFuncStateDuration) {
 			if len(c.StateOper) > int(LegacyQueryBodyLimit)-stateOperLen {
@@ -431,8 +468,18 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			}
 			stateOperLen += len(c.StateOper)
 		}
+		if len(c.ScalarExpr) > 0 {
+			if len(c.ScalarExpr) > int(LegacyQueryBodyLimit)-scalarExprLen {
+				return nil, fmt.Errorf("proto: scalar expression section exceeds 16 MiB")
+			}
+			scalarExprLen += len(c.ScalarExpr)
+			scalarExprCount++
+		}
 	}
-	offTableId := offExpr + len(exprs)*legacyExprBlockLen + stateOperLen
+	if scalarExprCount > 1 {
+		return nil, fmt.Errorf("proto: multiple scalar expression parameters are outside the captured 2.6 subset")
+	}
+	offTableId := offExpr + len(exprs)*legacyExprBlockLen + stateOperLen + scalarExprLen
 	// tscBuildQueryMsg writes the int64 fillVal array between the table info
 	// block and the tag column list whenever fillType != TSDB_FILL_NONE
 	// (captured wts/08: [0, INT64_MIN] for fill(NULL) over a count column).
@@ -445,6 +492,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	}
 	offGroup := offTableId + legacyTableIdInfoLen
 	groupLen := len(in.GroupCols) * 71 // int16 colId/index/flag + 65-byte name
+	if in.StableScan && len(in.GroupCols) > 0 {
+		groupLen += legacyStableGroupTailLen
+	}
 	offFillVals := offGroup + groupLen
 	offTagCols := offFillVals + fillValLen
 	offTagCond := offTagCols + len(in.TagCols)*legacyColumnInfoLen
@@ -476,6 +526,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	copy(b[9:21], legacyQueryVer)
 	if in.StableScan {
 		b[21] = 1 // stableQuery
+	}
+	if in.GroupByColumn {
+		b[24] = 1 // groupbyColumn
 	}
 	if in.StateWindow {
 		b[34] = 1 // stateWindow
@@ -568,8 +621,19 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	} else if in.RowScan {
 		qType = legacyQueryTypeTableAgg // row-function plans keep TABLE_QUERY alone
 	}
+	if in.StableScan && len(in.GroupCols) > 0 {
+		// C CLI golden for stable tag GROUP BY carries SUBQUERY | STABLE_QUERY
+		// | PROJECTION_QUERY (0x56), without STABLE_SUBQUERY.
+		qType = legacyQueryTypeStablePrj
+	}
 	if opOrder {
 		qType |= legacyQueryTypeStableSub // tscCreateSTableSubquery's type mark
+	}
+	if in.StableScan && len(in.GroupCols) > 0 {
+		// tscCreateSTableSubquery marks grouped stable fan-out legs as a
+		// stable subquery and disables vnode LIMIT/OFFSET; the client merges
+		// all groups locally.
+		qType |= legacyQueryTypeStableSub
 	}
 	if in.Window != nil && in.StableScan && in.IncludeTbname {
 		// The sw/16 capture keeps PROJECTION_QUERY when the window plan
@@ -611,7 +675,15 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		o := offExpr + i*legacyExprBlockLen
 		// aliasName@0..64 and token@65..129 stay zero (the client leaves the
 		// calloc'ed SSqlExpr untouched except for the fields below).
-		if c.ColID < 0 { // tbname pseudo-column
+		if len(c.ScalarExpr) > 0 {
+			be16(o+130, c.ColID)
+			colIndex := c.ColID
+			if c.ColIndexSet {
+				colIndex = c.ColIndex
+			}
+			be16(o+132, colIndex)
+			binary.BigEndian.PutUint16(b[o+664:], uint16(legacyFuncScalarExpr))
+		} else if c.ColID < 0 { // tbname pseudo-column
 			be16(o+130, -1) // SColIndex.colId: -1 selects tbname
 			be16(o+132, -1) // SColIndex.colIndex
 			be16(o+134, 1)  // SColIndex.flag marks the pseudo-column
@@ -622,16 +694,24 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 				tbFn = legacyFuncTagDummy
 			}
 			binary.BigEndian.PutUint16(b[o+664:], tbFn)
-		} else if c.Tag { // real tag column: TAGPRJ with the TSDB_COL_TAG flag
+		} else if c.Tag { // real tag column: TAGPRJ (or hidden TAG) with the TSDB_COL_TAG flag
 			be16(o+130, c.ColID)
-			for ti, t := range in.TagCols {
-				if t.ColID == c.ColID {
-					be16(o+132, int16(ti)) // index in the tag schema
-					break
+			if c.GroupKey || c.Fn == legacyFuncTag {
+				be16(o+132, c.TagIndex)
+			} else {
+				for ti, t := range in.TagCols {
+					if t.ColID == c.ColID {
+						be16(o+132, int16(ti))
+						break
+					}
 				}
 			}
 			be16(o+134, 1) // TSDB_COL_TAG
-			binary.BigEndian.PutUint16(b[o+664:], legacyFuncTagPrj)
+			fn := uint16(legacyFuncTagPrj)
+			if c.Fn == legacyFuncTag {
+				fn = legacyFuncTag
+			}
+			binary.BigEndian.PutUint16(b[o+664:], fn)
 		} else if c.Agg { // selectivity function over an operand column
 			be16(o+130, c.ColID)
 			be16(o+132, c.ColID)
@@ -646,6 +726,14 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			// flag@134: TSDB_COL_NORMAL stays zero.
 			binary.BigEndian.PutUint16(b[o+664:], legacyFuncPrj)
 		}
+		if c.GroupKey && !c.Tag {
+			// Normal grouped projections carry output-row limit=1. TAG/TAGPRJ
+			// expressions identify a group through the group descriptor itself.
+			binary.BigEndian.PutUint16(b[o+680:], 1)
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeInt))
+			binary.BigEndian.PutUint32(b[o+692:], 4)
+			binary.BigEndian.PutUint64(b[o+696:], 1)
+		}
 		binary.BigEndian.PutUint64(b[o+656:], in.UID)
 		binary.BigEndian.PutUint16(b[o+666:], uint16(c.Type))  // resType
 		binary.BigEndian.PutUint16(b[o+668:], uint16(c.Bytes)) // resBytes
@@ -659,7 +747,13 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 		}
 		binary.BigEndian.PutUint16(b[o+676:], uint16(colType))  // colType
 		binary.BigEndian.PutUint16(b[o+678:], uint16(colBytes)) // colBytes
-		// numOfParams@680, param[3]@688..735, offset@736: zero.
+		// numOfParams@680, param[3]@688..735, offset@736: zero unless the
+		// expression is a scalar arithmetic tree carried as BINARY param[0].
+		if len(c.ScalarExpr) > 0 {
+			binary.BigEndian.PutUint16(b[o+680:], 1)
+			binary.BigEndian.PutUint32(b[o+688:], uint32(LegacyTypeBinary))
+			binary.BigEndian.PutUint32(b[o+692:], uint32(len(c.ScalarExpr)))
+		}
 		// setSelectivityFunc gives last() one tVariant parameter: the DESC
 		// block order it needs to find the final row.
 		if c.Agg && (c.Fn == legacyFuncLast || c.Fn == legacyFuncLastDst) {
@@ -766,6 +860,11 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 			operOff += copy(b[operOff:], c.StateOper)
 		}
 	}
+	for _, c := range exprs {
+		if len(c.ScalarExpr) > 0 {
+			operOff += copy(b[operOff:], c.ScalarExpr)
+		}
+	}
 
 	binary.BigEndian.PutUint64(b[offTableId:], in.UID)
 	binary.BigEndian.PutUint32(b[offTableId+8:], uint32(in.TID))
@@ -800,9 +899,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	copy(b[offTagCond:], in.TagCond)
 	groupOff := offGroup
 	for _, g := range in.GroupCols {
-		be16(groupOff, g.ColID)
-		be16(groupOff+2, g.ColIdx)
-		be16(groupOff+4, g.Flag)
+		binary.BigEndian.PutUint16(b[groupOff:], uint16(g.ColID))
+		binary.BigEndian.PutUint16(b[groupOff+2:], uint16(g.ColIdx))
+		binary.BigEndian.PutUint16(b[groupOff+4:], uint16(g.Flag))
 		copy(b[groupOff+6:groupOff+71], g.Name)
 		groupOff += 71
 	}
@@ -813,7 +912,9 @@ func EncodeLegacyQuery(in LegacyQueryInput) ([]byte, error) {
 	// with the single window operator instead (captured ivg/ivg3: interval →
 	// [OP_TimeWindow], session → [OP_SessionWindow], no OP_Order/OP_Limit).
 	op := uint32(legacyOpProject)
-	if in.Aggregate {
+	if in.GroupByColumn {
+		op = uint32(legacyOpGroupBy)
+	} else if in.Aggregate {
 		op = legacyOpAggregate
 		if in.StableScan {
 			op = legacyOpMultiTableAgg

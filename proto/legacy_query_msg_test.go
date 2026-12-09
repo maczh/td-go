@@ -8,6 +8,56 @@ import (
 	"testing"
 )
 
+func TestEncodeLegacyQueryScalarArithmeticExpression(t *testing.T) {
+	tree, err := EncodeLegacyExprTree(&LegacyExprNode{
+		Op:         LegacyArithmeticAdd,
+		Left:       &LegacyExprNode{Col: &LegacyExprCol{ColID: 2, Type: LegacyTypeInt, Bytes: 4, Name: "voltage"}},
+		Right:      &LegacyExprNode{Val: &LegacyExprVal{NType: uint32(LegacyTypeBigInt), I64: 1}},
+		ResultType: uint16(LegacyTypeDouble), ResultBytes: 8, HasResult: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := EncodeLegacyQuery(LegacyQueryInput{
+		UID: 2, TID: 1, SQL: "select voltage+1 from f1",
+		ReadCols: []LegacyQueryCol{
+			{ColID: 0, Type: int16(LegacyTypeTime), Bytes: 8},
+			{ColID: 2, Type: int16(LegacyTypeInt), Bytes: 4},
+		},
+		Cols: []LegacyQueryCol{{
+			ColID: -5000, ColIndex: 0, ColIndexSet: true,
+			Type: int16(LegacyTypeDouble), Bytes: 8, ColType: int16(LegacyTypeTime), ColBytes: 8,
+			Fn: LegacyFuncScalarExpr, ScalarExpr: tree,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expr := legacyQueryFixedLen + 2*legacyColumnInfoLen
+	if got := int16(binary.BigEndian.Uint16(body[expr+130:])); got != -5000 {
+		t.Fatalf("scalar colId = %d, want -5000", got)
+	}
+	if got := int16(binary.BigEndian.Uint16(body[expr+132:])); got != 0 {
+		t.Fatalf("scalar colIndex = %d, want source index 0", got)
+	}
+	if got := binary.BigEndian.Uint16(body[expr+664:]); got != LegacyFuncScalarExpr {
+		t.Fatalf("scalar functionId = %d, want %d", got, LegacyFuncScalarExpr)
+	}
+	if got := binary.BigEndian.Uint16(body[expr+680:]); got != 1 {
+		t.Fatalf("scalar numOfParams = %d, want 1", got)
+	}
+	if got := binary.BigEndian.Uint32(body[expr+688:]); got != uint32(LegacyTypeBinary) {
+		t.Fatalf("scalar param type = %d, want BINARY", got)
+	}
+	if got := binary.BigEndian.Uint32(body[expr+692:]); got != uint32(len(tree)) {
+		t.Fatalf("scalar param length = %d, want %d", got, len(tree))
+	}
+	param := expr + legacyExprBlockLen
+	if !bytes.Equal(body[param:param+len(tree)], tree) {
+		t.Fatalf("scalar param bytes = %x, want %x", body[param:param+len(tree)], tree)
+	}
+}
+
 // TestEncodeLegacyQueryGolden pins EncodeLegacyQuery against a tcpdump capture
 // of the 2.6.0.12 C client running `select * from tdgo_ins.d3;` (tdgo_ins is a
 // stable with child table d3: ts TIMESTAMP, current FLOAT, voltage INT).

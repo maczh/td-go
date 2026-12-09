@@ -1,6 +1,9 @@
 package par
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestParseSimpleSelectAggregateAliases(t *testing.T) {
 	stmt, err := ParseSimpleSelect("select spread(v) as width, stddev(v) as sigma from t")
@@ -56,9 +59,180 @@ func TestParseSimpleSelect(t *testing.T) {
 }
 
 func TestParseSimpleSelectRejectsUnplannedClauses(t *testing.T) {
-	for _, sql := range []string{"select ts from t where sample in (1, 2)", "select sample(cur, 2) from t", "select percentile(cur, 101) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
+	for _, sql := range []string{"select sample(cur, 2) from t", "select percentile(cur, 101) from t", "select ts from t order by sample", "select ts from t; select * from u"} {
 		if _, err := ParseSimpleSelect(sql); err == nil {
 			t.Errorf("%q was accepted without a plan node", sql)
+		}
+	}
+}
+
+func TestParseSimpleSelectInPredicate(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select voltage from f1 where voltage in (221, 231)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stmt.ColConds) != 1 || stmt.ColConds[0].Op != CondIn || len(stmt.ColConds[0].Values) != 2 ||
+		stmt.ColConds[0].Values[0] != (Field{Kind: FieldInt, Text: "221"}) || stmt.ColConds[0].Values[1] != (Field{Kind: FieldInt, Text: "231"}) {
+		t.Fatalf("IN condition = %+v", stmt.ColConds)
+	}
+	for _, sql := range []string{"select ts from f1 where ts in (1,2)", "select v from t where v in ()", "select v from t where v in (1,)", "select v from t where v in (1, 2"} {
+		if _, err := ParseSimpleSelect(sql); err == nil {
+			t.Errorf("%q was accepted", sql)
+		}
+	}
+}
+
+func TestParseSimpleSelectLikePredicate(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select voltage from meters where location like 'city1'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stmt.ColConds) != 1 || stmt.ColConds[0].Op != CondLike ||
+		stmt.ColConds[0].Val.Kind != FieldStr || stmt.ColConds[0].Val.Text != "city1" {
+		t.Fatalf("LIKE condition = %+v", stmt.ColConds)
+	}
+}
+
+func TestParseSimpleSelectBetweenPredicate(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select voltage from f1 where voltage between 220 and 230 and voltage > 200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stmt.ColConds) != 2 || stmt.ColConds[0].Op != CondBetween || len(stmt.ColConds[0].Values) != 2 ||
+		stmt.ColConds[0].Values[0].Text != "220" || stmt.ColConds[0].Values[1].Text != "230" || stmt.ColConds[1].Op != CondGt {
+		t.Fatalf("BETWEEN conditions = %+v", stmt.ColConds)
+	}
+	for _, sql := range []string{"select ts from f1 where ts between 10 and 20", "select v from t where v between 1"} {
+		if _, err := ParseSimpleSelect(sql); err == nil {
+			t.Errorf("%q was accepted", sql)
+		}
+	}
+}
+
+func TestParseSimpleSelectRejectsNotEqualRelation(t *testing.T) {
+	for _, sql := range []string{
+		"select voltage from f1 where voltage != 221",
+		"select voltage from f1 where voltage <> 221",
+	} {
+		if _, err := ParseSimpleSelect(sql); !errors.Is(err, ErrOutsideNativeSubset) {
+			t.Errorf("not-equal relation %q error = %v, want ErrOutsideNativeSubset", sql, err)
+		}
+	}
+}
+
+func TestParseSimpleSelectRejectsGroupPlansStructurally(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select count(*) from t group by v")
+	if err != nil || len(stmt.GroupBy) != 1 || stmt.GroupBy[0] != "v" {
+		t.Errorf("GROUP BY parse = %+v, %v", stmt, err)
+	}
+	if _, err := ParseSimpleSelect("select count(*) from meters partition by group_id, location"); !errors.Is(err, ErrOutsideNativeSubset) {
+		t.Errorf("PARTITION BY error = %v, want ErrOutsideNativeSubset", err)
+	}
+}
+
+func TestParseSimpleSelectGroupOrderByKey(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select voltage, count(*) from f1 group by voltage order by voltage desc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stmt.OrderBy || !stmt.OrderDesc || stmt.OrderColumn != "voltage" {
+		t.Fatalf("GROUP BY ordering = %+v, want voltage DESC", stmt)
+	}
+	for _, sql := range []string{
+		"select ts from t order by voltage",
+		"select voltage, count(*) from t group by voltage order by ts",
+		"select voltage, count(*) from t group by voltage order by count",
+	} {
+		if _, err := ParseSimpleSelect(sql); err == nil {
+			t.Errorf("%q was accepted without an ORDER BY plan", sql)
+		}
+	}
+}
+
+func TestParseSimpleSelectRejectsMalformedGroupSyntax(t *testing.T) {
+	for _, sql := range []string{
+		"select count(*) from t group v",
+		"select count(*) from t group by",
+		"select count(*) from t partition by v,",
+	} {
+		if _, err := ParseSimpleSelect(sql); err == nil {
+			t.Errorf("%q was accepted with malformed grouping syntax", sql)
+		}
+	}
+}
+
+func TestParseSimpleSelectScalarArithmetic(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want ScalarProjection
+	}{
+		{"select v+1 from t", ScalarProjection{Column: "v", Operator: "+", Literal: "1"}},
+		{"select v - 1.5 as shifted from t", ScalarProjection{Column: "v", Operator: "-", Literal: "1.5", Alias: "shifted"}},
+		{"select v*2 from t", ScalarProjection{Column: "v", Operator: "*", Literal: "2"}},
+		{"select v/2 from t", ScalarProjection{Column: "v", Operator: "/", Literal: "2"}},
+		{"select v+other from t", ScalarProjection{Column: "v", Operator: "+", RightColumn: "other"}},
+	} {
+		stmt, err := ParseSimpleSelect(tc.sql)
+		if err != nil {
+			t.Errorf("%q parse error = %v", tc.sql, err)
+			continue
+		}
+		if stmt.Scalar == nil || *stmt.Scalar != tc.want {
+			t.Errorf("%q scalar = %+v, want %+v", tc.sql, stmt.Scalar, tc.want)
+		}
+	}
+	for _, sql := range []string{
+		"select v+other*2 from t",
+		"select v+1, ts from t",
+	} {
+		if _, err := ParseSimpleSelect(sql); err == nil {
+			t.Errorf("%q was accepted without a scalar expression plan", sql)
+		}
+	}
+}
+
+func TestParseSimpleSelectNestedScalarArithmetic(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select voltage + 1 * current as adjusted from f1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := stmt.Scalar.Expr
+	if root == nil || root.Op != "+" || root.Left == nil || root.Left.Column != "voltage" ||
+		root.Right == nil || root.Right.Op != "*" || root.Right.Left.Literal != "1" || root.Right.Right.Column != "current" ||
+		stmt.Scalar.Alias != "adjusted" {
+		t.Fatalf("nested scalar AST = %+v", stmt.Scalar)
+	}
+	paren, err := ParseSimpleSelect("select voltage + (1 * current) as adjusted from f1")
+	if err != nil || paren.Scalar.Expr == nil || paren.Scalar.Expr.Right.Op != "*" {
+		t.Fatalf("parenthesized scalar = %+v, %v", paren, err)
+	}
+	leadingParen, err := ParseSimpleSelect("select (voltage + 1) * current as adjusted from f1")
+	if err != nil || leadingParen.Scalar.Expr == nil || leadingParen.Scalar.Expr.Op != "*" || leadingParen.Scalar.Expr.Left.Op != "+" {
+		t.Fatalf("leading parenthesized scalar = %+v, %v", leadingParen, err)
+	}
+	if _, err := ParseSimpleSelect("select voltage + 1 * current from f1"); !errors.Is(err, ErrOutsideNativeSubset) {
+		t.Errorf("nested scalar without alias error = %v, want ErrOutsideNativeSubset", err)
+	}
+}
+
+func TestParseSimpleSelectScalarSignedLiteral(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select voltage + -1 from f1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stmt.Scalar == nil || stmt.Scalar.Literal != "-1" || stmt.Scalar.Operator != "+" {
+		t.Fatalf("signed scalar literal = %+v, want voltage + -1", stmt.Scalar)
+	}
+	if _, err := ParseSimpleSelect("select voltage + -current as adjusted from f1"); err == nil {
+		t.Fatal("unary sign on a column was accepted")
+	}
+	for _, sql := range []string{
+		"select voltage + from f1",
+		"select voltage + 1 * from f1",
+		"select (voltage + 1 as adjusted from f1",
+	} {
+		if _, err := ParseSimpleSelect(sql); err == nil {
+			t.Errorf("malformed scalar expression %q was accepted", sql)
 		}
 	}
 }
@@ -252,11 +426,29 @@ func TestParseSimpleSelectColConds(t *testing.T) {
 	if len(got.ColConds) != 2 {
 		t.Fatalf("got %+v", got.ColConds)
 	}
-	if got.ColConds[0] != (ColCond{Col: "cur", Op: CondGt, Val: Field{Kind: FieldFloat, Text: "2.5"}}) {
+	if got.ColConds[0].Col != "cur" || got.ColConds[0].Op != CondGt || got.ColConds[0].Val != (Field{Kind: FieldFloat, Text: "2.5"}) {
 		t.Errorf("first cond = %+v", got.ColConds[0])
 	}
-	if got.ColConds[1] != (ColCond{Col: "vol", Op: CondLt, Val: Field{Kind: FieldInt, Text: "90"}}) {
+	if got.ColConds[1].Col != "vol" || got.ColConds[1].Op != CondLt || got.ColConds[1].Val != (Field{Kind: FieldInt, Text: "90"}) {
 		t.Errorf("second cond = %+v", got.ColConds[1])
+	}
+}
+
+func TestParseSimpleSelectOrConditions(t *testing.T) {
+	stmt, err := ParseSimpleSelect("select voltage from f1 where voltage < 222 or voltage > 230 and voltage < 240")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stmt.ColConds) != 3 || stmt.ColConds[0].Or || !stmt.ColConds[1].Or || stmt.ColConds[2].Or {
+		t.Fatalf("WHERE joins = %+v, want left-to-right OR marker with AND after it", stmt.ColConds)
+	}
+	for _, sql := range []string{
+		"select ts from t where ts > 10 or ts < 20",
+		"select ts from t where voltage > 10 or ts < 20",
+	} {
+		if _, err := ParseSimpleSelect(sql); !errors.Is(err, ErrOutsideNativeSubset) {
+			t.Errorf("%q error = %v, want ErrOutsideNativeSubset", sql, err)
+		}
 	}
 }
 

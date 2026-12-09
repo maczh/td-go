@@ -1,6 +1,7 @@
 package td
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strings"
@@ -35,6 +36,200 @@ func TestClient2xQualify(t *testing.T) {
 	c2 := &Client2x{acctID: "0"}
 	if _, err := c2.qualifyTable("", "tbl"); err == nil {
 		t.Fatal("unqualified table with no session db must fail")
+	}
+}
+
+func TestLegacy2xFanoutLimit(t *testing.T) {
+	for _, tc := range []struct {
+		limit, offset int64
+		want          int64
+		bad           bool
+	}{
+		{limit: 7, offset: 3, want: 10},
+		{limit: 0, offset: 0, want: 0},
+		{limit: math.MaxInt64, offset: 1, bad: true},
+		{limit: -1, offset: 0, bad: true},
+		{limit: 1, offset: -1, bad: true},
+		{limit: math.MaxInt64, offset: 0, want: math.MaxInt64},
+	} {
+		got, err := legacy2xFanoutLimit(tc.limit, tc.offset)
+		if tc.bad {
+			if err == nil {
+				t.Errorf("limit=%d offset=%d: got %d, want error", tc.limit, tc.offset, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("limit=%d offset=%d: got %d, %v; want %d", tc.limit, tc.offset, got, err, tc.want)
+		}
+	}
+}
+
+func TestLegacy2xMergeTimestampValidation(t *testing.T) {
+	if got, err := legacy2xMergeTs(proto.LegacyTableRow{int64(42)}, 0); err != nil || got != 42 {
+		t.Fatalf("legacy2xMergeTs(int64) = %d, %v; want 42, nil", got, err)
+	}
+	for _, row := range []proto.LegacyTableRow{{nil}, {int32(42)}, {"42"}, {[]byte("42")}} {
+		if got, err := legacy2xMergeTs(row, 0); err == nil || !errors.Is(err, Err2xWireFormat) {
+			t.Errorf("legacy2xMergeTs(%T) = %d, %v; want wire-format error", row[0], got, err)
+		}
+	}
+	for _, index := range []int{-1, 1} {
+		if _, err := legacy2xMergeTs(proto.LegacyTableRow{int64(42)}, index); !errors.Is(err, Err2xWireFormat) {
+			t.Errorf("legacy2xMergeTs index %d error = %v, want Err2xWireFormat", index, err)
+		}
+	}
+}
+
+func TestRows2xCloseReportsUnreleasableFanoutHandles(t *testing.T) {
+	r := &Rows2x{subs: []legacy2xSub{{vgroup: 1, qhandle: 10}, {vgroup: 2, qhandle: 20}}}
+	if err := r.Close(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Close error = %v, want ErrClosed", err)
+	}
+	if !errors.Is(r.Err(), ErrClosed) {
+		t.Fatalf("Rows2x.Err = %v, want ErrClosed", r.Err())
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("second Close error = %v, want nil", err)
+	}
+}
+
+type legacy2xFetchCall struct {
+	vgroup int32
+	handle uint64
+	free   bool
+}
+
+type legacy2xFetchFake struct {
+	calls []legacy2xFetchCall
+	err   error
+}
+
+func (*legacy2xFetchFake) QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error) {
+	return proto.LegacyQueryRsp{}, errors.New("unexpected query request")
+}
+
+func (f *legacy2xFetchFake) FetchLegacy(_ context.Context, vgroup int32, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
+	f.calls = append(f.calls, legacy2xFetchCall{vgroup: vgroup, handle: handle, free: free})
+	if f.err != nil {
+		return proto.LegacyRetrieveRsp{}, f.err
+	}
+	return proto.LegacyRetrieveRsp{Completed: 1}, nil
+}
+
+func TestRows2xReleaseActiveDeduplicatesAndSkipsCompletedHandles(t *testing.T) {
+	fake := &legacy2xFetchFake{}
+	r := &Rows2x{
+		conn: fake,
+		subs: []legacy2xSub{
+			{vgroup: 1, qhandle: 10},
+			{vgroup: 1, qhandle: 10}, // duplicate subquery handle
+			{vgroup: 2, qhandle: 20},
+			{vgroup: 3, qhandle: 30, done: true},
+		},
+		seq: &legacy2xSeq{vgroup: 2, qhandle: 20}, // duplicate across plan variants
+		merge: &legacy2xMerge{legs: []legacy2xMergeLeg{
+			{vgroup: 4, qhandle: 40},
+			{vgroup: 3, qhandle: 30, done: true},
+		}},
+	}
+	if err := r.releaseActive(); err != nil {
+		t.Fatalf("releaseActive error = %v", err)
+	}
+	want := []legacy2xFetchCall{{1, 10, true}, {2, 20, true}, {4, 40, true}}
+	if len(fake.calls) != len(want) {
+		t.Fatalf("release calls = %#v, want %#v", fake.calls, want)
+	}
+	for i := range want {
+		if fake.calls[i] != want[i] {
+			t.Fatalf("release call %d = %#v, want %#v", i, fake.calls[i], want[i])
+		}
+	}
+	if r.subs != nil || r.seq != nil || r.merge != nil {
+		t.Fatal("releaseActive retained query plan handles")
+	}
+}
+
+func TestRows2xFailJoinsFetchAndReleaseErrors(t *testing.T) {
+	fetchErr := errors.New("fetch failed")
+	cleanupErr := errors.New("release failed")
+	fake := &legacy2xFetchFake{err: cleanupErr}
+	r := &Rows2x{conn: fake, subs: []legacy2xSub{{vgroup: 2, qhandle: 20}}}
+	if r.fail(fetchErr) {
+		t.Fatal("fail unexpectedly advanced rows")
+	}
+	if !errors.Is(r.Err(), fetchErr) || !errors.Is(r.Err(), cleanupErr) {
+		t.Fatalf("Rows2x.Err = %v, want both primary and cleanup errors", r.Err())
+	}
+	if len(fake.calls) != 1 || fake.calls[0] != (legacy2xFetchCall{2, 20, true}) {
+		t.Fatalf("release calls = %#v, want one free request", fake.calls)
+	}
+}
+
+type legacy2xMidFetchFailFake struct {
+	calls []legacy2xFetchCall
+	reads int
+}
+
+func (*legacy2xMidFetchFailFake) QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error) {
+	return proto.LegacyQueryRsp{}, errors.New("unexpected query request")
+}
+
+func (f *legacy2xMidFetchFailFake) FetchLegacy(_ context.Context, vgroup int32, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
+	f.calls = append(f.calls, legacy2xFetchCall{vgroup: vgroup, handle: handle, free: free})
+	if !free {
+		f.reads++
+		if f.reads == 1 {
+			return proto.LegacyRetrieveRsp{}, errors.New("first leg fetch failed")
+		}
+	}
+	return proto.LegacyRetrieveRsp{Completed: 1}, nil
+}
+
+func TestRows2xMergedFetchFailureReleasesEveryActiveLeg(t *testing.T) {
+	fake := &legacy2xMidFetchFailFake{}
+	r := &Rows2x{
+		conn: fake,
+		merge: &legacy2xMerge{limit: -1, legs: []legacy2xMergeLeg{
+			{vgroup: 1, qhandle: 10},
+			{vgroup: 2, qhandle: 20},
+			{vgroup: 3, qhandle: 30},
+		}},
+	}
+	if r.Next(context.Background()) {
+		t.Fatal("Next advanced despite a failed leg fetch")
+	}
+	if r.Err() == nil || !strings.Contains(r.Err().Error(), "first leg fetch failed") {
+		t.Fatalf("Rows2x.Err = %v, want first-leg FETCH error; reads=%d calls=%#v", r.Err(), fake.reads, fake.calls)
+	}
+	want := []legacy2xFetchCall{
+		{vgroup: 1, handle: 10},
+		{vgroup: 1, handle: 10, free: true},
+		{vgroup: 2, handle: 20, free: true},
+		{vgroup: 3, handle: 30, free: true},
+	}
+	if len(fake.calls) != len(want) {
+		t.Fatalf("fetch calls = %#v, want %#v", fake.calls, want)
+	}
+	for i := range want {
+		if fake.calls[i] != want[i] {
+			t.Fatalf("fetch call %d = %#v, want %#v", i, fake.calls[i], want[i])
+		}
+	}
+	if r.merge != nil {
+		t.Fatal("failed Rows2x retained merge handles")
+	}
+}
+
+func TestRows2xMergedContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := &Rows2x{merge: &legacy2xMerge{}}
+	if r.Next(ctx) {
+		t.Fatal("canceled merged rows unexpectedly advanced")
+	}
+	if !errors.Is(r.Err(), context.Canceled) {
+		t.Fatalf("Rows2x.Err = %v, want context.Canceled", r.Err())
 	}
 }
 

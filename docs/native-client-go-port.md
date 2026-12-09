@@ -158,9 +158,14 @@ dispatch 现也拒绝该形态。协议编码器保留投影消息布局测试�
 `LAST_ROW` 仅接受没有时间范围或普通列过滤的形态；
 C 会把带这些条件的 `LAST_ROW` 转成 `LAST`，Go 对该转换暂按子集外拒绝。状态窗口的 `LAST` 使用 C Client 的升序参数，
 `LIMIT/OFFSET` 放在状态窗口算子之后，`LIMIT 0` 在客户端直接返回。
-实服验收夹具见 `scripts/td260agg/state-window.sql`，
-对应脚本模式为 `TD260AGG_CASE=state-window`，数据库为 `tdgo_state_window`；SQL 结果路径仍待实服验收。
-`Rows2x.Close` 已接入 2.6 vnode `FETCH free=1` 提前释放。已完成的句柄跳过释放，
+协议层现提供 `LegacyStateWindowIterator.PushRow/PushRows`，可跨 FETCH block 保留
+`SStateWindowOperatorInfo` 的当前窗口、状态值和 repeat-scan 标志，并对窗口行数溢出做
+显式拒绝。SQL 层通过 `OP_StateWindow` 让 2.6 vnode 输出完成后的聚合行；2026-12-09 在
+`scripts/td260agg/state-window.sql` 专用 fixture 上，Go 与 2.6 C CLI 逐值一致：COUNT/SUM/AVG
+返回 3 个状态段，FIRST/LAST 的 LIMIT 1 OFFSET 1 返回 `[8,10]`，LIMIT 0 返回零行且不发 FETCH。
+`Rows2x.Close` 已接入 2.6 vnode `FETCH free=1` 提前释放，并立即丢弃预取的 fan-out 行；活动句柄按
+vgroup/qhandle 去重，已完成的句柄跳过释放，
+缺少底层连接时返回可判定的 `ErrClosed`，
 查询终止回执按成功处理；创建 fan-out 子查询失败、行迭代 FETCH/解码失败，以及主动 Close
 都会尝试释放仍活动的句柄。实服验收仍待执行。
 顺序和有序 fan-out 达到全局 `LIMIT` 后停止 FETCH 并释放剩余句柄。
@@ -250,6 +255,8 @@ Client.Query / Exec
 - `DROP TABLE [IF EXISTS] db.table[, ...]` 已转到已有 native DropTable 协议路径。
 - 普通表创建已新增 `proto.CreateNormalTableReq`、`Client.CreateTable` 和 `Exec` 的窄 SQL 入口，支持
   `CREATE TABLE [IF NOT EXISTS] [db.]t (ts TIMESTAMP, ...)`、常见定长类型（含 UNSIGNED 整数）及带长度的 BINARY/VARCHAR/NCHAR/VARBINARY。
+  协议编码器同时拒绝负 TTL、重复列名、非法字段宽度和超过 TDengine 单表列数上限的定义；
+  调用方可通过 `errors.Is(err, proto.ErrBadNormalTable)` 区分本地定义错误与服务端拒绝。
   协议顺序按 `tEncodeSVCreateTbReq` 普通表分支实现；fake server 和两代实服验收尚未完成，暂不列为已验收能力。
 - 有 native session 时 `Exec` 先按语句族分派（insert / database DDL / create table / drop table），任一 parser 在触达
   服务端之前判定语句超出可建模范围会返回 `par.ErrOutsideNativeSubset`，`Exec` 只在这种“未产生副作用”
@@ -283,6 +290,120 @@ Client.Query / Exec
   `SELECT ts, sample`，跨 4096 行 fetch 批次验证通过；timestamp 范围条件已映射到 `TableScanAttrs`，ORDER BY ts 映射到 C planner 的 `scanSeq`，LIMIT 在 Rows 层截断并及时释放任务，两版实服均通过。该范围只覆盖当前 parser 支持的单表直接列扫描/投影、时间范围、排序和 LIMIT；
   LIMIT、表达式、超级表跨 vgroup 全局归并等仍未实现或未验收。全量 SQL 与时序查询范围仍需
   按阶段移植，不能据此称为完整 native SQL client。
+
+## 重新拆分的后续任务包（按 C client 模块聚合）
+
+后续不再按单个函数或单个 opcode 零散推进，改为以下 6 个较大任务包。每个任务包都必须同时完成
+Go 实现、协议金样、错误边界和 2.6.0.12 实服验收，完成后再进入下一包。
+
+### P1：SQL 会话与写入闭环（`tscSql.c`、`tscAsync.c`、`tscServer.c`、`tscParseInsert.c`、`tscPrepare.c`）
+
+统一 `Client2x.Exec/Query/PrepareInsert/Stmt2` 的会话状态、数据库上下文、异步请求生命周期和
+错误映射；补齐多表 INSERT、自动建表、绑定参数、取消请求与连接断开后的句柄回收。验收标准是
+普通表和超级表写入在列式路径下与 C client 逐行一致，失败请求不残留 query handle。
+
+当前 P1 已完成的 Go 面：CONNECT/USE/PING、native INSERT/Stmt2、自动建子表、绑定参数、关闭与
+取消时的句柄释放、nil/closed session 错误语义。行式 `SRow`、interlace/bindRowFormat 和完整
+多语句事务仍归入 P4，不在 P1 的列式写入完成声明内。
+
+### P2：查询计划与单表时序执行（`tscSQLParser.c`、`tscSubquery.c`、`tscLocal.c`）
+
+把当前有限 SELECT 扩展为完整的单表计划族：投影、表达式、WHERE、ORDER/LIMIT/OFFSET、INTERVAL、
+SESSION、FILL、STATE_WINDOW，以及选择律和行函数的统一计划校验。协议层需形成可复用的 scan、
+filter、aggregate、window operator 构造器；验收覆盖普通表/子表全部脚本，不以 adapter 结果替代。
+
+P2 当前已具备单表列投影、时间边界、AND/OR/IN/BETWEEN/LIKE 条件、排序、LIMIT/OFFSET、聚合、INTERVAL/SESSION/FILL、
+普通表及超表聚合 GROUP BY 的分组键计划与 vgroup partial 归并代码；STATE_WINDOW 单表聚合 Rows 已通过实服验收。stable fan-out legs 已补齐 STABLE_SUBQUERY 和全量拉取语义，stable tag GROUP BY 报文已按 C CLI pcap 对齐并在 2.6 单 vgroup 实服通过；普通表隐藏分组键已在 Rows2x 解码边界剥离并通过单 vgroup 实服验证；普通表与稳定表 `GROUP BY key ORDER BY key [ASC|DESC]` 已在 2.6 单 vgroup 与 C CLI 对拍。普通表单投影数值四则运算已编码为 C 2.6 scalar expression tree；单运算符表达式已实服对拍，嵌套/多运算符表达式支持显式 `AS` 别名且已有解析、编码和 schema 顺序读取列的离线测试，等待 2.6 实服恢复后对拍。表达式排序只接受 ts。混合投影、stable 和窗口表达式仍拒绝。尚未完成跨 vgroup GROUP BY 验收、PARTITION 和复杂 SELECT 表达式；未支持形式返回结构化
+`ErrOutsideNativeSubset`；PARTITION BY、稳定表隐藏分组键和 malformed grouping syntax 仍由 parser/planner
+拒绝，未完成形态不会静默生成错误计划。
+
+对照 `tscSubquery.c` 后，GROUP/PARTITION 的剩余实现已明确为本地归并状态机：每个 vnode 结果先按
+group key 排序/落入临时缓冲，再由 loser-tree/disk merge 汇总，最后应用 group order、LIMIT/OFFSET
+和释放所有子查询句柄。普通表及超表 GROUP BY 的 descriptor 编码、`Rows2x` 逐 vgroup FETCH、typed
+key partial merge、全局 LIMIT/OFFSET 与句柄清理已有本地实现；stable tag GROUP BY 已按 C CLI pcap 对齐
+并在 2.6.0.12 单 vgroup fixture 返回 6 组正确结果。PARTITION、稳定表隐藏分组列和复杂窗口组合仍拒绝；
+普通表显式键及隐藏键查询也已在单 vgroup 实服验收，但 GROUP BY 跨 vgroup 仍未覆盖，P2 仍未完成。
+
+P2 执行清单：
+
+1. `proto/legacy_query_msg.go`：补齐 group plan 的 query-type/operator 组合和 C golden。
+2. `td/legacy2x.go`：将 `SelectStatement.GroupBy/PartitionBy` 解析结果绑定到表元数据和列索引。
+3. `td/legacy_group_merge.go`：实现按 group key 的稳定排序、loser-tree 合并和 partial 聚合状态。
+4. `td/legacy2x.go` 的 `Rows2x`：接入 group merge、LIMIT/OFFSET、取消和句柄释放。
+5. `scripts/td260agg`：增加跨 vgroup GROUP/PARTITION 实服夹具，与 taos CLI 逐列对拍。
+
+在第 1–4 项完成并通过字节级及实服验收前，P2 不得标记为完成。
+
+### P3：超级表 fan-out 与全局归并（`tscSub.c`、`tscGlobalmerge.c`、`tscBatchMerge.c`）
+
+完成 TABLES_META/vgroup 路由、多腿查询、窗口起点归并、排序归并、LIMIT/OFFSET 截断和多轮 partial
+聚合。重点覆盖 STDDEV、HYPERLOGLOG、MODE、RATE/IRATE、FIRST/LAST、TOP/BOTTOM 及窗口 FILL，
+并统一处理空腿、NULL partial、旧句柄和 vgroup 重定向。验收以跨 2 个以上 vgroup 的 C client
+逐列结果和 fetch 次数为准。
+
+P3 执行记录（2026-12-09）：TABLES_META/vgroup 路由、ordered fan-out k-way merge、全局
+LIMIT/OFFSET、窗口起点归并、TOP/BOTTOM partial 合并和 STDDEV 两轮查询已接入代码。排序 fan-out
+的 per-vgroup `LIMIT + OFFSET` 增加了有符号 wire 范围校验，避免溢出后传入负 LIMIT；排序归并
+也会拒绝非 int64 的时间键，避免错误数据被当作时间戳 0 静默排序。MIN/MAX 和 SPREAD partial
+现在区分合法的空/NULL 结果与截断/错误编码，TOP/BOTTOM 也拒绝负 partial 行数；错误 partial
+不再被静默吞掉。目标源码 `tscMultiRoundQuery`（2.6.0.12）只为 `STDDEV_DST` 开启第二轮查询；
+MODE/HYPERLOGLOG/RATE 的 stable BINARY 部分结果是另一条全局聚合路径，IRATE 则被 2.6 C client
+直接拒绝。已在 `td-go-td260` 的 `tdgo_fan2` 上用 C CLI 确认 hyperloglog(current)、mode(current)、
+rate(current) 返回结果，irate(current) 报 super table 不支持；Go 仍拒绝前三种 stable reducer，
+实现缺口由此确认。该库只有一个 vgroup，不满足 P3 跨 vgroup 验收；容器中也没有用于跨 3 vgroup
+验收的 `tdgo_fan6`，完整 P3 仍未完成。`CGO_ENABLED=0 go test ./...` 最新通过。
+
+stable INTERVAL `FILL(NULL)` 的 C CLI 基线已补测：`tdgo_fan2.meters` 在 1 秒范围、200ms
+窗口下返回 5 行（首窗 count=12，其余四窗 NULL）。Go `scripts/td260agg` 的 `stable-fill` 模式
+在同一 2.6 单 vgroup fixture 上已逐项通过 NULL、LIMIT/OFFSET、VALUE、PREV、NEXT；执行需设置
+`TZ=UTC` 以匹配 fixture 的 C CLI 时区。2.6 的 `createGlobalMergePlan` 在
+`OP_GlobalAggregate` 后追加 `OP_Fill`，stable vnode leg 本身不运行 Fill；Go 仍需实现全局合并后
+填窗，并补对应报文金样与 native 行结果验收。当前实现已在全局 partial 合并后按窗口起点补齐，
+支持 NULL/VALUE/PREV/NEXT/NONE、全局 OFFSET/LIMIT、窗口对齐与 1e7 窗口数上限；离线测试覆盖
+空输入、缺失窗口及分页。已在可用的单 vgroup 2.6 实服上用 C CLI 验证部分窗口 FILL 基线；
+stable 多 vgroup 实服验收和 C client 抓包金样仍未完成。
+
+P3 执行清单：
+
+| 能力 | 当前状态 | 验收边界 |
+|---|---|---|
+| TABLES_META/vgroup fan-out、排序 k-way merge、窗口起点归并、TOP/BOTTOM、STDDEV 两轮 | 已实现 | 单 vgroup/离线覆盖；缺少多 vgroup fixture，逐列结果与 fetch 次数尚待验收 |
+| Stable INTERVAL FILL NULL/VALUE/PREV/NEXT/NONE 与全局分页 | 已实现 | 2.6 实服单 vgroup 的 NULL/VALUE/PREV/NEXT 及 LIMIT/OFFSET 已通过；NONE 有离线覆盖，跨 vgroup 未验 |
+| Stable HYPERLOGLOG partial 合并 | 已实现 | 16,384 寄存器按位最大值合并；`tdgo_fan2` 单 vgroup native 结果 12，与 C CLI 一致；跨 vgroup 对拍未完成 |
+| Stable RATE partial 合并 | 已实现，单 vgroup 验收 | 解码 48B `SRateInfo`，按 2.6 `rate_func_copy` 覆盖 partial 并运行 finalizer；`tdgo_fan2` 结果与 C CLI 一致，跨 vgroup 对拍未完成 |
+| Stable MODE partial 合并 | 未实现，保持拒绝 | C CLI 在当前 fixture 返回 NULL，Go 的 partial 计数原型产生非 NULL；需对齐 client global merge/finalizer 行为后再开放 |
+| Stable IRATE | 按 2.6 行为拒绝 | C CLI 报 super table 不支持；保持拒绝并补协议用例 |
+| 空腿、部分 FETCH 错误清理、重定向/旧 qhandle | 部分实现 | Close/fail 会释放活动句柄并去重；协议级故障注入覆盖不足 |
+
+1. 已核对 2.6 `tscMultiRoundQuery` 仅为 STDDEV_DST 开启第二轮；C CLI 实服确认 stable MODE/
+   HYPERLOGLOG/RATE 可用而 IRATE 被拒。HYPERLOGLOG 与 RATE 的 partial 合并已实现并在单 vgroup 通过；
+   MODE 仍保持拒绝，直到其 NULL 结果与 C client 的 global merge/finalizer 行为可解释；IRATE 保持与
+   C client 一致的拒绝行为。
+2. 已补 MIN/MAX、SPREAD 的 NULL/空结果与畸形 partial 边界，以及缺少底层连接时 Close 返回 ErrClosed；
+   仍需空 vgroup、部分 FETCH、重定向/旧 qhandle 及错误时清理剩余 legs 的协议级测试。
+3. stable INTERVAL FILL 已按 global merge 顺序实现（先全局聚合，再填窗），离线覆盖 NULL/VALUE/PREV/NEXT/NONE；仍需补 C client 报文金样及 stable 多 vgroup native 逐列实服对拍。
+4. 恢复或重建至少 2-vgroup fixture，逐列对拍排序、窗口、TOP/BOTTOM、STDDEV 及 LIMIT/OFFSET，记录 fetch 次数。
+5. 更新 P3 能力矩阵；以上协议、错误边界和 live 验收全部通过后才标记 P3 完成。
+
+### P4：INSERT/预处理高级路径（`tscParseInsert.c`、`tscPrepare.c`、`tscBatchWrite.c`）
+
+补齐批量绑定、行格式 `SRow`、interlace/bindRowFormat、批量自动建表、重复列/类型转换和取消写入。
+该包完成后，公开 API 才暴露行式绑定选项；此前保持列式 API 不宣称支持行格式。验收包括字节级
+submit 金样、批量吞吐、NULL/变长列和两代服务端读回。
+
+### P5：管理与长连接生命周期（`tscProfile.c`、`tscDelete.c`、`tscStream.c`）
+
+补齐 SHOW/DELETE/订阅流、心跳重认证、拓扑刷新、重试策略、连接失效后的 BadConn 语义和所有
+异步回调取消路径。验收包括 kill/restart mnode、切换 dnode、长查询取消、Rows Close/free 以及
+重复 Close 不产生二次释放。
+
+### P6：协议兼容与发布收口（`tscUtil.c`、JNI/测试夹具及跨模块公共逻辑）
+
+集中处理时间精度/时区、错误码、压缩、版本差异、内存上限、模糊输入和文档 API 一致性；重新生成
+2.6 C 对拍金样，执行 CGO_ENABLED=0 全量测试、实服套件、竞态和 fuzz，最后更新能力矩阵与版本
+发布说明。P6 未完成前不宣称“完整复刻 C client”。
+
+依赖顺序：`P1 → P2 → P3` 为主链；`P4` 可在 P1 后并行，`P5` 依赖 P1/P3，`P6` 收拢全部任务。
 
 ## TMQ 元数据 JSON 渲染（已移植）
 

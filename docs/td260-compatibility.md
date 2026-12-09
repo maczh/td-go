@@ -95,13 +95,17 @@
   interBytes=(sizeof(ModeUnit 8)+colBytes)×10000+sizeof(SModeFuncInfo 4)、封顶
   MAX_MODE_INNER_RESULT_SIZE 1MiB（qAggMain.c:568）；2.6 mode 仅接受单参数
   （第二参数报 invalid parameters，异于 3.x mode(col,'value')），mode(ts) 被 msg29
-  客户端拒绝；超级表 mode 走 0x16 多轮 BINARY partial（res BINARY 54468），同 hll 拒绝；
+  客户端拒绝；超级表 mode 走 0x16 BINARY partial（res BINARY 54468）。本子集尚未实现其
+  合并器，Go 返回 `Err2xOutsideSubset`；2.6 C CLI 在 tdgo_fan2 上接受 mode(current)；
   rate/irate(fn29/30) 金样（rate2g q0/q1 + rate3g 含与 count 混选）：子表/普通表
   selectivity 单行形态（simpleAgg、queryType 0x08），结果 DOUBLE(7)8、interBytes=48
   即 sizeof(SRateInfo)；rate 无 tVariant 参数，irate 按 tscSQLParser.c:3046 附单个
-  BIGINT(5) nLen=8 参数=库精度（ms 库为 0）；aAggs 的 stableFuncId 指向自身，超级表
-  走 tscSQLParser.c:4341 的 0x16 多轮 BINARY SRateInfo partial，客户端合并未复刻故
-  拒绝；rate/irate/derivative 同受 msg1 数值护栏约束（rate(note) 报 unsupported column
+  BIGINT(5) nLen=8 参数=库精度（ms 库为 0）；超级表 rate 走 0x16 BINARY SRateInfo partial，
+  Go 已按 48B 布局解码并按 `rate_func_copy`/`rate_finalizer` 复刻，`tdgo_fan2` 单 vgroup 结果
+  1238.095238095 与 C CLI 一致；跨 vgroup 对拍未完成。2.6 C CLI 接受 rate(current)，但拒绝 irate(stable)。
+  hyperloglog(fn50) 的 stable 形式使用 BINARY SHyperLogLogInfo partial；2.6 C CLI 接受
+  hyperloglog(current)，Go 合并器未复刻故拒绝。以上实服确认库只有一个 vgroup，只证明语法/单腿路径；
+  不能据此验收跨 vgroup merge。rate/irate/derivative 同受 msg1 数值护栏约束（rate(note) 报 unsupported column
   types）；derivative(fn32) 金样（rate2g q2/q3）：diff 族行函数形态（simpleAgg 不置位、
   TS_DUMMY(fn17) 前置 inter=8/resCol=0），结果 DOUBLE8、interBytes=40 即
   sizeof(SDerivInfo)，µs delta 经客户端换算为库 tick（ms 库 ÷1e6：1e9→0x3e8、

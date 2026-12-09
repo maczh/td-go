@@ -146,6 +146,10 @@ gen/ testdata/golden/ testdata/pcap/ compat/
 
 ## 里程碑
 
+> 后续 native 2.6 复刻按 [native-client-go-port.md](native-client-go-port.md) 的 P1–P6
+> 大任务包推进：先完成会话/写入闭环，再完成单表计划、超级表归并、预处理高级路径、长连接生命周期，
+> 最后统一协议兼容与发布验收。
+
 | | 内容 | 验收 |
 |---|---|---|
 | M0 (1–1.5w) | 脚手架、`wire`、`transport` 帧/CRC/mux、CONNECT（MD5）、心跳、epSet、`errs` 生成器、`internal/faked`、pcap 夹具 | `CGO_ENABLED=0 go test ./...` 对真实 3.4.4.2 **和** 3.3.6.0 均建连成功；发出的首帧与 tshark 抓取逐字节一致 |
@@ -154,7 +158,7 @@ gen/ testdata/golden/ testdata/pcap/ compat/
 | M2 (2w) | 原生写入：**M2a–M2e 已交付**（列式 submit、表元数据/自动建表、schemaless、vgroup 路由、Stmt2、raw-block、吞吐基准）；`tEncodeRow` 的 `SRow` 行格式仅在未来暴露 `stbInterlaceMode`/`bindRowFormat` 时按需补齐，当前公开 API 不产生该报文。两代 native 实服写入与读回已覆盖。 | 同机器批量写吞吐 ≥ CGO 驱动的 80%（`bench/` 口径） |
 | M3 (1.5w) | 原生 TMQ：ask_ep/subscribe/hb/poll/commit/seek、`SMqRspHead`+`[i8 100][i32 offsetLen]` 拆帧、裸块解码、epoch 变化触发 rebalance | 与 CGO `af/tmq` 对同一 topic 消费结果一致 |
 | M4 (1w) | 原生结构化 DDL 构造器（`CreateStable`/`CreateTagIndex`/`DropTable`） | 建库表→写入→WS 侧 SELECT 验证数据落地 |
-| M5 (1.5w) | SASL/SCRAM-SHA-256、传输层 LZ4 压缩、模糊测试 30min、文档与 `THIRD-PARTY-NOTICES.md`、tag v0.1.0 | 原工程项及三后端兼容性验证已完成；未执行外部 tag/push。native SQL 已实现 CREATE/DROP DATABASE、DROP TABLE、literal INSERT VALUES；有限简单 SELECT 已在 3.3.6.0/3.4.4.2 native-only 实服各插入并逐行读取 10,000 行，验证跨 4096 行 fetch 批次及时间范围、排序、LIMIT。新增 adapter 时序查询矩阵覆盖聚合、窗口/分区及常用时序函数，两版本实服通过；native 聚合、多表/超级表查询及广泛 SQL grammar 仍未完成，详见 [milestone-status.md](milestone-status.md) 与 [native-client-go-port.md](native-client-go-port.md) |
+| M5 (1.5w) | SASL/SCRAM-SHA-256、传输层 LZ4 压缩、模糊测试 30min、文档与 `THIRD-PARTY-NOTICES.md`、tag v0.1.0 | 原工程项及三后端兼容性验证已完成；未执行外部 tag/push。native SQL 已实现 CREATE/DROP DATABASE、DROP TABLE、literal INSERT VALUES；有限简单 SELECT 已在 3.3.6.0/3.4.4.2 native-only 实服各插入并逐行读取 10,000 行，验证跨 4096 行 fetch 批次及时间范围、排序、LIMIT。新增 adapter 时序查询矩阵覆盖聚合、窗口/分区及常用时序函数，两版本实服通过；native 聚合、多表/超级表查询及广泛 SQL grammar 仍未完成，详见 [milestone-status.md](milestone-status.md) 与 [native-client-go-port.md](native-client-go-port.md)；2.6 STATE_WINDOW 已补齐跨 FETCH 状态迭代器与溢出保护，Rows2x 句柄释放具备去重、nil 连接和错误传播保护，SQL 实服验收仍待完成 |
 
 ## 验证方式
 

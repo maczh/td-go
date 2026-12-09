@@ -55,6 +55,22 @@ var Err2xOutsideSubset = errors.New("td: statement is outside the TDengine 2.x n
 // layout the driver decodes.
 var Err2xWireFormat = errors.New("td: unexpected TDengine 2.x wire payload")
 
+const (
+	legacy2xModeMaxRows  = 10_000
+	legacy2xModeMaxBytes = 1 << 20
+)
+
+func legacy2xModePartialBytes(valueBytes int32) int32 {
+	if valueBytes < 0 || int64(valueBytes) > int64(legacy2xModeMaxBytes)-4 {
+		return legacy2xModeMaxBytes
+	}
+	n := int64(4) + int64(legacy2xModeMaxRows)*(8+int64(valueBytes))
+	if n > legacy2xModeMaxBytes {
+		return legacy2xModeMaxBytes
+	}
+	return int32(n)
+}
+
 // Open2x dials, authenticates and (when cfg.DB is set) selects the database.
 func Open2x(ctx context.Context, cfg Config2x) (*Client2x, error) {
 	if cfg.User == "" {
@@ -86,7 +102,7 @@ func Open2x(ctx context.Context, cfg Config2x) (*Client2x, error) {
 
 // Close shuts the TCP session. Idempotent.
 func (c *Client2x) Close() error {
-	if c == nil {
+	if c == nil || c.conn == nil {
 		return nil
 	}
 	return c.conn.Close()
@@ -94,23 +110,44 @@ func (c *Client2x) Close() error {
 
 // AccountID is the account string the mnode returned at CONNECT; 2.x names on
 // the wire are "acctId.dbName.tblName".
-func (c *Client2x) AccountID() string { return c.acctID }
+func (c *Client2x) AccountID() string {
+	if c == nil {
+		return ""
+	}
+	return c.acctID
+}
 
 // ServerVersion is the version string from the CONNECT response.
-func (c *Client2x) ServerVersion() string { return c.serverVer }
+func (c *Client2x) ServerVersion() string {
+	if c == nil {
+		return ""
+	}
+	return c.serverVer
+}
 
 // DB is the current database, as set by Config2x.DB or Use.
-func (c *Client2x) DB() string { return c.db }
+func (c *Client2x) DB() string {
+	if c == nil {
+		return ""
+	}
+	return c.db
+}
 
 // Ping issues the CM_HEARTBEAT keep-alive: the call the C client's activity
 // timer repeats, and what keeps SHOW CONNECTIONS honest about this session.
 func (c *Client2x) Ping(ctx context.Context) error {
+	if c == nil || c.conn == nil {
+		return ErrClosed
+	}
 	_, err := c.conn.Heartbeat(ctx)
 	return err
 }
 
 // Use switches the session database so unqualified names resolve against it.
 func (c *Client2x) Use(ctx context.Context, db string) error {
+	if c == nil || c.conn == nil {
+		return ErrClosed
+	}
 	if err := c.conn.UseDB(ctx, c.qualifyDB(db)); err != nil {
 		return err
 	}
@@ -129,6 +166,9 @@ func (c *Client2x) qualifyDB(db string) string {
 // qualifyTable turns "tbl" or "db.tbl" into "acctId.db.tbl", taking the
 // unqualified form from the session database.
 func (c *Client2x) qualifyTable(db, table string) (string, error) {
+	if c == nil {
+		return "", ErrClosed
+	}
 	if table == "" {
 		return "", errors.New("td: empty table name")
 	}
@@ -149,6 +189,9 @@ func (c *Client2x) qualifyTable(db, table string) (string, error) {
 // Exec runs a statement in the 2.x native subset (CREATE/DROP DATABASE,
 // DROP TABLE, INSERT) and returns the affected row count.
 func (c *Client2x) Exec(ctx context.Context, sql string) (int64, error) {
+	if c == nil || c.conn == nil {
+		return 0, ErrClosed
+	}
 	switch {
 	case par.IsDatabaseStatement(sql):
 		stmt, err := par.ParseDatabaseStatement(sql)
@@ -586,6 +629,44 @@ func legacyFillSlot(fillType int16, resultType int16, v int64) (int64, error) {
 	return 0, fmt.Errorf("td: FILL over a %d-typed result column needs the vardata null form outside the native subset: %w", resultType, Err2xOutsideSubset)
 }
 
+func legacyFillPlan(stmt *par.SelectStatement, win *proto.LegacyQueryWindow, fields []Field) (int16, []int64, error) {
+	if win == nil || !stmt.FillSet || stmt.FillMode == "none" {
+		return 0, nil, nil
+	}
+	var fillType int16
+	switch stmt.FillMode {
+	case "null":
+		fillType = 1
+	case "value":
+		fillType = 2
+	case "prev":
+		fillType = 4
+	case "next":
+		fillType = 5
+	default:
+		return 0, nil, fmt.Errorf("td: fill mode %q: %w", stmt.FillMode, Err2xOutsideSubset)
+	}
+	fillVals := make([]int64, len(fields))
+	var value int64
+	if fillType == 2 {
+		parsed, err := strconv.ParseInt(stmt.FillValue, 10, 64)
+		if err != nil {
+			return 0, nil, fmt.Errorf("td: illegal value or data overflow")
+		}
+		value = parsed
+	}
+	if fillType == 1 || fillType == 2 {
+		for i := 1; i < len(fields); i++ {
+			slot, err := legacyFillSlot(fillType, int16(fields[i].Type), value)
+			if err != nil {
+				return 0, nil, err
+			}
+			fillVals[i] = slot
+		}
+	}
+	return fillType, fillVals, nil
+}
+
 // CreateTable issues CM_CREATE_TABLE for a normal table. 2.x CREATE TABLE SQL
 // has no parser in this driver yet, so schema-based creation is structured.
 func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.LegacyField) error {
@@ -648,6 +729,19 @@ func legacyStateWindowFunctionSupported(name string) bool {
 	}
 }
 
+// legacyStateWindowAggregateSupported is kept as the narrow aggregate-name
+// predicate used by the legacy planner tests and callers. Row/selectivity
+// functions have their own planner checks; this helper intentionally exposes
+// only the aggregate subset accepted directly by STATE_WINDOW.
+func legacyStateWindowAggregateSupported(name string) bool {
+	switch name {
+	case "count", "sum", "avg", "min", "max", "first", "last", "spread":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client2x) legacySelectVgroups(ctx context.Context, full string) ([]proto.LegacyVgroup, error) {
 	_, tables, err := c.conn.TablesMeta(ctx, []string{full})
 	if err != nil {
@@ -665,9 +759,68 @@ func (c *Client2x) legacySelectVgroups(ctx context.Context, full string) ([]prot
 // and preserves an empty result.
 func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.SelectStatement, full string, meta proto.LegacyTableMeta, vgroups []proto.LegacyVgroup, stddevMean bool) (*Rows2x, error) {
 	stable := meta.TableType == proto.LegacyTableSuper
+	if stmt.Scalar != nil && (stable || len(stmt.Aggs) > 0 || len(stmt.GroupBy) > 0 || stmt.AllColumns ||
+		stmt.IntervalSet || stmt.SessionGap != "" || stmt.StateWindowColumn != "" || stmt.FillSet) {
+		return nil, fmt.Errorf("td: scalar arithmetic projections require a single normal-table projection without windows: %w", Err2xOutsideSubset)
+	}
+	if stmt.Scalar != nil && stmt.OrderBy && !strings.EqualFold(stmt.OrderColumn, "ts") {
+		return nil, fmt.Errorf("td: scalar arithmetic ORDER BY must use ts: %w", Err2xOutsideSubset)
+	}
 	var stateGroup []proto.LegacyGroupCol
+	var groupCols []proto.LegacyGroupCol
+	var groupOrder int16
 	var stateReadCol proto.LegacyQueryCol
 	var stateGroupOrder int16
+	var scalarReadCols []proto.LegacyQueryCol
+	if len(stmt.GroupBy) > 0 {
+		if len(stmt.Aggs) == 0 || stmt.IntervalSet || stmt.SessionGap != "" || stmt.StateWindowColumn != "" {
+			return nil, fmt.Errorf("td: GROUP BY is supported only for aggregate queries without windows: %w", Err2xOutsideSubset)
+		}
+		if stmt.OrderBy {
+			found := false
+			for _, key := range stmt.GroupBy {
+				if strings.EqualFold(stmt.OrderColumn, key) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("td: GROUP BY ORDER BY must name a group key: %w", Err2xOutsideSubset)
+			}
+		}
+		groupHidden := len(stmt.Columns) == 0 && !stmt.AllColumns && !stable
+		// The 2.6 server adds an invisible group projection when the SQL omits
+		// the key. Normal-table rows can decode and merge that key internally;
+		// stable tag groups remain fail-closed pending a C packet golden.
+		if len(stmt.Columns) != len(stmt.GroupBy) && !groupHidden {
+			return nil, fmt.Errorf("td: GROUP BY requires explicit key projection in the native 2.x subset: %w", Err2xOutsideSubset)
+		}
+		if !groupHidden {
+			for i := range stmt.GroupBy {
+				if !strings.EqualFold(stmt.Columns[i], stmt.GroupBy[i]) {
+					return nil, fmt.Errorf("td: GROUP BY projection must match group key %q: %w", stmt.GroupBy[i], Err2xOutsideSubset)
+				}
+			}
+		}
+		for _, name := range stmt.GroupBy {
+			field, index, isTag, found := legacyGroupField(meta, name)
+			if !found {
+				return nil, fmt.Errorf("td: GROUP BY column %q does not exist: %w", name, Err2xOutsideSubset)
+			}
+			if index > int(^uint16(0)>>1) || field.ColId < 0 {
+				return nil, fmt.Errorf("td: GROUP BY column %q has invalid legacy index: %w", name, Err2xOutsideSubset)
+			}
+			flag := int16(0)
+			if isTag {
+				flag = 1 // TSDB_COL_TAG in SColIndex
+			}
+			groupCols = append(groupCols, proto.LegacyGroupCol{ColID: field.ColId, ColIdx: int16(index), Flag: flag, Name: field.Name})
+		}
+		groupOrder = 1 // GROUP BY defaults to TSDB_ORDER_ASC for normal and tag keys.
+		if stmt.OrderBy && stmt.OrderDesc {
+			groupOrder = 2 // TSDB_ORDER_DESC
+		}
+	}
 	if stmt.StateWindowColumn != "" {
 		if stable {
 			return nil, fmt.Errorf("td: STATE_WINDOW is not supported on super tables: %w", Err2xOutsideSubset)
@@ -707,13 +860,17 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 	tbnameAgg := stable && windowed && len(stmt.Aggs) == 1 && len(stmt.Columns) == 1 &&
 		strings.EqualFold(stmt.Columns[0], "tbname") &&
 		(stmt.Aggs[0].Func == "first" || stmt.Aggs[0].Func == "last")
-	if stable && len(stmt.Aggs) > 0 && (stmt.OrderBy || (stmt.LimitSet && !windowed)) {
+	stableGroupOrder := len(stmt.GroupBy) > 0 && stmt.OrderBy
+	if stable && len(stmt.Aggs) > 0 && ((stmt.OrderBy && !stableGroupOrder) || (stmt.LimitSet && !windowed)) {
 		return nil, fmt.Errorf("td: super table aggregate ORDER BY/LIMIT-without-INTERVAL has no captured 2.6 fan-out plan: %w", Err2xOutsideSubset)
 	}
 	if !stable && stmt.OffsetSet && !stmt.LimitSet {
 		return nil, fmt.Errorf("td: 2.6 grammar requires OFFSET together with LIMIT: %w", Err2xOutsideSubset)
 	}
-	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) && !tbnameAgg {
+	groupHidden := len(stmt.GroupBy) > 0 && len(stmt.Columns) == 0 && !stmt.AllColumns && !stable
+	groupProjection := len(stmt.GroupBy) > 0 && !stmt.AllColumns &&
+		(groupHidden || len(stmt.Columns) == len(stmt.GroupBy))
+	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) && !tbnameAgg && !groupProjection {
 		return nil, fmt.Errorf("td: the 2.6 client rejects mixing selectivity functions with plain columns: %w", Err2xOutsideSubset)
 	}
 	// INTERVAL/SESSION windows: the captured 2.6 goldens cover the single
@@ -732,7 +889,7 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 		if !stable && (stmt.OrderBy || stmt.LimitSet || stmt.OffsetSet) {
 			return nil, fmt.Errorf("td: a window query with ORDER BY/LIMIT has no captured 2.6 plan: %w", Err2xOutsideSubset)
 		}
-		if stable && (stmt.StartKey != nil || stmt.EndKey != nil) {
+		if stable && (stmt.StartKey != nil || stmt.EndKey != nil) && !stmt.FillSet {
 			// The ts bounds collapse into the window skey/ekey that every
 			// fan-out leg also stamps as its STableIdInfo progress key; only
 			// the single-table legs are golden-captured.
@@ -827,9 +984,6 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 			// bounded window, else the range/interval test trips the CLI
 			// "start(end) time of query range required or time range too
 			// large" invalid-operation error before the message is built.
-			if stable {
-				return nil, fmt.Errorf("td: a super table FILL fan-out plan has no captured 2.6 golden: %w", Err2xOutsideSubset)
-			}
 			if stmt.SessionGap != "" {
 				return nil, fmt.Errorf("td: the 2.6 SESSION window never adds the fill operator: %w", Err2xOutsideSubset)
 			}
@@ -841,7 +995,11 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 			if stmt.StartKey == nil || stmt.EndKey == nil {
 				return nil, fmt.Errorf("td: start(end) time of query range required or time range too large")
 			}
-			if legacyFillRangeTooLarge(*stmt.StartKey, *stmt.EndKey, win.Interval) {
+			fillStep := win.Interval
+			if win.Sliding > 0 {
+				fillStep = win.Sliding
+			}
+			if legacyFillRangeTooLarge(*stmt.StartKey, *stmt.EndKey, fillStep) {
 				return nil, fmt.Errorf("td: start(end) time of query range required or time range too large")
 			}
 		}
@@ -856,6 +1014,41 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 		if err != nil {
 			return nil, err
 		}
+		if groupProjection {
+			keys := make([]proto.LegacyQueryCol, 0, len(stmt.GroupBy))
+			keyFields := make([]Field, 0, len(stmt.GroupBy))
+			for _, name := range stmt.GroupBy {
+				col, index, tag, found := legacyGroupField(meta, name)
+				if found {
+					fn := int16(0)
+					if stable && tag {
+						fn = proto.LegacyFuncTag
+					}
+					keys = append(keys, proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes), Tag: tag, TagIndex: int16(index), GroupKey: true, Fn: fn})
+					if !groupHidden {
+						keyFields = append(keyFields, Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)})
+					}
+				}
+			}
+			if len(keys) != len(stmt.GroupBy) {
+				return nil, fmt.Errorf("td: GROUP BY projection metadata mismatch: %w", Err2xOutsideSubset)
+			}
+			cols = append(keys, cols...)
+			fields = append(keyFields, fields...)
+			if stable {
+				// 2.6 stable GROUP BY carries the grouped tag values once as
+				// selected expressions and again in its tag-results tail.
+				for i, key := range keys {
+					if !key.Tag {
+						continue
+					}
+					key.GroupKey = false
+					key.Fn = proto.LegacyFuncTag
+					cols = append(cols, key)
+					fields = append(fields, keyFields[i])
+				}
+			}
+		}
 		if windowed {
 			// addPrimaryTsColumnForTimeWindowQuery: every windowed plan gains
 			// the TS func16 output expression (the window start ts) as its
@@ -868,6 +1061,97 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 				// window ts (captured sw/16).
 				fields = append(fields[:1], append([]Field{{Name: "tbname", Type: types.Binary, Bytes: 195}}, fields[1:]...)...)
 			}
+		}
+	} else if stmt.Scalar != nil {
+		if stmt.Scalar.Expr != nil {
+			tree, reads, err := buildLegacyScalarExpr(stmt.Scalar.Expr, meta)
+			if err != nil {
+				return nil, err
+			}
+			scalarReadCols = reads
+			cols = []proto.LegacyQueryCol{{
+				ColID: -5000, ColIndex: 0, ColIndexSet: true,
+				Type: int16(proto.LegacyTypeDouble), Bytes: 8,
+				ColType: int16(proto.LegacyTypeTime), ColBytes: 8,
+				Fn: proto.LegacyFuncScalarExpr, ScalarExpr: tree,
+			}}
+			fields = []Field{{Name: stmt.Scalar.Alias, Type: types.Double, Bytes: 8}}
+		} else {
+			operand, err := aggOperand(stmt.Scalar.Column, meta)
+			if err != nil {
+				return nil, err
+			}
+			if !legacyNumericColType(operand.Type) {
+				return nil, fmt.Errorf("td: scalar arithmetic over a %d column: %w", operand.Type, Err2xOutsideSubset)
+			}
+			scalarReadCols = []proto.LegacyQueryCol{
+				{ColID: 0, Type: int16(proto.LegacyTypeTime), Bytes: 8},
+				{ColID: operand.ColId, Type: int16(operand.Type), Bytes: int32(operand.Bytes)},
+			}
+			var rightOperand proto.LegacyField
+			if stmt.Scalar.RightColumn != "" {
+				rightOperand, err = aggOperand(stmt.Scalar.RightColumn, meta)
+				if err != nil {
+					return nil, err
+				}
+				if !legacyNumericColType(rightOperand.Type) {
+					return nil, fmt.Errorf("td: scalar arithmetic over a %d right column: %w", rightOperand.Type, Err2xOutsideSubset)
+				}
+				scalarReadCols = append(scalarReadCols, proto.LegacyQueryCol{ColID: rightOperand.ColId, Type: int16(rightOperand.Type), Bytes: int32(rightOperand.Bytes)})
+			}
+			var op uint8
+			switch stmt.Scalar.Operator {
+			case "+":
+				op = proto.LegacyArithmeticAdd
+			case "-":
+				op = proto.LegacyArithmeticSub
+			case "*":
+				op = proto.LegacyArithmeticMul
+			case "/":
+				op = proto.LegacyArithmeticDiv
+			default:
+				return nil, fmt.Errorf("td: scalar arithmetic operator %q: %w", stmt.Scalar.Operator, Err2xOutsideSubset)
+			}
+			var right *proto.LegacyExprNode
+			if stmt.Scalar.RightColumn != "" {
+				right = &proto.LegacyExprNode{Col: &proto.LegacyExprCol{
+					ColID: rightOperand.ColId, Type: rightOperand.Type, Bytes: uint16(rightOperand.Bytes), Name: rightOperand.Name,
+				}}
+			} else {
+				var value *proto.LegacyExprVal
+				if integer, err := strconv.ParseInt(stmt.Scalar.Literal, 10, 64); err == nil {
+					value = &proto.LegacyExprVal{NType: uint32(proto.LegacyTypeBigInt), I64: integer}
+				} else if number, err := strconv.ParseFloat(stmt.Scalar.Literal, 64); err == nil {
+					value = &proto.LegacyExprVal{NType: uint32(proto.LegacyTypeDouble), I64: int64(math.Float64bits(number))}
+				} else {
+					return nil, fmt.Errorf("td: scalar arithmetic literal %q: %w", stmt.Scalar.Literal, Err2xOutsideSubset)
+				}
+				right = &proto.LegacyExprNode{Val: value}
+			}
+			tree, err := proto.EncodeLegacyExprTree(&proto.LegacyExprNode{
+				Op: op,
+				Left: &proto.LegacyExprNode{Col: &proto.LegacyExprCol{
+					ColID: operand.ColId, Type: operand.Type, Bytes: uint16(operand.Bytes), Name: operand.Name,
+				}},
+				Right: right, ResultType: uint16(proto.LegacyTypeDouble), ResultBytes: 8, HasResult: true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			name := stmt.Scalar.Column + stmt.Scalar.Operator + stmt.Scalar.Literal
+			if stmt.Scalar.RightColumn != "" {
+				name = stmt.Scalar.Column + stmt.Scalar.Operator + stmt.Scalar.RightColumn
+			}
+			if stmt.Scalar.Alias != "" {
+				name = stmt.Scalar.Alias
+			}
+			cols = []proto.LegacyQueryCol{{
+				ColID: -5000, ColIndex: 0, ColIndexSet: true,
+				Type: int16(proto.LegacyTypeDouble), Bytes: 8,
+				ColType: int16(proto.LegacyTypeTime), ColBytes: 8,
+				Fn: proto.LegacyFuncScalarExpr, ScalarExpr: tree,
+			}}
+			fields = []Field{{Name: name, Type: types.Double, Bytes: 8}}
 		}
 	} else {
 		var selected []proto.LegacyField
@@ -888,6 +1172,35 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 	colCond, tagCond, extraCols, condTags, err := queryCondOf(stmt, meta)
 	if err != nil {
 		return nil, err
+	}
+	var readCols []proto.LegacyQueryCol
+	if stmt.Scalar != nil {
+		readCols = append(readCols, scalarReadCols...)
+		readCols = append(readCols, extraCols...)
+		seen := make(map[int16]struct{}, len(readCols))
+		unique := readCols[:0]
+		for _, col := range readCols {
+			if _, ok := seen[col.ColID]; ok {
+				continue
+			}
+			seen[col.ColID] = struct{}{}
+			unique = append(unique, col)
+		}
+		readCols = unique
+		// Scalar expression evaluation addresses source columns by schema
+		// order; keep its explicit vnode read set in that same order even when
+		// the left operand follows the right operand in the table schema.
+		sort.SliceStable(readCols, func(i, j int) bool { return readCols[i].ColID < readCols[j].ColID })
+	}
+	if stable && len(groupCols) > 0 {
+		// The 2.6 C plan scans the first ordinary data column for stable
+		// COUNT(*) GROUP BY, even though the count expression reads timestamps.
+		for _, col := range meta.Columns {
+			if col.ColId > 0 {
+				extraCols = append(extraCols, proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes)})
+				break
+			}
+		}
 	}
 	if len(stateGroup) != 0 {
 		extraCols = append(extraCols, stateReadCol)
@@ -912,7 +1225,7 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 		}
 	}
 	stddevRound := len(meanAggs) != 0
-	if stable && len(stmt.Aggs) > 0 && stmt.OffsetSet && !stddevRound {
+	if stable && len(stmt.Aggs) > 0 && stmt.OffsetSet && !stddevRound && !(win != nil && stmt.FillSet) {
 		return nil, fmt.Errorf("td: super table aggregate OFFSET has no captured 2.6 fan-out plan: %w", Err2xOutsideSubset)
 	}
 	if len(stmt.Aggs) > 0 && tagCond != nil && !stddevRound && !stddevMean {
@@ -932,8 +1245,9 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 		}
 	}
 	tagCols := tagColsOf(cols, condTags)
-	if (stddevRound || len(stateGroup) != 0) && stmt.LimitSet && stmt.Limit == 0 {
-		// The 2.6 client completes LIMIT 0 before dispatching either round.
+	if stmt.LimitSet && stmt.Limit == 0 {
+		// LIMIT 0 is completed client-side by the 2.6 client for every query
+		// shape; the wire header's zero limit means "unlimited" instead.
 		return &Rows2x{fields: fields, precision: types.Precision(meta.Precision), row: -1, done: true}, nil
 	}
 	var prevResult []byte
@@ -948,6 +1262,7 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 		meanStmt.Limit = 0
 		meanStmt.OffsetSet = false
 		meanStmt.Offset = 0
+		meanStmt.FillSet = false // tscHandleFirstRoundStableQuery disables fill for the internal means pass.
 		// The vnode executes the serialized expressions and conditions.
 		// Keep the original SQL text for query diagnostics in both rounds.
 		first, err := c.querySelect(ctx, sql, &meanStmt, full, meta, vgroups, true)
@@ -1031,6 +1346,13 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 	if stmt.EndKey != nil {
 		ekey = *stmt.EndKey
 	}
+	fillType, fillVals, err := legacyFillPlan(stmt, win, fields)
+	if err != nil {
+		return nil, err
+	}
+	if stable && stmt.FillSet && withTbname {
+		return nil, fmt.Errorf("td: stable window FILL with tbname projection is outside the native subset: %w", Err2xOutsideSubset)
+	}
 	var subs []legacy2xSub
 	// Until a streaming Rows2x takes ownership, release live legs on early
 	// planner or aggregate-fetch failure.
@@ -1042,7 +1364,15 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 	var subLimit int64
 	if stable && len(stmt.Aggs) == 0 && stmt.OrderBy {
 		if stmt.LimitSet {
-			subLimit = stmt.Limit + stmt.Offset
+			// Each vnode must return enough rows to cover the global offset
+			// and limit. Keep this addition in the signed wire domain: a
+			// wrapped value would become a negative per-vnode LIMIT and could
+			// silently truncate the globally merged result.
+			var err error
+			subLimit, err = legacy2xFanoutLimit(stmt.Limit, stmt.Offset)
+			if err != nil {
+				return nil, fmt.Errorf("td: super table LIMIT plus OFFSET exceeds the legacy wire range: %w", Err2xOutsideSubset)
+			}
 		}
 	}
 	if stable {
@@ -1093,8 +1423,16 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 		// every leg (OP_Limit after OP_MultiTableTimeInterval); the ordered
 		// projection rewrite is the subLimit = limit+offset form.
 		fanLimit := subLimit
-		if stable && win != nil && stmt.LimitSet && !stddevRound {
+		if len(groupCols) > 0 {
+			fanLimit = 0 // grouped stable legs must return all groups for local merge
+		}
+		if stable && win != nil && stmt.LimitSet && !stddevRound && !stmt.FillSet {
 			fanLimit = stmt.Limit
+		}
+		if stable && win != nil && stmt.FillSet {
+			// Fill is a global-merge operator. Every partial window must reach
+			// the client before the global LIMIT/OFFSET is applied.
+			fanLimit = 0
 		}
 		for _, vg := range vgroups {
 			// tscBuildQueryMsg for a subgroup: the stable uid with tid 0, one
@@ -1102,9 +1440,10 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 			body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
 				VGroupId: vg.ID, UID: meta.Uid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 				TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0,
+				GroupCols: groupCols, GroupByColumn: legacyGroupByColumn(groupCols), GroupOrderType: groupOrder,
 				Skey: skey, Ekey: ekey, SkeySet: skeySet, EkeySet: ekeySet, Order: order, Window: win,
 				OrderBy: len(stmt.Aggs) == 0 && stmt.OrderBy, Limit: fanLimit,
-				IncludeTbname: withTbname, StableScan: true,
+				IncludeTbname: withTbname, StableScan: true, FillType: fillType, FillVals: fillVals,
 				PrevResult: prevResult,
 			})
 			if err != nil {
@@ -1123,55 +1462,22 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 			if c.Agg && (c.Fn == proto.LegacyFuncTwa || c.Fn == proto.LegacyFuncElapsed) {
 				twInterpo = true // timeWindowInterpoRequired
 			}
-			if !c.Agg && c.Fn != 0 && c.Fn != proto.LegacyFuncTsDummy {
+			if !c.Agg && c.Fn != 0 && c.Fn != proto.LegacyFuncTsDummy && c.Fn != proto.LegacyFuncScalarExpr {
 				rowScan = true
 			}
 		}
-		// validateFillNode fills the calloc'd numOfFields int64 array from
-		// index 1 (the window ts slot stays zero): NULL stores the width
-		// sentinel of setNullN for the result type, VALUE the tVariantDump
-		// conversion of the literal (width-truncated two's-complement
-		// integer or IEEE bits in the low bytes of the slot), PREV/NEXT
-		// leave the calloc zeros on the wire (captured wts/08..12).
-		var fillType int16
-		var fillVals []int64
-		if win != nil && stmt.FillSet && stmt.FillMode != "none" {
-			switch stmt.FillMode {
-			case "null":
-				fillType = 1
-			case "value":
-				fillType = 2
-			case "prev":
-				fillType = 4
-			case "next":
-				fillType = 5
-			}
-			fillVals = make([]int64, len(cols))
-			var v int64
-			if fillType == 2 {
-				p, perr := strconv.ParseInt(stmt.FillValue, 10, 64)
-				if perr != nil {
-					return nil, fmt.Errorf("td: illegal value or data overflow")
-				}
-				v = p
-			}
-			if fillType == 1 || fillType == 2 {
-				for i := 1; i < len(cols); i++ {
-					slot, ferr := legacyFillSlot(fillType, cols[i].Type, v)
-					if ferr != nil {
-						return nil, ferr
-					}
-					fillVals[i] = slot
-				}
-			}
-		}
 		body, err := proto.EncodeLegacyQuery(proto.LegacyQueryInput{
-			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
+			VGroupId: meta.VGroupID, UID: meta.Uid, TID: meta.Tid, Cols: cols, ReadCols: readCols, FilterCols: extraCols, ColCond: colCond, SQL: sql,
 			TagCols: tagCols, TagCond: tagCond, Aggregate: len(stmt.Aggs) > 0 && !rowScan, RowScan: rowScan,
 			Skey: skey, Ekey: ekey, SkeySet: skeySet, EkeySet: ekeySet, Order: order,
 			Limit: limitOf(stmt), Offset: stmt.Offset, TimeWindowInterpo: twInterpo, Window: win,
 			FillType: fillType, FillVals: fillVals,
-			StateWindow: len(stateGroup) != 0, GroupCols: stateGroup, GroupOrderType: stateGroupOrder,
+			StateWindow: len(stateGroup) != 0, GroupCols: append(groupCols, stateGroup...), GroupOrderType: func() int16 {
+				if groupOrder != 0 {
+					return groupOrder
+				}
+				return stateGroupOrder
+			}(), GroupByColumn: len(groupCols) != 0,
 		})
 		if err != nil {
 			return nil, err
@@ -1206,7 +1512,8 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 				c.Fn == proto.LegacyFuncAvg || c.Fn == proto.LegacyFuncMin || c.Fn == proto.LegacyFuncMax ||
 				c.Fn == proto.LegacyFuncStddevDst ||
 				c.Fn == proto.LegacyFuncLastRow || c.Fn == proto.LegacyFuncFirstDst || c.Fn == proto.LegacyFuncLastDst ||
-				c.Fn == proto.LegacyFuncTop || c.Fn == proto.LegacyFuncBottom || c.Fn == proto.LegacyFuncSpread) {
+				c.Fn == proto.LegacyFuncTop || c.Fn == proto.LegacyFuncBottom || c.Fn == proto.LegacyFuncSpread ||
+				c.Fn == proto.LegacyFuncRate) {
 				c.Raw = true
 			}
 		}
@@ -1314,10 +1621,10 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 				}
 			}
 			sort.Slice(tss, func(i, j int) bool { return tss[i] < tss[j] })
-			if stddevRound && stmt.OffsetSet {
+			if stddevRound && stmt.OffsetSet && !stmt.FillSet {
 				tss = tss[min(stmt.Offset, int64(len(tss))):]
 			}
-			if stmt.LimitSet && int64(len(tss)) > stmt.Limit {
+			if stmt.LimitSet && int64(len(tss)) > stmt.Limit && !stmt.FillSet {
 				tss = tss[:stmt.Limit]
 			}
 			wbuf := make([]proto.LegacyTableRow, 0, len(tss))
@@ -1333,11 +1640,84 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 				}
 				wbuf = append(wbuf, r)
 			}
+			if stable && stmt.FillSet {
+				wbuf, err = legacy2xFillWindows(wbuf, decodeCols, fields, stmt, win,
+					*stmt.StartKey, *stmt.EndKey, types.Precision(meta.Precision))
+				if err != nil {
+					return nil, err
+				}
+			}
 			return &Rows2x{
 				conn: c.conn, cols: decodeCols, fields: fields,
 				precision: types.Precision(meta.Precision),
 				buf:       wbuf, row: -1, done: true, fetch: fetches,
 			}, nil
+		}
+		if len(groupCols) > 0 {
+			keyIndexes := make([]int, len(groupCols))
+			for i := range keyIndexes {
+				keyIndexes[i] = i
+			}
+			aggCols := cols[len(groupCols) : len(groupCols)+len(stmt.Aggs)]
+			merger := newLegacyGroupedPartialMerger(keyIndexes, aggCols)
+			fetches := 0
+			for i := range subs {
+				s := &subs[i]
+				for {
+					rsp, err := c.conn.FetchLegacy(ctx, s.vgroup, s.qhandle, false)
+					if err != nil {
+						return nil, err
+					}
+					fetches++
+					s.done = rsp.Completed != 0
+					rows, _, err := proto.DecodeLegacyProjectionRows(rsp, partCols)
+					if err != nil {
+						return nil, err
+					}
+					for _, row := range rows {
+						if stable {
+							need := len(groupCols) + len(stmt.Aggs)
+							if len(row) < need {
+								return nil, fmt.Errorf("td: stable grouped partial has %d columns, need %d: %w", len(row), need, Err2xWireFormat)
+							}
+							row = row[:need]
+						}
+						if err := merger.Add(row); err != nil {
+							return nil, err
+						}
+					}
+					if s.done {
+						break
+					}
+				}
+			}
+			merged := merger.Rows()
+			if stable {
+				for rowIndex, row := range merged {
+					for i := range groupCols {
+						if groupCols[i].Flag == 1 {
+							merged[rowIndex] = append(merged[rowIndex], row[i])
+						}
+					}
+				}
+			}
+			if err := sortLegacyGroupedRows(merged, keyIndexes, stmt.OrderBy && stmt.OrderDesc); err != nil {
+				return nil, err
+			}
+			if stmt.OffsetSet {
+				off := min(stmt.Offset, int64(len(merged)))
+				merged = merged[off:]
+			}
+			if stmt.LimitSet && int64(len(merged)) > stmt.Limit {
+				merged = merged[:stmt.Limit]
+			}
+			if groupHidden {
+				for i, row := range merged {
+					merged[i] = row[len(groupCols):]
+				}
+			}
+			return &Rows2x{conn: c.conn, cols: decodeCols, fields: fields,
+				precision: types.Precision(meta.Precision), buf: merged, row: -1, done: true, fetch: fetches}, nil
 		}
 		var accs []legacy2xAggAcc
 		var tbPairs []legacy2xTopPair
@@ -1401,7 +1781,10 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 				buf:       buf, row: -1, done: true, fetch: fetches,
 			}, nil
 		}
-		if stddevMean && !hasPartialRows {
+		// tscMergeSubqueryRes returns no row when every vnode leg completed
+		// without a partial result (for example COUNT(*) over an empty stable
+		// filter). Do not synthesize a row of nil aggregate cells.
+		if !hasPartialRows {
 			return &Rows2x{fields: fields, precision: types.Precision(meta.Precision), row: -1, done: true, fetch: fetches}, nil
 		}
 		merged := make(proto.LegacyTableRow, len(cols))
@@ -1449,6 +1832,12 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 	rows := &Rows2x{
 		conn: c.conn, subs: subs, cols: decodeCols,
 		fields: fields, precision: types.Precision(meta.Precision), row: -1,
+		hiddenPrefix: func() int {
+			if groupHidden {
+				return len(groupCols)
+			}
+			return 0
+		}(),
 	}
 	subs = nil
 	return rows, nil
@@ -1472,20 +1861,253 @@ func legacyFillRangeTooLarge(start, end, interval int64) bool {
 	return span == 0 || span/uint64(interval) >= 10000000
 }
 
+// legacy2xFillWindows reproduces the 2.6 global-merge order for stable
+// interval queries: merge partials by window start, synthesize missing
+// windows, then apply the SQL offset and limit.
+func legacy2xFillWindows(rows []proto.LegacyTableRow, cols []proto.LegacyQueryCol, fields []Field,
+	stmt *par.SelectStatement, win *proto.LegacyQueryWindow, start, end int64, precision types.Precision,
+) ([]proto.LegacyTableRow, error) {
+	applyPage := func(in []proto.LegacyTableRow) []proto.LegacyTableRow {
+		if stmt.Offset > 0 {
+			if stmt.Offset >= int64(len(in)) {
+				return nil
+			}
+			in = in[int(stmt.Offset):]
+		}
+		if stmt.LimitSet && stmt.Limit >= 0 && int64(len(in)) > stmt.Limit {
+			in = in[:int(stmt.Limit)]
+		}
+		return in
+	}
+	if stmt.FillMode == "none" {
+		return applyPage(rows), nil
+	}
+	if win == nil || win.SessionGap > 0 || win.Interval <= 0 || win.Sliding <= 0 {
+		return nil, fmt.Errorf("td: stable FILL needs a fixed INTERVAL window: %w", Err2xOutsideSubset)
+	}
+	if len(cols) != len(fields) || len(cols) == 0 || cols[0].Type != int16(proto.LegacyTypeTime) {
+		return nil, fmt.Errorf("td: stable FILL result shape is inconsistent: %w", Err2xWireFormat)
+	}
+	if start > end {
+		return nil, nil
+	}
+	first, err := legacy2xWindowStart(start, win, precision)
+	if err != nil {
+		return nil, err
+	}
+	last, err := legacy2xWindowStart(end, win, precision)
+	if err != nil {
+		return nil, err
+	}
+	if last < first {
+		return nil, nil
+	}
+	span := uint64(last) - uint64(first)
+	count := span/uint64(win.Sliding) + 1
+	if count >= 10000000 {
+		return nil, fmt.Errorf("td: stable FILL range exceeds 10000000 windows")
+	}
+	actual := make(map[int64]proto.LegacyTableRow, len(rows))
+	keys := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		if len(row) != len(fields) {
+			return nil, fmt.Errorf("td: stable FILL row has %d columns, want %d: %w", len(row), len(fields), Err2xWireFormat)
+		}
+		ts, ok := row[0].(int64)
+		if !ok {
+			return nil, fmt.Errorf("td: stable FILL window key is %T: %w", row[0], Err2xWireFormat)
+		}
+		if ts < first || ts > last {
+			continue
+		}
+		if _, exists := actual[ts]; !exists {
+			keys = append(keys, ts)
+		}
+		actual[ts] = row
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	fillValues := make([]any, len(fields))
+	if stmt.FillMode == "value" {
+		value, parseErr := strconv.ParseInt(stmt.FillValue, 10, 64)
+		if parseErr != nil {
+			return nil, fmt.Errorf("td: illegal value or data overflow")
+		}
+		for i := 1; i < len(fields); i++ {
+			slot, slotErr := legacyFillSlot(2, int16(fields[i].Type), value)
+			if slotErr != nil {
+				return nil, slotErr
+			}
+			fillValues[i], err = legacy2xValueFromFillSlot(int16(fields[i].Type), slot)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	merged := make([]proto.LegacyTableRow, 0, int(count))
+	prev := make([]any, len(fields))
+	key := first
+	for n := uint64(0); n < count; n++ {
+		row, exists := actual[key]
+		out := make(proto.LegacyTableRow, len(fields))
+		out[0] = key
+		if exists {
+			copy(out[1:], row[1:])
+			for i := 1; i < len(fields); i++ {
+				isEmpty := out[i] == nil || (cols[i].Fn == 0 && legacy2xZero(out[i]))
+				if isEmpty {
+					switch stmt.FillMode {
+					case "value":
+						out[i] = fillValues[i]
+					case "prev":
+						out[i] = prev[i]
+					case "next":
+						out[i] = legacy2xNextValue(actual, keys, key, i)
+					}
+				} else {
+					prev[i] = out[i]
+				}
+			}
+		} else {
+			for i := 1; i < len(fields); i++ {
+				switch stmt.FillMode {
+				case "value":
+					out[i] = fillValues[i]
+				case "prev":
+					out[i] = prev[i]
+				case "next":
+					out[i] = legacy2xNextValue(actual, keys, key, i)
+				}
+			}
+		}
+		merged = append(merged, out)
+		if n+1 < count {
+			var ok bool
+			key, ok = legacy2xAddTicks(key, win.Sliding)
+			if !ok {
+				return nil, fmt.Errorf("td: stable FILL window timestamp overflows int64: %w", Err2xOutsideSubset)
+			}
+		}
+	}
+	return applyPage(merged), nil
+}
+
+func legacy2xNextValue(rows map[int64]proto.LegacyTableRow, keys []int64, key int64, col int) any {
+	idx := sort.Search(len(keys), func(i int) bool { return keys[i] > key })
+	if idx >= len(keys) {
+		return nil
+	}
+	return rows[keys[idx]][col]
+}
+
+func legacy2xZero(v any) bool {
+	switch x := v.(type) {
+	case int64:
+		return x == 0
+	case int32:
+		return x == 0
+	case int:
+		return x == 0
+	}
+	return false
+}
+
+func legacy2xValueFromFillSlot(typ int16, slot int64) (any, error) {
+	switch uint8(typ) {
+	case proto.LegacyTypeTinyInt:
+		return int8(uint8(slot)), nil
+	case proto.LegacyTypeSmallInt:
+		return int16(uint16(slot)), nil
+	case proto.LegacyTypeInt:
+		return int32(uint32(slot)), nil
+	case proto.LegacyTypeBigInt, proto.LegacyTypeTime:
+		return slot, nil
+	case proto.LegacyTypeFloat:
+		return math.Float32frombits(uint32(slot)), nil
+	case proto.LegacyTypeDouble:
+		return math.Float64frombits(uint64(slot)), nil
+	default:
+		return nil, fmt.Errorf("td: FILL value over a %d-typed result column: %w", typ, Err2xOutsideSubset)
+	}
+}
+
+func legacy2xWindowStart(ts int64, win *proto.LegacyQueryWindow, precision types.Precision) (int64, error) {
+	if win.IntervalUnit == 'n' || win.IntervalUnit == 'y' || win.SlidingUnit == 'n' || win.SlidingUnit == 'y' {
+		return 0, fmt.Errorf("td: calendar INTERVAL FILL is outside the native subset: %w", Err2xOutsideSubset)
+	}
+	start, ok := legacy2xAddTicks(ts, -win.Interval)
+	if !ok {
+		return 0, fmt.Errorf("td: stable FILL window timestamp overflows int64: %w", Err2xOutsideSubset)
+	}
+	start, ok = legacy2xAddTicks(start, win.Sliding)
+	if !ok {
+		return 0, fmt.Errorf("td: stable FILL window timestamp overflows int64: %w", Err2xOutsideSubset)
+	}
+	shift := int64(0)
+	if win.IntervalUnit == 'd' || win.IntervalUnit == 'w' {
+		perSecond := int64(1000)
+		switch precision {
+		case types.Micro:
+			perSecond = 1_000_000
+		case types.Nano:
+			perSecond = 1_000_000_000
+		}
+		seconds := start / perSecond
+		remainder := start % perSecond
+		nanos := remainder * (1_000_000_000 / perSecond)
+		_, east := time.Unix(seconds, nanos).In(time.Local).Zone()
+		shift = int64(east) * perSecond
+	}
+	shifted, ok := legacy2xAddTicks(start, shift)
+	if !ok {
+		return 0, fmt.Errorf("td: stable FILL timezone adjustment overflows int64: %w", Err2xOutsideSubset)
+	}
+	remainder := shifted % win.Sliding
+	start, ok = legacy2xAddTicks(start, -remainder)
+	if !ok {
+		return 0, fmt.Errorf("td: stable FILL window timestamp overflows int64: %w", Err2xOutsideSubset)
+	}
+	if win.Offset > 0 {
+		start, ok = legacy2xAddTicks(start, win.Offset)
+		if !ok {
+			return 0, fmt.Errorf("td: stable FILL offset overflows int64: %w", Err2xOutsideSubset)
+		}
+		if start > ts {
+			start, ok = legacy2xAddTicks(start, -win.Interval)
+			if !ok {
+				return 0, fmt.Errorf("td: stable FILL offset overflows int64: %w", Err2xOutsideSubset)
+			}
+		}
+	}
+	return start, nil
+}
+
+func legacy2xAddTicks(a, b int64) (int64, bool) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, false
+	}
+	return a + b, true
+}
+
 // legacy2xAccum adds one partial aggregate cell (int64 or float64, nil for
 // SQL NULL) into the merged result.
-func legacy2xAccum(dst *any, v any) {
+func legacy2xAccum(dst *any, v any) error {
 	switch x := v.(type) {
 	case nil:
-		return
+		return nil
 	case int64:
 		switch cur := (*dst).(type) {
 		case nil:
 			*dst = x
 		case int64:
-			*dst = cur + x
+			sum, ok := legacy2xAddTicks(cur, x)
+			if !ok {
+				return fmt.Errorf("td: integer aggregate partial overflow: %w", Err2xWireFormat)
+			}
+			*dst = sum
 		case float64:
 			*dst = cur + float64(x)
+		default:
+			return fmt.Errorf("td: aggregate partial accumulator has type %T: %w", cur, Err2xWireFormat)
 		}
 	case float64:
 		switch cur := (*dst).(type) {
@@ -1495,10 +2117,13 @@ func legacy2xAccum(dst *any, v any) {
 			*dst = float64(cur) + x
 		case float64:
 			*dst = cur + x
+		default:
+			return fmt.Errorf("td: aggregate partial accumulator has type %T: %w", cur, Err2xWireFormat)
 		}
 	default:
-		*dst = v
+		return fmt.Errorf("td: aggregate partial cell holds %T, expected int64, float64, or NULL: %w", v, Err2xWireFormat)
 	}
+	return nil
 }
 
 // legacy2xAggAcc merges the per-vgroup partial row of one selectivity
@@ -1507,26 +2132,40 @@ func legacy2xAccum(dst *any, v any) {
 // value+DATA_SET_FLAG for min/max, and value+SFirstLastInfo (hasResult byte,
 // timestamp) for the FIRST_DST/LAST_DST forms. count and sum stay additive.
 type legacy2xAggAcc struct {
-	col  proto.LegacyQueryCol
-	num  any     // count/sum running total
-	sum  float64 // avg partial sums
-	cnt  int64   // avg partial counts
-	best any     // min/max running winner
-	smin float64 // spread running minimum
-	smax float64 // spread running maximum
-	raw  []byte  // first/last winning value bytes
-	ts   int64   // first/last winning timestamp
-	set  bool    // first/last has a winner
+	col       proto.LegacyQueryCol
+	num       any              // count/sum running total
+	sum       float64          // avg partial sums
+	cnt       int64            // avg partial counts
+	best      any              // min/max running winner
+	hll       []byte           // HYPERLOGLOG register-wise maximum
+	mode      map[string]int64 // MODE counts merged from variable-length BINARY partials
+	modeOrder []string         // preserves partial insertion order for 2.6 tie breaking
+	rateInfo  []byte           // SRateInfo copied by the 2.6 stable RATE merge function
+	smin      float64          // spread running minimum
+	smax      float64          // spread running maximum
+	raw       []byte           // first/last winning value bytes
+	ts        int64            // first/last winning timestamp
+	set       bool             // first/last has a winner
 }
 
 func (ac *legacy2xAggAcc) add(v any) error {
 	lo := binary.LittleEndian
 	switch ac.col.Fn {
 	case 0: // COUNT: additive numeric partial
-		legacy2xAccum(&ac.num, v)
+		if v != nil {
+			n, ok := v.(int64)
+			if !ok || n < 0 {
+				return fmt.Errorf("td: count partial has invalid value %T(%v): %w", v, v, Err2xWireFormat)
+			}
+		}
+		if err := legacy2xAccum(&ac.num, v); err != nil {
+			return err
+		}
 	case 1: // SUM: numeric in the simpleAgg fan-out, an SSumInfo partial on a window plan
 		if ac.col.Type != int16(proto.LegacyTypeBinary) {
-			legacy2xAccum(&ac.num, v)
+			if err := legacy2xAccum(&ac.num, v); err != nil {
+				return err
+			}
 			break
 		}
 		if v == nil {
@@ -1535,6 +2174,9 @@ func (ac *legacy2xAggAcc) add(v any) error {
 		b, err := partialBytes(v)
 		if err != nil || len(b) < 9 {
 			return fmt.Errorf("td: sum partial is %d bytes: %w", len(b), Err2xWireFormat)
+		}
+		if b[8] != 0 && b[8] != ',' {
+			return fmt.Errorf("td: sum partial has invalid result flag %d: %w", b[8], Err2xWireFormat)
 		}
 		if b[8] == 0 {
 			return nil
@@ -1552,8 +2194,12 @@ func (ac *legacy2xAggAcc) add(v any) error {
 		if err != nil || len(b) < 16 {
 			return fmt.Errorf("td: avg partial is %d bytes: %w", len(b), Err2xWireFormat)
 		}
+		n := int64(lo.Uint64(b[8:]))
+		if n < 0 || n > math.MaxInt64-ac.cnt {
+			return fmt.Errorf("td: avg partial has invalid count %d: %w", n, Err2xWireFormat)
+		}
 		ac.sum += math.Float64frombits(lo.Uint64(b))
-		ac.cnt += int64(lo.Uint64(b[8:]))
+		ac.cnt += n
 	case proto.LegacyFuncStddevDst: // SStddevdstInfo {num, sum of squared deviations}
 		if v == nil {
 			return nil
@@ -1571,13 +2217,84 @@ func (ac *legacy2xAggAcc) add(v any) error {
 		}
 		ac.cnt += p.Num
 		ac.sum += p.Res
+	case proto.LegacyFuncHyperLogLog:
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		if err != nil {
+			return err
+		}
+		if len(b) != legacy2xHLLBuckets {
+			return fmt.Errorf("td: HYPERLOGLOG partial is %d bytes, want %d: %w", len(b), legacy2xHLLBuckets, Err2xWireFormat)
+		}
+		if ac.hll == nil {
+			ac.hll = make([]byte, len(b))
+		}
+		for i, rank := range b {
+			if rank > 51 {
+				return fmt.Errorf("td: HYPERLOGLOG register %d has invalid rank %d: %w", i, rank, Err2xWireFormat)
+			}
+			if rank > ac.hll[i] {
+				ac.hll[i] = rank
+			}
+		}
+	case proto.LegacyFuncMode:
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		if err != nil || len(b) < 4 {
+			return fmt.Errorf("td: mode partial header is %d bytes: %w", len(b), Err2xWireFormat)
+		}
+		n := int(int32(lo.Uint32(b)))
+		valueBytes := int(ac.col.ColBytes)
+		stride := 8 + valueBytes // ModeUnit {int64 count; fixed-width value}
+		if n < 0 || valueBytes < 1 || n > (len(b)-4)/stride {
+			return fmt.Errorf("td: invalid mode partial: entries=%d valueBytes=%d payload=%d: %w", n, valueBytes, len(b), Err2xWireFormat)
+		}
+		if ac.mode == nil {
+			ac.mode = make(map[string]int64)
+		}
+		for i := 0; i < n; i++ {
+			o := 4 + i*stride
+			count := int64(lo.Uint64(b[o:]))
+			key := string(b[o+8 : o+stride])
+			if count < 0 || ac.mode[key] > math.MaxInt64-count {
+				return fmt.Errorf("td: invalid mode partial count: %w", Err2xWireFormat)
+			}
+			if _, ok := ac.mode[key]; !ok {
+				ac.modeOrder = append(ac.modeOrder, key)
+			}
+			ac.mode[key] += count
+		}
+	case proto.LegacyFuncRate:
+		if v == nil {
+			return nil
+		}
+		b, err := partialBytes(v)
+		if err != nil || len(b) != 48 {
+			return fmt.Errorf("td: rate partial is %T with %d bytes, want raw 48-byte SRateInfo: %w", v, len(b), Err2xWireFormat)
+		}
+		if b[41] != 0 { // the 2.6 client rejects stable IRATE
+			return fmt.Errorf("td: stable IRATE partial is outside the 2.6 client subset: %w", Err2xOutsideSubset)
+		}
+		// tscGlobalmerge's rate_func_copy overwrites the output with each
+		// incoming SRateInfo; retain the latest partial in the same leg order.
+		ac.rateInfo = append(ac.rateInfo[:0], b...)
 	case 3, 4: // MIN, MAX: value + DATA_SET_FLAG partial
 		if v == nil {
 			return nil
 		}
 		b, err := partialBytes(v)
 		n := int(ac.col.ColBytes)
-		if err != nil || len(b) < n || b[n] != ',' {
+		if err != nil {
+			return err
+		}
+		if n < 0 || len(b) < n+1 {
+			return fmt.Errorf("td: min/max partial is %d bytes, want at least %d: %w", len(b), n+1, Err2xWireFormat)
+		}
+		if b[n] != ',' {
 			return nil
 		}
 		x, err := partialScalar(b[:n], ac.col.ColType)
@@ -1592,7 +2309,13 @@ func (ac *legacy2xAggAcc) add(v any) error {
 			return nil
 		}
 		b, err := partialBytes(v)
-		if err != nil || len(b) < 17 || b[16] == 0 {
+		if err != nil {
+			return err
+		}
+		if len(b) < 17 {
+			return fmt.Errorf("td: spread partial is %d bytes, want at least 17: %w", len(b), Err2xWireFormat)
+		}
+		if b[16] == 0 {
 			return nil
 		}
 		lo0, hi0 := math.Float64frombits(lo.Uint64(b)), math.Float64frombits(lo.Uint64(b[8:]))
@@ -1616,7 +2339,7 @@ func (ac *legacy2xAggAcc) add(v any) error {
 		}
 		ts := int64(lo.Uint64(b[n+8:]))
 		if !ac.set || (ac.col.Fn == 25 && ts < ac.ts) || (ac.col.Fn == 26 && ts > ac.ts) || (ac.col.Fn == 10 && ts > ac.ts) {
-			ac.raw, ac.ts, ac.set = b[:n], ts, true
+			ac.raw, ac.ts, ac.set = append(ac.raw[:0], b[:n]...), ts, true
 		}
 	default:
 		return fmt.Errorf("td: aggregate fn %d has no fan-out merge: %w", ac.col.Fn, Err2xOutsideSubset)
@@ -1638,6 +2361,49 @@ func (ac *legacy2xAggAcc) finish() any {
 			return nil
 		}
 		return math.Sqrt(ac.sum / float64(ac.cnt))
+	case proto.LegacyFuncHyperLogLog:
+		if ac.hll == nil {
+			return uint64(0)
+		}
+		return legacy2xHLLCount(ac.hll)
+	case proto.LegacyFuncMode:
+		if len(ac.modeOrder) == 0 {
+			return nil
+		}
+		winner, maxCount := "", int64(-1)
+		for _, key := range ac.modeOrder {
+			if count := ac.mode[key]; count >= maxCount {
+				winner, maxCount = key, count
+			}
+		}
+		value, err := partialScalar([]byte(winner), ac.col.ColType)
+		if err != nil {
+			return nil
+		}
+		return value
+	case proto.LegacyFuncRate:
+		if len(ac.rateInfo) != 48 || ac.rateInfo[40] != ',' {
+			return nil
+		}
+		firstKey := int64(binary.LittleEndian.Uint64(ac.rateInfo[16:]))
+		lastKey := int64(binary.LittleEndian.Uint64(ac.rateInfo[32:]))
+		if firstKey == math.MinInt64 || lastKey == math.MinInt64 || firstKey >= lastKey {
+			return float64(0)
+		}
+		firstValue := math.Float64frombits(binary.LittleEndian.Uint64(ac.rateInfo[8:]))
+		lastValue := math.Float64frombits(binary.LittleEndian.Uint64(ac.rateInfo[24:]))
+		diff := math.Float64frombits(binary.LittleEndian.Uint64(ac.rateInfo)) + lastValue - firstValue
+		if diff <= 0 {
+			return float64(0)
+		}
+		tickPerSecond := float64(1000) // zero precision is milliseconds in 2.6
+		switch ac.col.ParamK {
+		case 1:
+			tickPerSecond = 1e6
+		case 2:
+			tickPerSecond = 1e9
+		}
+		return diff / (float64(lastKey-firstKey) / tickPerSecond)
 	case 3, 4:
 		if !ac.set {
 			return nil
@@ -1768,7 +2534,10 @@ func parseLegacyTopBotPartial(v any, col proto.LegacyQueryCol) ([]legacy2xTopPai
 		return nil, fmt.Errorf("td: top/bottom partial is %d bytes: %w", len(b), Err2xWireFormat)
 	}
 	num := int(int32(lo.Uint32(b)))
-	if num <= 0 {
+	if num < 0 {
+		return nil, fmt.Errorf("td: top/bottom partial has negative pair count %d: %w", num, Err2xWireFormat)
+	}
+	if num == 0 {
 		return nil, nil
 	}
 	base := 16 + 8*int(col.ParamK)
@@ -1836,11 +2605,21 @@ func limitOf(stmt *par.SelectStatement) int64 {
 	return 0
 }
 
-// queryCondOf serializes the ANDed WHERE conditions of a parsed SELECT into
+// legacy2xFanoutLimit returns the per-vgroup cap used by ordered stable
+// scans. The client merges those streams and applies the original limit and
+// offset globally, so each leg needs at most limit+offset rows.
+func legacy2xFanoutLimit(limit, offset int64) (int64, error) {
+	if limit < 0 || offset < 0 || limit > math.MaxInt64-offset {
+		return 0, Err2xOutsideSubset
+	}
+	return limit + offset, nil
+}
+
+// queryCondOf serializes the WHERE conditions of a parsed SELECT into
 // the two 2.x expr-tree blobs the C client pushes down: getColQueryCondExpr
 // for stored columns (colCond) and the tag-qualifying tree for super-table
-// tags (tagCond, over the tag column ids). Each chain keeps its conditions in
-// SQL order, joined left-deep by AND; literals keep their written type
+// tags (tagCond, over the tag column ids). Conditions use SQL AND-before-OR
+// precedence; literals keep their written type
 // (integers BIGINT, decimals DOUBLE, strings BINARY, bools BOOL), and every
 // referenced stored column joins the vnode read set even when the projection
 // does not return it.
@@ -1848,7 +2627,13 @@ func queryCondOf(stmt *par.SelectStatement, meta proto.LegacyTableMeta) (colCond
 	if len(stmt.ColConds) == 0 {
 		return nil, nil, nil, nil, nil
 	}
-	var colRoot, tagRoot *proto.LegacyExprNode
+	type filterNode struct {
+		tag  bool
+		or   bool
+		node *proto.LegacyExprNode
+	}
+	var filters []filterNode
+	hasCol, hasTag, hasOr := false, false, false
 	for _, c := range stmt.ColConds {
 		col, tag := -1, false
 		for i, cd := range meta.Columns {
@@ -1879,28 +2664,64 @@ func queryCondOf(stmt *par.SelectStatement, meta proto.LegacyTableMeta) (colCond
 		} else {
 			field = meta.Columns[col]
 		}
-		op, err := legacyRelOp(c.Op)
-		if err != nil {
-			return nil, nil, nil, nil, err
+		if c.Op == par.CondLike && (c.Val.Kind != par.FieldStr ||
+			(field.Type != proto.LegacyTypeBinary && field.Type != proto.LegacyTypeNChar)) {
+			return nil, nil, nil, nil, fmt.Errorf("td: LIKE needs a string column and pattern: %w", Err2xOutsideSubset)
 		}
-		val, err := legacyCondVal(field, c.Val)
-		if err != nil {
-			return nil, nil, nil, nil, err
+		var op uint8
+		if c.Op != par.CondIn && c.Op != par.CondBetween {
+			op, err = legacyRelOp(c.Op)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
 		}
-		node := &proto.LegacyExprNode{
-			Op:    op,
-			Left:  &proto.LegacyExprNode{Col: &proto.LegacyExprCol{ColID: field.ColId, Type: field.Type, Bytes: uint16(field.Bytes), Name: field.Name}},
-			Right: val,
+		var node *proto.LegacyExprNode
+		colNode := func() *proto.LegacyExprNode {
+			return &proto.LegacyExprNode{Col: &proto.LegacyExprCol{ColID: field.ColId, Type: field.Type, Bytes: uint16(field.Bytes), Name: field.Name}}
 		}
-		root := &colRoot
-		if tag {
-			root = &tagRoot
-		}
-		if *root == nil {
-			*root = node
+		if c.Op == par.CondIn {
+			if len(c.Values) == 0 {
+				return nil, nil, nil, nil, fmt.Errorf("td: empty IN list: %w", Err2xOutsideSubset)
+			}
+			for _, item := range c.Values {
+				val, err := legacyCondVal(field, item)
+				if err != nil {
+					return nil, nil, nil, nil, err
+				}
+				eq := &proto.LegacyExprNode{Op: proto.LegacyRelEqual, Left: colNode(), Right: val}
+				if node == nil {
+					node = eq
+				} else {
+					node = &proto.LegacyExprNode{Op: proto.LegacyRelationOr, Left: node, Right: eq}
+				}
+			}
+		} else if c.Op == par.CondBetween {
+			if len(c.Values) != 2 {
+				return nil, nil, nil, nil, fmt.Errorf("td: BETWEEN condition has %d bounds: %w", len(c.Values), Err2xOutsideSubset)
+			}
+			low, err := legacyCondVal(field, c.Values[0])
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			high, err := legacyCondVal(field, c.Values[1])
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			node = &proto.LegacyExprNode{Op: proto.LegacyRelationAnd,
+				Left:  &proto.LegacyExprNode{Op: proto.LegacyRelGreaterEq, Left: colNode(), Right: low},
+				Right: &proto.LegacyExprNode{Op: proto.LegacyRelLessEqual, Left: colNode(), Right: high},
+			}
 		} else {
-			*root = &proto.LegacyExprNode{Op: proto.LegacyRelationAnd, Left: *root, Right: node}
+			val, err := legacyCondVal(field, c.Val)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			node = &proto.LegacyExprNode{Op: op, Left: colNode(), Right: val}
 		}
+		filters = append(filters, filterNode{tag: tag, or: c.Or, node: node})
+		hasTag = hasTag || tag
+		hasCol = hasCol || !tag
+		hasOr = hasOr || c.Or
 		if tag {
 			known := false
 			for _, t := range condTags {
@@ -1924,6 +2745,34 @@ func queryCondOf(stmt *par.SelectStatement, meta proto.LegacyTableMeta) (colCond
 			extra = append(extra, proto.LegacyQueryCol{ColID: field.ColId, Type: int16(field.Type), Bytes: int32(field.Bytes)})
 		}
 	}
+	if hasOr && hasTag && hasCol {
+		return nil, nil, nil, nil, fmt.Errorf("td: OR across stored columns and tags has no captured 2.6 plan: %w", Err2xOutsideSubset)
+	}
+	buildRoot := func(tag bool) *proto.LegacyExprNode {
+		var root, run *proto.LegacyExprNode
+		for _, filter := range filters {
+			if filter.tag != tag {
+				continue
+			}
+			if run == nil {
+				run = filter.node
+			} else if filter.or {
+				if root == nil {
+					root = run
+				} else {
+					root = &proto.LegacyExprNode{Op: proto.LegacyRelationOr, Left: root, Right: run}
+				}
+				run = filter.node
+			} else {
+				run = &proto.LegacyExprNode{Op: proto.LegacyRelationAnd, Left: run, Right: filter.node}
+			}
+		}
+		if root == nil {
+			return run
+		}
+		return &proto.LegacyExprNode{Op: proto.LegacyRelationOr, Left: root, Right: run}
+	}
+	colRoot, tagRoot := buildRoot(false), buildRoot(true)
 	if colRoot != nil {
 		if colCond, err = proto.EncodeLegacyExprTree(colRoot); err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("td: 2.x colCond: %w", err)
@@ -1953,7 +2802,9 @@ func tagColsOf(cols []proto.LegacyQueryCol, condTags []proto.LegacyField) []prot
 	var out []proto.LegacyQueryCol
 	for _, c := range cols {
 		if c.Tag {
-			out = append(out, proto.LegacyQueryCol{ColID: c.ColID, Type: c.Type, Bytes: c.Bytes})
+			if !containsColID(out, c.ColID) {
+				out = append(out, proto.LegacyQueryCol{ColID: c.ColID, Type: c.Type, Bytes: c.Bytes})
+			}
 		}
 	}
 	for _, t := range condTags {
@@ -1992,11 +2843,31 @@ func legacyRelOp(op par.CondOp) (uint8, error) {
 		return proto.LegacyRelLessEqual, nil
 	case par.CondGe:
 		return proto.LegacyRelGreaterEq, nil
+	case par.CondLike:
+		return proto.LegacyRelLike, nil
 	}
 	return 0, fmt.Errorf("td: condition operator %d: %w", op, Err2xOutsideSubset)
 }
 
 func legacyCondVal(col proto.LegacyField, f par.Field) (*proto.LegacyExprNode, error) {
+	switch col.Type {
+	case proto.LegacyTypeBinary, proto.LegacyTypeNChar:
+		if f.Kind != par.FieldStr {
+			return nil, fmt.Errorf("td: string column condition needs a string literal: %w", Err2xOutsideSubset)
+		}
+	case proto.LegacyTypeBool:
+		if f.Kind != par.FieldBool {
+			return nil, fmt.Errorf("td: BOOL condition needs a boolean literal: %w", Err2xOutsideSubset)
+		}
+	case proto.LegacyTypeTinyInt, proto.LegacyTypeSmallInt, proto.LegacyTypeInt, proto.LegacyTypeBigInt,
+		proto.LegacyTypeUTinyInt, proto.LegacyTypeUSmallInt, proto.LegacyTypeUInt, proto.LegacyTypeUBigInt,
+		proto.LegacyTypeFloat, proto.LegacyTypeDouble, proto.LegacyTypeTime:
+		if f.Kind != par.FieldInt && f.Kind != par.FieldFloat {
+			return nil, fmt.Errorf("td: numeric column condition needs a numeric literal: %w", Err2xOutsideSubset)
+		}
+	default:
+		return nil, fmt.Errorf("td: condition on column type %d is outside the native subset: %w", col.Type, Err2xOutsideSubset)
+	}
 	variant := &proto.LegacyExprVal{}
 	switch f.Kind {
 	case par.FieldInt:
@@ -2208,13 +3079,15 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			percentD = a.Percent
 			name = a.Func + "(" + a.Col + "," + strconv.FormatFloat(a.Percent, 'g', -1, 64) + ")"
 		case "mode":
-			// 2.6 plans mode on a super table through the 0x16
-			// tscMultiRoundQuery BINARY-partial merge; only the single-table
-			// operand-typed final form plans here. mode(ts) is barred
-			// client-side (tscSQLParser.c msg29).
+			// Stable mode is accepted by the 2.6 C client and emits a variable-
+			// length BINARY frequency table. The C CLI on the current fixture
+			// returns NULL for both a child and its stable even when the vnode
+			// partial contains values, so this path stays fail-closed until its
+			// client-side result semantics are pinned by a usable golden.
 			if stable {
-				return nil, nil, fmt.Errorf("td: super table mode needs the 2.x tscMultiRoundQuery BINARY-partial merge: %w", Err2xOutsideSubset)
+				return nil, nil, fmt.Errorf("td: stable MODE result does not match the 2.6 C client baseline: %w", Err2xOutsideSubset)
 			}
+			// mode(ts) is barred client-side (tscSQLParser.c msg29).
 			if operand.ColId == 0 && operand.Type == proto.LegacyTypeTime {
 				return nil, nil, fmt.Errorf("td: the 2.6 client rejects mode over the primary timestamp: %w", Err2xOutsideSubset)
 			}
@@ -2223,15 +3096,14 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			finT, finB = operand.Type, int32(operand.Bytes)
 			name = "mode(" + a.Col + ")"
 		case "hyperloglog":
-			// tscSQLParser.c:4348: a super-table hyperloglog takes the
-			// 0x16 multi-round plan with BINARY SHyperLogLogInfo partials;
-			// this subset plans only the single-table UBIGINT final form.
-			if stable {
-				return nil, nil, fmt.Errorf("td: super table hyperloglog needs the 2.x tscMultiRoundQuery BINARY-partial merge: %w", Err2xOutsideSubset)
-			}
+			// Stable HLL is accepted by the 2.6 C client and emits a fixed-size
+			// BINARY register sketch; the global reducer merges each bucket by max.
 			fn = proto.LegacyFuncHyperLogLog
 			res, resBytes = int16(proto.LegacyTypeUBigInt), 8
 			finT, finB = proto.LegacyTypeUBigInt, 8
+			if stable {
+				res, resBytes = int16(proto.LegacyTypeBinary), int32(legacy2xHLLBuckets)
+			}
 			name = "hyperloglog(" + a.Col + ")"
 		case "leastsquares":
 			// tscSelectChecker bars leastsquares on super table queries
@@ -2253,10 +3125,10 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			percentD2 = a.LSStep
 			name = "leastsquares(" + a.Col + "," + a.LSArgs + ")"
 		case "rate", "irate":
-			// TSDB_FUNC_RATE/IRATE are selectivity single-row DOUBLE on
-			// sub/normal tables; a super table takes the 0x16 multi-round
-			// BINARY SRateInfo partial (tscSQLParser.c:4341).
-			if stable {
+			// Stable rate is accepted by the 2.6 C client and emits a BINARY
+			// SRateInfo partial consumed by rate_func_copy plus rate_finalizer.
+			// IRate remains rejected by the C client on stables.
+			if stable && a.Func == "irate" {
 				return nil, nil, fmt.Errorf("td: super table %s needs the 2.x tscMultiRoundQuery BINARY-partial merge: %w", a.Func, Err2xOutsideSubset)
 			}
 			if !numeric {
@@ -2264,13 +3136,19 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			}
 			if a.Func == "rate" {
 				fn = proto.LegacyFuncRate
+				if stable {
+					res, resBytes = int16(proto.LegacyTypeBinary), 48
+					paramK = int64(meta.Precision) // local finalizer uses the database tick scale
+				}
 			} else {
 				// tscSQLParser.c:3046 adds the raw database precision as the
 				// single BIGINT param.
 				fn = proto.LegacyFuncIRate
 				paramK = int64(meta.Precision)
 			}
-			res, resBytes = int16(proto.LegacyTypeDouble), 8
+			if !stable {
+				res, resBytes = int16(proto.LegacyTypeDouble), 8
+			}
 			finT, finB = proto.LegacyTypeDouble, 8
 			name = a.Func + "(" + a.Col + ")"
 		case "derivative":
@@ -2453,7 +3331,7 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			fields = append(fields, Field{Name: "ts", Type: legacyTypeOf(proto.LegacyTypeTime), Bytes: 8})
 		}
 		paramKFinal := a.K
-		if fn == proto.LegacyFuncIRate || fn == proto.LegacyFuncDerivative {
+		if fn == proto.LegacyFuncIRate || fn == proto.LegacyFuncDerivative || (stable && fn == proto.LegacyFuncRate) {
 			paramKFinal = paramK
 		}
 		cols = append(cols, proto.LegacyQueryCol{
@@ -2552,6 +3430,125 @@ func select2xColumns(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]p
 	return out, tbname, nil
 }
 
+// legacyGroupField resolves both stored columns and stable tags. The wire
+// group descriptor indexes the combined column/tag schema, while a tag key is
+// materialized through the query's tag expression section.
+func legacyGroupField(meta proto.LegacyTableMeta, name string) (proto.LegacyField, int, bool, bool) {
+	for i, col := range meta.Columns {
+		if strings.EqualFold(col.Name, name) {
+			return col, i, false, true
+		}
+	}
+	for i, tag := range meta.Tags {
+		if strings.EqualFold(tag.Name, name) {
+			return tag, i, true, true
+		}
+	}
+	return proto.LegacyField{}, 0, false, false
+}
+
+func legacyNumericColType(typ uint8) bool {
+	switch typ {
+	case proto.LegacyTypeTinyInt, proto.LegacyTypeSmallInt, proto.LegacyTypeInt, proto.LegacyTypeBigInt,
+		proto.LegacyTypeUTinyInt, proto.LegacyTypeUSmallInt, proto.LegacyTypeUInt, proto.LegacyTypeUBigInt,
+		proto.LegacyTypeFloat, proto.LegacyTypeDouble:
+		return true
+	default:
+		return false
+	}
+}
+
+func buildLegacyScalarExpr(root *par.ScalarExprNode, meta proto.LegacyTableMeta) ([]byte, []proto.LegacyQueryCol, error) {
+	readCols := []proto.LegacyQueryCol{{ColID: 0, Type: int16(proto.LegacyTypeTime), Bytes: 8}}
+	seen := map[int16]struct{}{0: {}}
+	var build func(*par.ScalarExprNode) (*proto.LegacyExprNode, error)
+	build = func(node *par.ScalarExprNode) (*proto.LegacyExprNode, error) {
+		if node == nil {
+			return nil, fmt.Errorf("td: nil scalar expression node: %w", Err2xOutsideSubset)
+		}
+		if node.Column != "" {
+			if node.Literal != "" || node.Op != "" || node.Left != nil || node.Right != nil {
+				return nil, fmt.Errorf("td: malformed scalar column node: %w", Err2xOutsideSubset)
+			}
+			field, err := aggOperand(node.Column, meta)
+			if err != nil {
+				return nil, err
+			}
+			if !legacyNumericColType(field.Type) {
+				return nil, fmt.Errorf("td: scalar arithmetic over a %d column: %w", field.Type, Err2xOutsideSubset)
+			}
+			if _, ok := seen[field.ColId]; !ok {
+				seen[field.ColId] = struct{}{}
+				readCols = append(readCols, proto.LegacyQueryCol{ColID: field.ColId, Type: int16(field.Type), Bytes: int32(field.Bytes)})
+			}
+			return &proto.LegacyExprNode{Col: &proto.LegacyExprCol{
+				ColID: field.ColId, Type: field.Type, Bytes: uint16(field.Bytes), Name: field.Name,
+			}}, nil
+		}
+		if node.Literal != "" {
+			if node.Column != "" || node.Op != "" || node.Left != nil || node.Right != nil {
+				return nil, fmt.Errorf("td: malformed scalar literal node: %w", Err2xOutsideSubset)
+			}
+			value := &proto.LegacyExprVal{}
+			if integer, err := strconv.ParseInt(node.Literal, 10, 64); err == nil {
+				value.NType, value.I64 = uint32(proto.LegacyTypeBigInt), integer
+			} else if number, err := strconv.ParseFloat(node.Literal, 64); err == nil {
+				value.NType, value.I64 = uint32(proto.LegacyTypeDouble), int64(math.Float64bits(number))
+			} else {
+				return nil, fmt.Errorf("td: scalar arithmetic literal %q: %w", node.Literal, Err2xOutsideSubset)
+			}
+			return &proto.LegacyExprNode{Val: value}, nil
+		}
+		if node.Column != "" || node.Literal != "" {
+			return nil, fmt.Errorf("td: malformed scalar operator node: %w", Err2xOutsideSubset)
+		}
+		var op uint8
+		switch node.Op {
+		case "+":
+			op = proto.LegacyArithmeticAdd
+		case "-":
+			op = proto.LegacyArithmeticSub
+		case "*":
+			op = proto.LegacyArithmeticMul
+		case "/":
+			op = proto.LegacyArithmeticDiv
+		default:
+			return nil, fmt.Errorf("td: scalar arithmetic operator %q: %w", node.Op, Err2xOutsideSubset)
+		}
+		left, err := build(node.Left)
+		if err != nil {
+			return nil, err
+		}
+		right, err := build(node.Right)
+		if err != nil {
+			return nil, err
+		}
+		return &proto.LegacyExprNode{Op: op, Left: left, Right: right,
+			ResultType: uint16(proto.LegacyTypeDouble), ResultBytes: 8, HasResult: true}, nil
+	}
+	tree, err := build(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(readCols) > 2 {
+		sort.SliceStable(readCols[1:], func(i, j int) bool { return readCols[1+i].ColID < readCols[1+j].ColID })
+	}
+	encoded, err := proto.EncodeLegacyExprTree(tree)
+	if err != nil {
+		return nil, nil, err
+	}
+	return encoded, readCols, nil
+}
+
+func legacyGroupByColumn(cols []proto.LegacyGroupCol) bool {
+	for _, col := range cols {
+		if col.Flag == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // legacyTypeOf maps a 2.x TAOS_FIELD type id onto types.Type; the two agree
 // on 1..10 (BOOL..NCHAR), and anything else reads as NULL.
 func legacyTypeOf(t uint8) types.Type {
@@ -2575,13 +3572,21 @@ type legacy2xSub struct {
 // block, fetching the next one when it runs out and advancing to the next
 // vgroup leg when the current one completes. The vnode frees completed
 // handles, and Close requests release for handles that are still active.
+type legacy2xFetcher interface {
+	QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error)
+	FetchLegacy(context.Context, int32, uint64, bool) (proto.LegacyRetrieveRsp, error)
+}
+
 type Rows2x struct {
-	conn      *proto.LegacyConn
+	conn      legacy2xFetcher
 	subs      []legacy2xSub
 	sub       int
 	cols      []proto.LegacyQueryCol
 	fields    []Field
 	precision types.Precision
+	// hiddenPrefix is the number of leading wire-only columns to omit from
+	// rows whose SQL projection does not expose the GROUP BY key.
+	hiddenPrefix int
 
 	// merge switches iteration to the ordered super-table multi-way merge.
 	merge *legacy2xMerge
@@ -2645,6 +3650,14 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 		rows, _, err := proto.DecodeLegacyProjectionRows(rsp, r.cols)
 		if err != nil {
 			return r.fail(err)
+		}
+		if r.hiddenPrefix > 0 {
+			for i, row := range rows {
+				if len(row) < r.hiddenPrefix {
+					return r.fail(fmt.Errorf("td: grouped row has %d columns, cannot omit %d hidden keys: %w", len(row), r.hiddenPrefix, Err2xWireFormat))
+				}
+				rows[i] = row[r.hiddenPrefix:]
+			}
 		}
 		r.buf, r.row = rows, -1
 	}
@@ -2748,6 +3761,9 @@ func (r *Rows2x) nextMerged(ctx context.Context) bool {
 	if r.done {
 		return false
 	}
+	if err := ctx.Err(); err != nil {
+		return r.fail(err)
+	}
 	if m.limit >= 0 && m.emitted >= m.limit {
 		r.done = true
 		r.buf = nil
@@ -2755,6 +3771,9 @@ func (r *Rows2x) nextMerged(ctx context.Context) bool {
 		return false
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return r.fail(err)
+		}
 		for i := range m.legs {
 			l := &m.legs[i]
 			for !l.done && len(l.queue) == 0 {
@@ -2772,18 +3791,23 @@ func (r *Rows2x) nextMerged(ctx context.Context) bool {
 			}
 		}
 		best := -1
+		var bestTS int64
 		for i := range m.legs {
 			if len(m.legs[i].queue) == 0 {
 				continue
 			}
+			row := m.legs[i].queue[0]
+			ts, err := legacy2xMergeTs(row, m.tsIdx)
+			if err != nil {
+				return r.fail(err)
+			}
 			if best < 0 {
-				best = i
+				best, bestTS = i, ts
 				continue
 			}
-			a, b := m.legs[best].queue[0], m.legs[i].queue[0]
-			ta, tb := mergeTs(a[m.tsIdx]), mergeTs(b[m.tsIdx])
-			if (m.desc && tb > ta) || (!m.desc && tb < ta) {
+			if (m.desc && ts > bestTS) || (!m.desc && ts < bestTS) {
 				best = i
+				bestTS = ts
 			}
 		}
 		if best < 0 {
@@ -2802,11 +3826,15 @@ func (r *Rows2x) nextMerged(ctx context.Context) bool {
 	}
 }
 
-func mergeTs(v any) int64 {
-	if ts, ok := v.(int64); ok {
-		return ts
+func legacy2xMergeTs(row proto.LegacyTableRow, index int) (int64, error) {
+	if index < 0 || index >= len(row) {
+		return 0, fmt.Errorf("td: ordered fan-out row has %d columns, timestamp index %d: %w", len(row), index, Err2xWireFormat)
 	}
-	return 0
+	ts, ok := row[index].(int64)
+	if !ok {
+		return 0, fmt.Errorf("td: ordered fan-out row has non-timestamp sort key %T: %w", row[index], Err2xWireFormat)
+	}
+	return ts, nil
 }
 
 // Values returns the current row: values follow Fields order, with NULL
@@ -2840,37 +3868,65 @@ func (r *Rows2x) fail(err error) bool {
 }
 
 // Close ends iteration and releases any vnode handles that did not complete.
-// Close is safe to call twice.
+// It also discards prefetched fan-out rows. Close is safe to call twice; a
+// release failure is returned and remains available through Err.
 func (r *Rows2x) Close() error {
 	if r.closed {
 		return nil
 	}
 	r.closed = true
 	r.buf = nil
+	// Drop buffered fan-out rows immediately; a caller may close after
+	// reading only a prefix of a large result and should not retain every
+	// already-fetched row until the Rows2x object is garbage-collected.
+	if r.merge != nil {
+		for i := range r.merge.legs {
+			r.merge.legs[i].queue = nil
+		}
+	}
 	r.done = true
-	return r.releaseActive()
+	// releaseActive must run before merge/seq are cleared: those structures
+	// contain the handles for fan-out and sequential queries.
+	if err := r.releaseActive(); err != nil {
+		r.err = err
+		return err
+	}
+	r.merge = nil
+	r.seq = nil
+	return nil
 }
 
 func (r *Rows2x) releaseActive() error {
 	var active []legacy2xSub
-	for _, s := range r.subs {
-		if !s.done && s.qhandle != 0 {
-			active = append(active, s)
+	seen := make(map[[2]uint64]struct{})
+	add := func(s legacy2xSub) {
+		if s.done || s.qhandle == 0 {
+			return
 		}
+		key := [2]uint64{uint64(uint32(s.vgroup)), s.qhandle}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		active = append(active, s)
+	}
+	for _, s := range r.subs {
+		add(s)
 	}
 	if r.seq != nil && !r.seq.legDone && r.seq.qhandle != 0 {
-		active = append(active, legacy2xSub{vgroup: r.seq.vgroup, qhandle: r.seq.qhandle})
+		add(legacy2xSub{vgroup: r.seq.vgroup, qhandle: r.seq.qhandle})
 	}
 	if r.merge != nil {
 		for _, leg := range r.merge.legs {
-			if !leg.done && leg.qhandle != 0 {
-				active = append(active, legacy2xSub{vgroup: leg.vgroup, qhandle: leg.qhandle})
-			}
+			add(legacy2xSub{vgroup: leg.vgroup, qhandle: leg.qhandle, done: leg.done})
 		}
 	}
 	r.subs, r.seq, r.merge = nil, nil, nil
 	if len(active) == 0 {
 		return nil
+	}
+	if r.conn == nil {
+		return fmt.Errorf("td: release query handles: %w", ErrClosed)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

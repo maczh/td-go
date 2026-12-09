@@ -54,6 +54,8 @@ var (
 	ErrNoTags = errors.New("proto: child table create is missing its tag values")
 	// ErrBadCreateTb reports a create request missing a field the server needs to place the table.
 	ErrBadCreateTb = errors.New("proto: child table create is incomplete")
+	// ErrBadNormalTable reports a locally invalid normal-table definition.
+	ErrBadNormalTable = errors.New("proto: normal table create is invalid")
 	// ErrBadCreateRsp reports a create-table response that cannot be read.
 	ErrBadCreateRsp = errors.New("proto: create table response is malformed")
 )
@@ -69,18 +71,18 @@ type CreateNormalTableReq struct {
 
 // Encode returns one-item TDMT_VND_CREATE_TABLE batch for a normal table.
 func (r CreateNormalTableReq) Encode() ([]byte, error) {
-	if r.Name == "" || len(r.Name) > 270 || strings.ContainsRune(r.Name, 0) || len(r.Columns) < 2 || len(r.Columns) > 4096 || r.Columns[0].Type != types.Timestamp {
-		return nil, fmt.Errorf("proto: invalid normal table definition")
+	if r.Name == "" || len(r.Name) > 270 || strings.ContainsRune(r.Name, 0) || r.TTL < 0 || len(r.Columns) < 2 || len(r.Columns) > 4096 || r.Columns[0].Type != types.Timestamp {
+		return nil, fmt.Errorf("%w: invalid definition", ErrBadNormalTable)
 	}
 	seen := make(map[string]bool, len(r.Columns))
 	cols := make([]Schema, len(r.Columns))
 	for i, f := range r.Columns {
 		key := strings.ToLower(f.Name)
 		if key == "" || len(f.Name) > 64 || strings.ContainsRune(f.Name, 0) || seen[key] || !f.Type.Valid() || f.Type == types.Null || f.Bytes <= 0 {
-			return nil, fmt.Errorf("proto: invalid field %q", f.Name)
+			return nil, fmt.Errorf("%w: invalid field %q", ErrBadNormalTable, f.Name)
 		}
 		if w := f.Type.Size(); w > 0 && int32(w) != f.Bytes {
-			return nil, fmt.Errorf("proto: invalid width for %s", f.Name)
+			return nil, fmt.Errorf("%w: invalid width for %s", ErrBadNormalTable, f.Name)
 		}
 		seen[key] = true
 		// TDengine reserves column id zero; user columns start at one.

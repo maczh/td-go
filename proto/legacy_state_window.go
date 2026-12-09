@@ -10,6 +10,12 @@ import (
 // the state-window operator (missing timestamp/state value or wrong types).
 var ErrBadLegacyStateWindowRow = errors.New("proto: bad legacy state-window row")
 
+// ErrLegacyStateWindowTooManyRows reports a state window that cannot fit the
+// 2.6 wire operator's signed 32-bit row counter.
+var ErrLegacyStateWindowTooManyRows = errors.New("proto: legacy state-window row count overflow")
+
+const legacyStateWindowMaxRows = int32(^uint32(0) >> 1)
+
 // LegacyStateWindowState mirrors the long-lived fields of TDengine 2.6's
 // SStateWindowOperatorInfo. It is deliberately transport-independent: the
 // query layer can carry it across FETCH blocks without exposing C layout or
@@ -81,7 +87,28 @@ func (it *LegacyStateWindowIterator) PushRow(row LegacyTableRow, tsIndex, stateI
 	if !ok {
 		return ErrBadLegacyStateWindowRow
 	}
+	if it.State.Rows < 0 || it.State.Rows == legacyStateWindowMaxRows {
+		return ErrLegacyStateWindowTooManyRows
+	}
 	it.Push(ts, value)
+	return nil
+}
+
+// PushRows consumes one decoded FETCH block. The state is intentionally kept
+// open across blocks; callers should pass endBlock=true after the block so
+// NeedsRepeatScan accurately reflects the C operator's continuation state.
+func (it *LegacyStateWindowIterator) PushRows(rows []LegacyTableRow, tsIndex, stateIndex int, endBlock bool) error {
+	if it == nil {
+		return ErrBadLegacyStateWindowRow
+	}
+	for _, row := range rows {
+		if err := it.PushRow(row, tsIndex, stateIndex); err != nil {
+			return err
+		}
+	}
+	if endBlock {
+		it.EndBlock()
+	}
 	return nil
 }
 
@@ -179,6 +206,18 @@ func (it *LegacyStateWindowIterator) Pending() int {
 		return 0
 	}
 	return len(it.Queue)
+}
+
+// Current returns a copy of the in-progress operator state. Previous is
+// cloned so callers cannot mutate the comparison value while a FETCH loop is
+// still active.
+func (it *LegacyStateWindowIterator) Current() LegacyStateWindowState {
+	if it == nil {
+		return LegacyStateWindowState{}
+	}
+	s := it.State
+	s.Previous = append([]byte(nil), it.State.Previous...)
+	return s
 }
 
 // Reset releases the previous state value while retaining the object for the

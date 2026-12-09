@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"bytes"
 	"encoding/hex"
 	"math"
 	"os"
@@ -57,6 +58,27 @@ func TestEncodeLegacyExprTree(t *testing.T) {
 		if string(got) != string(want) {
 			t.Errorf("%s:\n got %x\nwant %x", tc.name, got, want)
 		}
+	}
+}
+
+func TestEncodeLegacyArithmeticExprTree(t *testing.T) {
+	n := &LegacyExprNode{
+		Op:         LegacyArithmeticAdd,
+		Left:       &LegacyExprNode{Col: &LegacyExprCol{ColID: 2, Type: LegacyTypeInt, Bytes: 4, Name: "voltage"}},
+		Right:      &LegacyExprNode{Val: &LegacyExprVal{NType: uint32(LegacyTypeBigInt), I64: 1}},
+		ResultType: uint16(LegacyTypeDouble), ResultBytes: 8, HasResult: true,
+	}
+	got, err := EncodeLegacyExprTree(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := []byte{legacyExprNodeCol, 2, 0, 4, 0, LegacyTypeInt, 7, 0, 'v', 'o', 'l', 't', 'a', 'g', 'e', 0, LegacyTypeInt, 0, 4, 0}
+	val := []byte{legacyExprNodeValue, LegacyTypeBigInt, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, LegacyTypeBigInt, 0, 8, 0}
+	want := append([]byte{legacyExprNodeExpr, LegacyArithmeticAdd, 0}, col...)
+	want = append(want, val...)
+	want = append(want, LegacyTypeDouble, 0, 8, 0)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("arithmetic tree = %x, want %x", got, want)
 	}
 }
 

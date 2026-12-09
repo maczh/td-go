@@ -75,6 +75,106 @@ func main() {
 			}
 		}
 		return
+	case "stable-fill":
+		for _, tc := range []struct {
+			sql  string
+			rows int
+		}{
+			{stableFillNullSQL, 5},
+			{stableFillNullSQL + " limit 2 offset 1", 2},
+			{stableFillValueSQL, 5},
+			{stableFillPrevSQL, 5},
+			{stableFillNextSQL, 6},
+		} {
+			if err := run(ctx, c, tc.sql, tc.rows); err != nil {
+				fmt.Fprintln(os.Stderr, "agg failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "stable-hll":
+		if err := run(ctx, c, "select hyperloglog(current) from meters", 1); err != nil {
+			fmt.Fprintln(os.Stderr, "agg failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "stable-rate":
+		if err := run(ctx, c, stableRateSQL, 1); err != nil {
+			fmt.Fprintln(os.Stderr, "agg failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "stable-empty":
+		if err := run(ctx, c, stableEmptySQL, 0); err != nil {
+			fmt.Fprintln(os.Stderr, "agg failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "stable-group-by":
+		if err := run(ctx, c, stableGroupBySQL, 6); err != nil {
+			fmt.Fprintln(os.Stderr, "agg failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "stable-group-order":
+		if err := run(ctx, c, stableGroupOrderSQL, 6); err != nil {
+			fmt.Fprintln(os.Stderr, "agg failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "group-normal":
+		for _, tc := range []struct {
+			sql  string
+			rows int
+		}{
+			{"select voltage, count(*) from f1 group by voltage", 2},
+			{"select voltage, count(*) from f1 group by voltage order by voltage desc", 2},
+			{"select count(*) from f1 group by voltage", 2},
+		} {
+			if err := run(ctx, c, tc.sql, tc.rows); err != nil {
+				fmt.Fprintln(os.Stderr, "agg failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "scalar-arithmetic":
+		for _, sql := range []string{"select voltage+1 from f1", "select voltage-1 as adjusted from f1", "select voltage + -1 from f1", "select voltage*2 from f1", "select voltage/2.0 from f1", "select voltage+voltage from f1", "select current+1 from f1", "select voltage+current from f1", "select (voltage + 2.5) * current as ratio from f1", "select voltage+1 from f1 where voltage > 221", "select voltage+1 from f1 order by ts desc limit 1", "select voltage+1 from f1 order by ts asc limit 1 offset 1", "select voltage+1 from f1 limit 0"} {
+			want := 2
+			if strings.Contains(sql, " limit 0") {
+				want = 0
+			} else if strings.Contains(sql, " where ") || strings.Contains(sql, " limit 1") {
+				want = 1
+			}
+			if err := run(ctx, c, sql, want); err != nil {
+				fmt.Fprintln(os.Stderr, "scalar arithmetic failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "where-or":
+		if err := run(ctx, c, "select voltage from f1 where voltage < 222 or voltage > 230 and voltage > 230", 2); err != nil {
+			fmt.Fprintln(os.Stderr, "WHERE OR failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "where-in":
+		if err := run(ctx, c, "select voltage from f1 where voltage in (221,231)", 2); err != nil {
+			fmt.Fprintln(os.Stderr, "WHERE IN failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "stable-like":
+		if err := run(ctx, c, "select voltage from meters where location like 'city1'", 2); err != nil {
+			fmt.Fprintln(os.Stderr, "stable LIKE failed:", err)
+			os.Exit(1)
+		}
+		return
+	case "where-between":
+		if err := run(ctx, c, "select voltage from f1 where voltage between 220 and 230", 1); err != nil {
+			fmt.Fprintln(os.Stderr, "WHERE BETWEEN failed:", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	for _, tc := range []struct {
@@ -161,7 +261,9 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	// Forms the 2.6 C client rejects client-side must fail the same way.
+	// Forms outside the current Go subset must fail explicitly rather than
+	// returning a partial result. Some are also rejected by the 2.6 C client;
+	// others are accepted by C but still need their stable partial merge ported.
 	for _, sql := range []string{
 		"select cur, count(*) from d1",               // mixed selectivity + plain column
 		"select count(*) from ms where note='x'",     // agg + tagCond two-stage merge
@@ -182,12 +284,11 @@ func main() {
 		"select stddev(note) from d10",                             // stddev numeric-only
 		"select percentile(cur,50) from m6",                        // 2.6 bars percentile on super table queries
 		"select apercentile(cur,50) from m6",                       // same for apercentile
-		"select hyperloglog(cur) from m6",                          // stable hll takes the 0x16 multi-round BINARY-partial plan
-		"select mode(vol) from m6",                                 // stable mode takes the 0x16 multi-round BINARY-partial plan
+		"select mode(vol) from m6",                                 // stable result semantics differ from the captured 2.6 C baseline
 		"select mode(ts) from off10",                               // 2.6 bars mode over the primary timestamp
 		"select leastsquares(cur,0,1) from m6",                     // 2.6 bars leastsquares on super table queries
-		"select rate(cur) from m6",                                 // stable rate takes the 0x16 multi-round BINARY-partial plan
-		"select irate(cur) from m6",                                // same for irate
+		"select rate(cur) from m6",                                 // Go stable rate partial merge is not implemented (C CLI accepts it)
+		"select irate(cur) from m6",                                // the 2.6 C CLI rejects irate on super tables; Go support is unimplemented
 		"select derivative(cur,1000000000,1) from m6",              // 2.6 bars derivative on a super table directly
 		"select rate(note) from d10",                               // rate/irate/derivative are numeric-only
 		"select derivative(cur,1000000,1) from off10",              // under one second of ticks (tscSQLParser msg10)
@@ -224,6 +325,14 @@ const stddevMixedSQL = "select stddev(current), count(*), stddev(voltage), stdde
 const stddevExtremaSQL = "select min(current), stddev(current), max(current), spread(voltage) from meters"
 const stddevAliasSQL = "select min(current), stddev(current) as sigma, max(current), spread(voltage) as width from meters"
 const stddevWindowSQL = "select stddev(v), count(*) from samples interval(1s)"
+const stableGroupBySQL = "select group_id, count(*) from meters group by group_id"
+const stableGroupOrderSQL = "select group_id, count(*) from meters group by group_id order by group_id desc"
+const stableRateSQL = "select rate(current) from meters"
+const stableEmptySQL = "select count(*) from meters where current > 1000000000"
+const stableFillNullSQL = "select count(*) from meters where ts >= '2026-12-06 23:33:20.000' and ts < '2026-12-06 23:33:21.000' interval(200a) fill(null)"
+const stableFillValueSQL = "select sum(current) from meters where ts >= '2026-12-06 23:33:20.000' and ts < '2026-12-06 23:33:21.000' interval(200a) fill(value,7)"
+const stableFillPrevSQL = "select count(*) from meters where ts >= '2026-12-06 23:33:20.000' and ts < '2026-12-06 23:33:21.000' interval(200a) fill(prev)"
+const stableFillNextSQL = "select count(*) from meters where ts >= '2026-12-06 23:33:19.800' and ts < '2026-12-06 23:33:21.000' interval(200a) fill(next)"
 const stateWindowSQL = "select count(*), sum(v), avg(v) from samples state_window(st)"
 const stateWindowEndsSQL = "select first(v) as head, last(v) as tail from state_child state_window(st) limit 1 offset 1"
 const stateWindowEmptySQL = "select first(v) as head, last(v) as tail from state_child state_window(st) limit 0"
@@ -252,6 +361,210 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 	}
 	fmt.Printf("%q -> %v %v, %d fetches\n", sql, names, got, rows.Fetches())
 	switch sql {
+	case stableGroupBySQL:
+		for i, row := range got {
+			if len(row) != 3 {
+				return fmt.Errorf("stable GROUP BY row %d has %d columns, want 3 (including the 2.6 tag-results field)", i, len(row))
+			}
+			if err := wantCellInt(got, i, 0, int64(i+1)); err != nil {
+				return fmt.Errorf("stable GROUP BY key: %w", err)
+			}
+			if err := wantCellInt(got, i, 1, 2); err != nil {
+				return fmt.Errorf("stable GROUP BY count: %w", err)
+			}
+			if err := wantCellInt(got, i, 2, int64(i+1)); err != nil {
+				return fmt.Errorf("stable GROUP BY tag result: %w", err)
+			}
+		}
+	case stableGroupOrderSQL:
+		for i, groupID := range []int64{6, 5, 4, 3, 2, 1} {
+			if len(got[i]) != 3 {
+				return fmt.Errorf("stable GROUP BY row %d has %d columns, want 3 (including the 2.6 tag-results field)", i, len(got[i]))
+			}
+			if err := wantCellInt(got, i, 0, groupID); err != nil {
+				return fmt.Errorf("stable GROUP BY key order: %w", err)
+			}
+			if err := wantCellInt(got, i, 1, 2); err != nil {
+				return fmt.Errorf("stable GROUP BY count: %w", err)
+			}
+			if err := wantCellInt(got, i, 2, groupID); err != nil {
+				return fmt.Errorf("stable GROUP BY tag result: %w", err)
+			}
+		}
+	case "select voltage, count(*) from f1 group by voltage":
+		for i, voltage := range []int64{221, 231} {
+			if err := wantCellInt(got, i, 0, voltage); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, i, 1, 1); err != nil {
+				return err
+			}
+		}
+	case "select voltage, count(*) from f1 group by voltage order by voltage desc":
+		for i, voltage := range []int64{231, 221} {
+			if err := wantCellInt(got, i, 0, voltage); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, i, 1, 1); err != nil {
+				return err
+			}
+		}
+	case "select count(*) from f1 group by voltage":
+		for i := range got {
+			if err := wantCellInt(got, i, 0, 1); err != nil {
+				return err
+			}
+		}
+	case "select voltage+1 from f1":
+		for i, value := range []float64{222, 232} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select voltage+1 from f1 where voltage > 221":
+		if len(names) != 1 || names[0] != "voltage+1" {
+			return fmt.Errorf("scalar filtered fields = %v, want [voltage+1]", names)
+		}
+		if err := wantCellFloat(got, 0, 0, 232, 1e-12); err != nil {
+			return err
+		}
+	case "select voltage+1 from f1 order by ts desc limit 1", "select voltage+1 from f1 order by ts asc limit 1 offset 1":
+		if err := wantCellFloat(got, 0, 0, 232, 1e-12); err != nil {
+			return err
+		}
+	case "select voltage+1 from f1 limit 0":
+		if len(got) != 0 || rows.Fetches() != 0 {
+			return fmt.Errorf("LIMIT 0 returned rows=%v fetches=%d, want no rows and no FETCH", len(got), rows.Fetches())
+		}
+	case "select voltage+voltage from f1":
+		for i, value := range []float64{442, 462} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select current+1 from f1":
+		for i, value := range []float64{12, 22} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select voltage+current from f1":
+		for i, value := range []float64{232, 252} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select (voltage + 2.5) * current as ratio from f1":
+		if len(names) != 1 || names[0] != "ratio" {
+			return fmt.Errorf("nested scalar fields = %v, want [ratio]", names)
+		}
+		for i, value := range []float64{2458.5, 4903.5} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select voltage-1 as adjusted from f1":
+		if len(names) != 1 || names[0] != "adjusted" {
+			return fmt.Errorf("scalar alias fields = %v, want [adjusted]", names)
+		}
+		for i, value := range []float64{220, 230} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select voltage + -1 from f1":
+		for i, value := range []float64{220, 230} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select voltage*2 from f1":
+		for i, value := range []float64{442, 462} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select voltage/2.0 from f1":
+		for i, value := range []float64{110.5, 115.5} {
+			if err := wantCellFloat(got, i, 0, value, 1e-12); err != nil {
+				return err
+			}
+		}
+	case "select voltage from f1 where voltage < 222 or voltage > 230 and voltage > 230":
+		for i, value := range []int64{221, 231} {
+			if err := wantCellInt(got, i, 0, value); err != nil {
+				return err
+			}
+		}
+	case "select voltage from f1 where voltage in (221,231)":
+		for i, value := range []int64{221, 231} {
+			if err := wantCellInt(got, i, 0, value); err != nil {
+				return err
+			}
+		}
+	case "select voltage from meters where location like 'city1'":
+		for i, value := range []int64{221, 231} {
+			if err := wantCellInt(got, i, 0, value); err != nil {
+				return err
+			}
+		}
+	case "select voltage from f1 where voltage between 220 and 230":
+		return wantCellInt(got, 0, 0, 221)
+	case "select hyperloglog(current) from meters":
+		return wantUint(got, 0, 12)
+	case stableRateSQL:
+		return wantCellFloat(got, 0, 0, 1238.095238095, 1e-9)
+	case stableEmptySQL:
+		if len(got) != 0 {
+			return fmt.Errorf("empty stable aggregate returned %v rows, want none", len(got))
+		}
+	case "select mode(current) from meters":
+		if got[0][0] != nil {
+			return fmt.Errorf("stable MODE = %v, want NULL (2.6 C CLI baseline)", got[0][0])
+		}
+	case stableFillNullSQL:
+		if len(names) != 2 || len(got) != 5 || got[0][1] != int64(12) {
+			return fmt.Errorf("stable FILL NULL: fields=%v rows=%v", names, got)
+		}
+		for i := 1; i < len(got); i++ {
+			if got[i][1] != nil {
+				return fmt.Errorf("stable FILL NULL row %d = %v, want NULL", i, got[i][1])
+			}
+		}
+	case stableFillNullSQL + " limit 2 offset 1":
+		if len(got) != 2 || got[0][1] != nil || got[1][1] != nil {
+			return fmt.Errorf("stable FILL NULL LIMIT/OFFSET rows = %v", got)
+		}
+	case stableFillValueSQL:
+		if len(got) != 5 {
+			return fmt.Errorf("stable FILL VALUE rows = %v", got)
+		}
+		if err := wantCellFloat(got, 0, 1, 222, 1e-9); err != nil {
+			return fmt.Errorf("stable FILL VALUE first window: %w", err)
+		}
+		for i := 1; i < len(got); i++ {
+			if err := wantCellFloat(got, i, 1, 7, 1e-9); err != nil {
+				return fmt.Errorf("stable FILL VALUE row %d: %w", i, err)
+			}
+		}
+	case stableFillPrevSQL:
+		if len(got) != 5 || got[0][1] != int64(12) {
+			return fmt.Errorf("stable FILL PREV rows = %v", got)
+		}
+		for i := 1; i < len(got); i++ {
+			if got[i][1] != int64(12) {
+				return fmt.Errorf("stable FILL PREV row %d = %v, want 12", i, got[i][1])
+			}
+		}
+	case stableFillNextSQL:
+		if len(got) != 6 || got[0][1] != int64(12) || got[1][1] != int64(12) {
+			return fmt.Errorf("stable FILL NEXT leading rows = %v", got)
+		}
+		for i := 2; i < len(got); i++ {
+			if got[i][1] != nil {
+				return fmt.Errorf("stable FILL NEXT trailing row %d = %v, want NULL", i, got[i][1])
+			}
+		}
 	case stateWindowEndsSQL:
 		if len(names) != 2 || names[0] != "head" || names[1] != "tail" || len(got[0]) != 2 {
 			return fmt.Errorf("state window FIRST/LAST: fields = %v, row = %v", names, got[0])

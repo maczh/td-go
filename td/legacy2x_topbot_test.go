@@ -2,6 +2,7 @@ package td
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"testing"
 
@@ -84,6 +85,11 @@ func TestParseLegacyTopBotPartial(t *testing.T) {
 	binary.LittleEndian.PutUint32(bad, 2)
 	if _, err := parseLegacyTopBotPartial(bad, col); err == nil {
 		t.Fatal("truncated pair list accepted")
+	}
+	negative := make([]byte, 16+8*2)
+	binary.LittleEndian.PutUint32(negative, ^uint32(0))
+	if _, err := parseLegacyTopBotPartial(negative, col); !errors.Is(err, Err2xWireFormat) {
+		t.Fatalf("negative pair count error = %v, want Err2xWireFormat", err)
 	}
 }
 

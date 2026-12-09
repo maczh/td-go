@@ -22,16 +22,20 @@ const (
 // TSDB_RELATION_* operator ids written in an EXPR node's optr byte
 // (taosdef.h:162-177).
 const (
-	LegacyRelLess      uint8 = 1
-	LegacyRelGreater   uint8 = 2
-	LegacyRelEqual     uint8 = 3
-	LegacyRelLessEqual uint8 = 4
-	LegacyRelGreaterEq uint8 = 5
-	LegacyRelNotEqual  uint8 = 6
-	LegacyRelLike      uint8 = 7
-	LegacyRelationAnd  uint8 = 11
-	LegacyRelationOr   uint8 = 12
-	LegacyRelationNot  uint8 = 13
+	LegacyRelLess       uint8 = 1
+	LegacyRelGreater    uint8 = 2
+	LegacyRelEqual      uint8 = 3
+	LegacyRelLessEqual  uint8 = 4
+	LegacyRelGreaterEq  uint8 = 5
+	LegacyRelNotEqual   uint8 = 6
+	LegacyRelLike       uint8 = 7
+	LegacyRelationAnd   uint8 = 11
+	LegacyRelationOr    uint8 = 12
+	LegacyRelationNot   uint8 = 13
+	LegacyArithmeticAdd       = 30
+	LegacyArithmeticSub       = 31
+	LegacyArithmeticMul       = 32
+	LegacyArithmeticDiv       = 33
 )
 
 // LegacyExprCol is a COL leaf: the stored column the vnode fetches to
@@ -52,14 +56,17 @@ type LegacyExprVal struct {
 	Text  string
 }
 
-// LegacyExprNode is one node of the condition tree. Exactly one of Col, Val,
-// or the Left/Right pair is set. BoolResult marks the relational/logical
-// nodes the C client leaves with a zero resultType/resultBytes trailer.
+// LegacyExprNode is one node in a WHERE or scalar expression tree. Exactly
+// one of Col, Val, or the Left/Right pair is set. Condition nodes use the
+// zero resultType/resultBytes trailer; arithmetic nodes may set HasResult.
 type LegacyExprNode struct {
-	Op          uint8 // EXPR nodes: one of the LegacyRel* ids
+	Op          uint8 // EXPR nodes: a relation or arithmetic operator id
 	Col         *LegacyExprCol
 	Val         *LegacyExprVal
 	Left, Right *LegacyExprNode
+	ResultType  uint16 // arithmetic EXPR result type; omitted for condition nodes
+	ResultBytes uint16
+	HasResult   bool
 }
 
 // EncodeLegacyExprTree serializes one tExprNode tree in the exact byte order
@@ -115,8 +122,13 @@ func appendLegacyExprNode(b *[]byte, n *LegacyExprNode) error {
 		if err := appendLegacyExprNode(b, n.Right); err != nil {
 			return err
 		}
-		*b = le16(*b, 0)
-		*b = le16(*b, 0) // boolean nodes carry a zero resultType/resultBytes
+		if n.HasResult {
+			*b = le16(*b, n.ResultType)
+			*b = le16(*b, n.ResultBytes)
+		} else {
+			*b = le16(*b, 0)
+			*b = le16(*b, 0) // condition nodes carry a zero resultType/resultBytes
+		}
 	default:
 		return fmt.Errorf("proto: legacy expr node needs Col, Val, or both children")
 	}
