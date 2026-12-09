@@ -313,16 +313,15 @@ SESSION、FILL、STATE_WINDOW，以及选择律和行函数的统一计划校验
 filter、aggregate、window operator 构造器；验收覆盖普通表/子表全部脚本，不以 adapter 结果替代。
 
 P2 当前已具备单表列投影、时间边界、AND/OR/IN/BETWEEN/LIKE 条件、排序、LIMIT/OFFSET、聚合、INTERVAL/SESSION/FILL、
-普通表及超表聚合 GROUP BY 的分组键计划与 vgroup partial 归并代码；STATE_WINDOW 单表聚合 Rows 已通过实服验收。stable fan-out legs 已补齐 STABLE_SUBQUERY 和全量拉取语义，stable tag GROUP BY 报文已按 C CLI pcap 对齐并在 2.6 单 vgroup 实服通过；普通表隐藏分组键已在 Rows2x 解码边界剥离并通过单 vgroup 实服验证；普通表与稳定表 `GROUP BY key ORDER BY key [ASC|DESC]` 已在 2.6 单 vgroup 与 C CLI 对拍。普通表单投影数值四则运算已编码为 C 2.6 scalar expression tree；单运算符表达式已实服对拍，嵌套/多运算符表达式支持显式 `AS` 别名且已有解析、编码和 schema 顺序读取列的离线测试，等待 2.6 实服恢复后对拍。表达式排序只接受 ts。混合投影、stable 和窗口表达式仍拒绝。尚未完成跨 vgroup GROUP BY 验收、PARTITION 和复杂 SELECT 表达式；未支持形式返回结构化
-`ErrOutsideNativeSubset`；PARTITION BY、稳定表隐藏分组键和 malformed grouping syntax 仍由 parser/planner
-拒绝，未完成形态不会静默生成错误计划。
+普通表及超表聚合 GROUP BY 的分组键计划与 vgroup partial 归并代码；STATE_WINDOW 单表聚合 Rows 已通过实服验收。stable fan-out legs 已补齐 STABLE_SUBQUERY 和全量拉取语义，stable tag GROUP BY 报文已按 C CLI pcap 对齐并在 2.6 单 vgroup 实服通过；普通表/stable 隐藏分组键均由 `Rows2x` 在全局归并后剥离；普通表与稳定表 `GROUP BY key ORDER BY key [ASC|DESC]` 已通过 2.6 实服对拍。当前新建的 2010 子表 fixture 分布于 3 个 vgroup，普通表显式键、TAG 键、隐藏键以及 `ORDER BY` 结果均与 C CLI 对拍；跨 vgroup FILL NULL/VALUE 也逐行一致。普通表数值四则运算的单运算符、负数常量和嵌套表达式 `(voltage + 2.5) * current AS ratio` 已与 2.6 实服对拍，表达式排序只接受 `ts`。混合投影、stable 和窗口表达式仍拒绝。`PARTITION BY` 由 parser 结构化拒绝；对 2.6.0.12 C CLI 的复核显示该语法本身返回 syntax error（含 `PARTITION BY tbname` 与 `INTERVAL` 组合），因此不纳入该版本可执行子集。未支持形式返回结构化 `ErrOutsideNativeSubset`。
 
 对照 `tscSubquery.c` 后，GROUP/PARTITION 的剩余实现已明确为本地归并状态机：每个 vnode 结果先按
 group key 排序/落入临时缓冲，再由 loser-tree/disk merge 汇总，最后应用 group order、LIMIT/OFFSET
 和释放所有子查询句柄。普通表及超表 GROUP BY 的 descriptor 编码、`Rows2x` 逐 vgroup FETCH、typed
 key partial merge、全局 LIMIT/OFFSET 与句柄清理已有本地实现；stable tag GROUP BY 已按 C CLI pcap 对齐
-并在 2.6.0.12 单 vgroup fixture 返回 6 组正确结果。PARTITION、稳定表隐藏分组列和复杂窗口组合仍拒绝；
-普通表显式键及隐藏键查询也已在单 vgroup 实服验收，但 GROUP BY 跨 vgroup 仍未覆盖，P2 仍未完成。
+并在 2.6.0.12 单 vgroup fixture 返回 6 组正确结果。2010 个子表构成的 3-vgroup fixture 已覆盖普通列分组、
+stable TAG 分组、隐藏分组键与跨 vgroup FILL，CLI 与 Go 的值和列布局一致；PARTITION 因目标 C client 对该语法
+返回 syntax error 而保持拒绝。复杂窗口/混合投影组合仍拒绝。
 
 P2 执行清单：
 
@@ -330,7 +329,7 @@ P2 执行清单：
 2. `td/legacy2x.go`：将 `SelectStatement.GroupBy/PartitionBy` 解析结果绑定到表元数据和列索引。
 3. `td/legacy_group_merge.go`：实现按 group key 的稳定排序、loser-tree 合并和 partial 聚合状态。
 4. `td/legacy2x.go` 的 `Rows2x`：接入 group merge、LIMIT/OFFSET、取消和句柄释放。
-5. `scripts/td260agg`：增加跨 vgroup GROUP/PARTITION 实服夹具，与 taos CLI 逐列对拍。
+5. `scripts/td260agg`：增加跨 vgroup GROUP BY 实服夹具，与 taos CLI 逐列对拍；PARTITION 以目标 C client 的语法拒绝为边界。
 
 在第 1–4 项完成并通过字节级及实服验收前，P2 不得标记为完成。
 
@@ -367,22 +366,21 @@ P3 执行清单：
 
 | 能力 | 当前状态 | 验收边界 |
 |---|---|---|
-| TABLES_META/vgroup fan-out、排序 k-way merge、窗口起点归并、TOP/BOTTOM、STDDEV 两轮 | 已实现 | 单 vgroup/离线覆盖；缺少多 vgroup fixture，逐列结果与 fetch 次数尚待验收 |
-| Stable INTERVAL FILL NULL/VALUE/PREV/NEXT/NONE 与全局分页 | 已实现 | 2.6 实服单 vgroup 的 NULL/VALUE/PREV/NEXT 及 LIMIT/OFFSET 已通过；NONE 有离线覆盖，跨 vgroup 未验 |
-| Stable HYPERLOGLOG partial 合并 | 已实现 | 16,384 寄存器按位最大值合并；`tdgo_fan2` 单 vgroup native 结果 12，与 C CLI 一致；跨 vgroup 对拍未完成 |
-| Stable RATE partial 合并 | 已实现，单 vgroup 验收 | 解码 48B `SRateInfo`，按 2.6 `rate_func_copy` 覆盖 partial 并运行 finalizer；`tdgo_fan2` 结果与 C CLI 一致，跨 vgroup 对拍未完成 |
+| TABLES_META/vgroup fan-out、排序 k-way merge、窗口起点归并、TOP/BOTTOM、STDDEV 两轮 | 已实现，主要矩阵已验收 | 3-vgroup fixture 的 HLL/RATE/STDDEV、TOP/BOTTOM 和排序 LIMIT 与 C CLI 一致，均 2 FETCH；空腿、重定向及部分 FETCH 故障注入仍不足 |
+| Stable INTERVAL FILL NULL/VALUE/PREV/NEXT/NONE 与全局分页 | 已实现，窗口结果矩阵已验收 | 3-vgroup fixture 的 NULL/VALUE/PREV/NEXT/NONE 及 NULL 的 LIMIT 1 OFFSET 1 均与 C CLI 逐行一致，均 2 FETCH |
+| Stable HYPERLOGLOG partial 合并 | 已实现 | 16,384 寄存器按位最大值合并；单 vgroup 与 3-vgroup fixture 均和 C CLI 一致（跨 vgroup=1006） |
+| Stable RATE partial 合并 | 已实现 | 解码 48B `SRateInfo` 并运行 2.6 finalizer；单 vgroup 与 3-vgroup fixture 均和 C CLI 一致（跨 vgroup=1011） |
 | Stable MODE partial 合并 | 未实现，保持拒绝 | C CLI 在当前 fixture 返回 NULL，Go 的 partial 计数原型产生非 NULL；需对齐 client global merge/finalizer 行为后再开放 |
 | Stable IRATE | 按 2.6 行为拒绝 | C CLI 报 super table 不支持；保持拒绝并补协议用例 |
-| 空腿、部分 FETCH 错误清理、重定向/旧 qhandle | 部分实现 | Close/fail 会释放活动句柄并去重；协议级故障注入覆盖不足 |
+| 空腿、部分 FETCH 错误清理、重定向/旧 qhandle | 部分实现 | 新增空 leg、部分 FETCH 失败、已完成句柄不重复释放和 stale qhandle 释放协议测试；vgroup 拓扑重定向/刷新仍缺少可复现服务端故障注入 |
 
 1. 已核对 2.6 `tscMultiRoundQuery` 仅为 STDDEV_DST 开启第二轮；C CLI 实服确认 stable MODE/
-   HYPERLOGLOG/RATE 可用而 IRATE 被拒。HYPERLOGLOG 与 RATE 的 partial 合并已实现并在单 vgroup 通过；
+   HYPERLOGLOG/RATE 可用而 IRATE 被拒。HYPERLOGLOG 与 RATE 的 partial 合并已实现并在单/多 vgroup 通过；
    MODE 仍保持拒绝，直到其 NULL 结果与 C client 的 global merge/finalizer 行为可解释；IRATE 保持与
    C client 一致的拒绝行为。
-2. 已补 MIN/MAX、SPREAD 的 NULL/空结果与畸形 partial 边界，以及缺少底层连接时 Close 返回 ErrClosed；
-   仍需空 vgroup、部分 FETCH、重定向/旧 qhandle 及错误时清理剩余 legs 的协议级测试。
+2. 已补 MIN/MAX、SPREAD 的 NULL/空结果与畸形 partial 边界，以及缺少底层连接时 Close 返回 ErrClosed；新增空 vgroup leg、部分 FETCH 失败后清理剩余 legs、跳过已完成句柄与 stale qhandle 释放测试。vgroup 拓扑重定向/刷新仍待故障注入和原生服务端对拍。
 3. stable INTERVAL FILL 已按 global merge 顺序实现（先全局聚合，再填窗），离线覆盖 NULL/VALUE/PREV/NEXT/NONE；仍需补 C client 报文金样及 stable 多 vgroup native 逐列实服对拍。
-4. 恢复或重建至少 2-vgroup fixture，逐列对拍排序、窗口、TOP/BOTTOM、STDDEV 及 LIMIT/OFFSET，记录 fetch 次数。
+4. 3-vgroup fixture 已覆盖 HYPERLOGLOG/RATE/STDDEV、TOP/BOTTOM、排序 LIMIT 与 FILL NULL/VALUE/PREV/NEXT/NONE 及窗口 LIMIT/OFFSET；继续补全空腿、部分 FETCH 和重定向故障路径。
 5. 更新 P3 能力矩阵；以上协议、错误边界和 live 验收全部通过后才标记 P3 完成。
 
 ### P4：INSERT/预处理高级路径（`tscParseInsert.c`、`tscPrepare.c`、`tscBatchWrite.c`）

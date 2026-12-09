@@ -788,10 +788,11 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 				return nil, fmt.Errorf("td: GROUP BY ORDER BY must name a group key: %w", Err2xOutsideSubset)
 			}
 		}
-		groupHidden := len(stmt.Columns) == 0 && !stmt.AllColumns && !stable
+		groupHidden := len(stmt.Columns) == 0 && !stmt.AllColumns
 		// The 2.6 server adds an invisible group projection when the SQL omits
-		// the key. Normal-table rows can decode and merge that key internally;
-		// stable tag groups remain fail-closed pending a C packet golden.
+		// the key. Keep it in the fetch/merge rows and strip it after global
+		// ordering and pagination; stable TAG groups also retain the protocol's
+		// duplicate tag-results tail.
 		if len(stmt.Columns) != len(stmt.GroupBy) && !groupHidden {
 			return nil, fmt.Errorf("td: GROUP BY requires explicit key projection in the native 2.x subset: %w", Err2xOutsideSubset)
 		}
@@ -867,7 +868,7 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 	if !stable && stmt.OffsetSet && !stmt.LimitSet {
 		return nil, fmt.Errorf("td: 2.6 grammar requires OFFSET together with LIMIT: %w", Err2xOutsideSubset)
 	}
-	groupHidden := len(stmt.GroupBy) > 0 && len(stmt.Columns) == 0 && !stmt.AllColumns && !stable
+	groupHidden := len(stmt.GroupBy) > 0 && len(stmt.Columns) == 0 && !stmt.AllColumns
 	groupProjection := len(stmt.GroupBy) > 0 && !stmt.AllColumns &&
 		(groupHidden || len(stmt.Columns) == len(stmt.GroupBy))
 	if len(stmt.Aggs) > 0 && (len(stmt.Columns) > 0 || stmt.AllColumns) && !tbnameAgg && !groupProjection {
@@ -1025,16 +1026,16 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 						fn = proto.LegacyFuncTag
 					}
 					keys = append(keys, proto.LegacyQueryCol{ColID: col.ColId, Type: int16(col.Type), Bytes: int32(col.Bytes), Tag: tag, TagIndex: int16(index), GroupKey: true, Fn: fn})
-					if !groupHidden {
-						keyFields = append(keyFields, Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)})
-					}
+					keyFields = append(keyFields, Field{Name: col.Name, Type: legacyTypeOf(col.Type), Bytes: int64(col.Bytes)})
 				}
 			}
 			if len(keys) != len(stmt.GroupBy) {
 				return nil, fmt.Errorf("td: GROUP BY projection metadata mismatch: %w", Err2xOutsideSubset)
 			}
 			cols = append(keys, cols...)
-			fields = append(keyFields, fields...)
+			if !groupHidden {
+				fields = append(keyFields, fields...)
+			}
 			if stable {
 				// 2.6 stable GROUP BY carries the grouped tag values once as
 				// selected expressions and again in its tag-results tail.

@@ -24,12 +24,15 @@
 
 ### P2 进度（未完成）
 
+- 2026-12-10：新增可复建的 2010 子表 fixture，确认覆盖 3 个 vgroup。普通列 GROUP BY、stable TAG GROUP BY、隐藏分组键与跨 vgroup FILL NULL/VALUE 均与 2.6 C CLI 逐行一致；stable HYPERLOGLOG/RATE 分别为 1006/1011，跨 vgroup 结果也一致。普通/stable 单 vgroup GROUP BY 与排序、嵌套和负数常量算术表达式回归通过。stable MODE 的 C CLI 返回 NULL，Go 保持结构化拒绝，不计为支持。PARTITION BY 经核实 C CLI 自身返回 syntax error，Go 保持结构化拒绝。
+- 同 fixture 继续验收 P3 stable fan-out：HYPERLOGLOG/RATE/STDDEV、TOP/BOTTOM 以及带 `ts` 投影的全局排序 LIMIT 均与 C CLI 逐列一致，FETCH 次数均为 2。INTERVAL 1s 的 FILL NULL/VALUE/PREV/NEXT/NONE 和 NULL 的全局 LIMIT 1 OFFSET 1 也逐行一致（1005/1005/NULL、504510/504510/7、PREV 末窗 1005、NEXT 末窗 NULL），均为 2 FETCH。查询夹具在 `scripts/td260agg` 的 `stable-agg-vgroup` 与 `stable-fill-vgroup` 模式。
+
 - 2026-12-09：单普通表数值投影新增 `+ - * /` scalar expression tree，右侧可为数值常量或数值列
   （`TSDB_FUNC_SCALAR_EXPR` + BINARY expr-tree 参数）。单运算符表达式已在 2.6.0.12 `tdgo_fan2.f1`
   实测；嵌套/多运算符表达式支持显式 `AS` 别名，解析优先级、括号、表达式树以及 schema 顺序读取列
   已有离线测试，并已加入 `scalar-arithmetic` 实服夹具用例 `(voltage + 2.5) * current as ratio`
   （期望值 2458.5、4903.5）与负数常量 `voltage + -1`；待 2.6 实服恢复后对拍。混合投影、stable
-  和窗口组合明确拒绝；ORDER BY 只接受 ts。
+  和窗口组合明确拒绝；ORDER BY 只接受 ts。2026-12-10 容器恢复后完成嵌套表达式与负数常量的 2.6 实服对拍，结果为 `[2458.5,4903.5]` 与 `[220,230]`。
 - 2026-12-09：WHERE 条件新增 `OR`，以扁平条件链记录连接符并按 AND 优先于 OR 构建 2.6 expr tree；
   时间范围与 OR 混用、stored-column 与 tag 条件跨域 OR 明确拒绝。优先级树 golden、解析边界和
   planner 单测通过；`tdgo_fan2.f1` 的 `voltage < 222 OR voltage > 230 AND voltage > 230`
@@ -79,30 +82,27 @@
   `CGO_ENABLED=0 go test ./td -run 'TestLegacy2xFill'` 与 `git diff --check` 通过。未提权的全量测试
   因监听 `127.0.0.1:0` 受限而失败，随后获准在沙箱外重跑，`CGO_ENABLED=0 go test ./...` 全绿。
   此前 Docker 只读检查曾显示 2.6 容器在线，但无现成跨 vgroup fixture；该实现仍待 C client 金样和至少双
-  vgroup native 实服验收。
+  vgroup native 实服验收；该缺口已于 2026-12-10 在 3-vgroup fixture 上补齐，涵盖 NULL/VALUE/PREV/NEXT/NONE 与分页。
 - 2.6.0.12 实服 `tdgo_fan2` 上，STDDEV mixed 的三条查询返回值与 C CLI 基线一致。
   该库 `vgroups=1`，不能作为 P3 跨 vgroup 验收。
 - C CLI 已确认 stable INTERVAL `FILL(NULL)` 合法；1 秒范围、200ms 窗口返回首窗 count=12、
   其余四窗 NULL。`TZ=UTC TD260AGG_CASE=stable-fill` 在 2.6 单 vgroup fixture 上通过
-  NULL/VALUE/PREV/NEXT 及 LIMIT/OFFSET，与 C CLI 对拍；FILL(NONE) 有离线覆盖。C 源码显示 Fill
-  属于 global merge plan；跨 vgroup FILL 仍待验收。
-- 已有跨 vgroup 夹具 `tdgo_fan6` 无法连接；此前尝试通过 CLI 建立临时 `VGROUPS 3` 数据库时，
-  2.6 server 返回 syntax error，不能据此生成 fixture。后续 2.6 native 探测期间 `td-go-td260`
-  退出码为 134，当前没有可用的 2.6 实服；未获授权前不启动或重建容器。
+  NULL/VALUE/PREV/NEXT 及 LIMIT/OFFSET，与 C CLI 对拍；FILL(NONE) 当时只有离线覆盖。容器恢复后现已通过
+  3-vgroup fixture 对拍 NULL/VALUE/PREV/NEXT/NONE 与 LIMIT/OFFSET（详见 2026-12-10 记录）。C 源码显示 Fill
+  属于 global merge plan；stable FILL 的 C CLI 报文金样仍待补齐。
+- 2026-12-09 曾无可用实服，导致跨 vgroup 验收搁置；2026-12-10 用户启动 `td-go-td260` 后已建立独立 fixture，
+  不依赖临时 `VGROUPS` 参数或 `tdgo_fan6`。
 - 2026-12-09：通过可访问的 2.6 C CLI 复核 stable 聚合边界：`tscMultiRoundQuery` 仅为
   `STDDEV_DST` 开启第二轮；`tdgo_fan2` 上 C CLI 接受 HYPERLOGLOG/MODE/RATE，拒绝 IRATE。
   Go 的 HYPERLOGLOG 已合并各 vnode 的 16,384 个寄存器并计算基数；本轮 `stable-hll` 在 2.6
-  `tdgo_fan2` 实服返回 12，与 C CLI 基线一致（该 fixture 只有一个 vgroup）。本轮另接入 48B
-  `SRateInfo` 解码和 RATE finalizer，`stable-rate` 返回 1238.095238095，与 C CLI 一致；跨 vgroup
-  RATE 对拍仍待 fixture。MODE 仍返回 `Err2xOutsideSubset`，因为 C CLI 基线为 NULL、当前 Go partial
-  原型会选出非空值；
-  `td260agg` 和源码注释已改正此前将其误称为相同“多轮查询”的说明。该 fixture 只有一个 vgroup，
-  本轮结果不能替代跨 vgroup 结果对拍。
+  `tdgo_fan2` 实服返回 12，与 C CLI 基线一致；2010-child fixture 的 3-vgroup 结果为 1006，亦与 CLI 一致。本轮另接入 48B
+  `SRateInfo` 解码和 RATE finalizer，单 vgroup 和 3-vgroup fixture 均与 C CLI 一致，后者为 1011。MODE 仍返回
+  `Err2xOutsideSubset`，因为 CLI 的结果为 NULL 而 Go partial 原型会选出非空值；不能将其算作已验收能力。
 - 对 MODE 的 2.6 BINARY partial 已完成离线布局/计数合并原型和畸形输入测试；但 C CLI 在当前 fixture
   对 `mode(current)`（子表 `f1` 和超表 `meters`）均返回 NULL，而 Go 按 partial 频次合并得到 26。
   因无法与 C client 对齐，stable MODE 仍明确拒绝；这不是实服验收通过。
-- P3 仍需核对 MODE/HYPERLOGLOG/RATE/IRATE stable 路径、空腿/NULL partial/部分 FETCH/重定向清理、
-  stable INTERVAL FILL，以及至少两个 vgroup 的 C client 逐列结果与 fetch 次数。详见
+- P3 仍需核对 MODE/IRATE stable 路径、NULL partial/重定向刷新与 stable FILL 报文金样；空腿和部分 FETCH 清理已有离线覆盖。
+  stable 多 vgroup 窗口矩阵与分页已逐行验收。详见
   [P3 执行清单](native-client-go-port.md#p3超级表-fan-out-与全局归并)。
 - 2026-12-09：新增 ordered fan-out FETCH 故障注入回归，验证首个 vgroup FETCH 失败后，仍会向所有
   未完成句柄发送释放请求并保留主错误；这补齐一条离线错误路径，不替代协议级重定向或多 vgroup 实服验收。
@@ -138,7 +138,7 @@ vgroup 标准。
 省略分组键的 `select count(*) from f1 group by voltage` 在 wire 上仍含隐藏键，现由 `Rows2x.Next`
 按隐藏键前缀剥离，实服结果为 `[[1] [1]]`，字段只有 `count(*)`。普通 GROUP BY 验收脚本通过，
 `CGO_ENABLED=0 GOCACHE=/tmp/td-go-gocache go test ./...` 与 `git diff --check` 通过。
-stable GROUP BY 当时的 `QryInvalidMsg` 已由后续抓包比对定位并修复；目前 GROUP BY 实服仅有单 vgroup 覆盖。
+stable GROUP BY 当时的 `QryInvalidMsg` 已由后续抓包比对定位并修复；3-vgroup 覆盖见 2026-12-10 记录。
 后续按 stable tag GROUP BY 抓包修正隐藏 `TAG` 表达式的 `colIndex`：此前误用查询投影 tag 列索引，
 现改为完整 tag schema 相对索引并将测试设置为 planner 的真实输入（`GroupKey=false, Fn=TAG`）。
 协议测试及后续 stable GROUP BY 实服通过；隐藏 TAG 表达式索引修正是完整 wire 对齐的一部分。
@@ -146,7 +146,7 @@ stable GROUP BY 当时的 `QryInvalidMsg` 已由后续抓包比对定位并修�
 2026-12-09 P2：首次在 2.6.0.12 上运行已有 STATE_WINDOW 专用验收夹具。Go 对
 `COUNT/SUM/AVG` 的三个状态段结果 `[[2,6,3],[2,18,9],[1,15,15]]`、FIRST/LAST 的
 `LIMIT 1 OFFSET 1` 结果 `[8,10]` 及 `LIMIT 0` 零 FETCH 均与 C CLI 基线一致；更正此前文档中
-“SQL 结果层尚未接入”的过期状态。P2 仍因 GROUP BY 跨 vgroup 对拍、PARTITION 等其他缺口未完成。
+“SQL 结果层尚未接入”的过期状态。GROUP BY 跨 vgroup 现已完成实服对拍；PARTITION 因 2.6 C CLI 对语法本身报错而保留拒绝行为。
 
 同日 2.6 C CLI 对普通表和子表 `PARTITION BY` 查询均返回 syntax error（含与 INTERVAL 组合的形式），
 确认该版本不应由 native parser 接受此语法；Go 继续返回结构化 `ErrOutsideNativeSubset`，与目标 C

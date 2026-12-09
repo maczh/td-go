@@ -137,6 +137,70 @@ func main() {
 			}
 		}
 		return
+	case "group-vgroup":
+		for _, sql := range []string{
+			"select voltage, count(*) from meters group by voltage order by voltage",
+			"select bucket, count(*) from meters group by bucket order by bucket",
+			"select count(*) from meters group by bucket order by bucket",
+		} {
+			if err := run(ctx, c, sql, 2); err != nil {
+				fmt.Fprintln(os.Stderr, "multi-vgroup GROUP BY failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "group-vgroup-fill":
+		for _, sql := range []string{
+			"select count(*) from meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(null)",
+			"select sum(voltage) from meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(value,7)",
+		} {
+			if err := run(ctx, c, sql, 3); err != nil {
+				fmt.Fprintln(os.Stderr, "multi-vgroup FILL failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "stable-fill-vgroup":
+		for _, tc := range []struct {
+			sql  string
+			rows int
+		}{
+			{"select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(null)", 3},
+			{"select sum(current) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(value,7)", 3},
+			{"select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(prev)", 3},
+			{"select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(next)", 3},
+			{"select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(none)", 2},
+			{"select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(null) limit 1 offset 1", 1},
+		} {
+			if err := run(ctx, c, tc.sql, tc.rows); err != nil {
+				fmt.Fprintln(os.Stderr, "multi-vgroup stable FILL failed:", err)
+				os.Exit(1)
+			}
+		}
+		return
+	case "stable-agg-vgroup":
+		for _, tc := range []struct {
+			sql  string
+			rows int
+		}{
+			{"select hyperloglog(current) from p3meters", 1},
+			{"select rate(current) from p3meters", 1},
+			{"select stddev(current) from p3meters", 1},
+			{"select top(current,2) from p3meters", 2},
+			{"select bottom(current,2) from p3meters", 2},
+			{"select ts,current from p3meters order by ts asc limit 5", 5},
+		} {
+			if err := run(ctx, c, tc.sql, tc.rows); err != nil {
+				fmt.Fprintln(os.Stderr, "multi-vgroup stable aggregate failed:", err)
+				os.Exit(1)
+			}
+		}
+		if _, err := c.Query(ctx, "select mode(current) from p3meters"); !errors.Is(err, td.Err2xOutsideSubset) {
+			fmt.Fprintf(os.Stderr, "multi-vgroup stable MODE error = %v, want Err2xOutsideSubset (2.6 C CLI returns NULL)\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("multi-vgroup stable MODE -> rejected with Err2xOutsideSubset (matches pinned C CLI NULL baseline)")
+		return
 	case "scalar-arithmetic":
 		for _, sql := range []string{"select voltage+1 from f1", "select voltage-1 as adjusted from f1", "select voltage + -1 from f1", "select voltage*2 from f1", "select voltage/2.0 from f1", "select voltage+voltage from f1", "select current+1 from f1", "select voltage+current from f1", "select (voltage + 2.5) * current as ratio from f1", "select voltage+1 from f1 where voltage > 221", "select voltage+1 from f1 order by ts desc limit 1", "select voltage+1 from f1 order by ts asc limit 1 offset 1", "select voltage+1 from f1 limit 0"} {
 			want := 2
@@ -414,6 +478,103 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			if err := wantCellInt(got, i, 0, 1); err != nil {
 				return err
 			}
+		}
+	case "select voltage, count(*) from meters group by voltage order by voltage":
+		for i, tc := range []struct{ value, count int64 }{{221, 1006}, {231, 1004}} {
+			if err := wantCellInt(got, i, 0, tc.value); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, i, 1, tc.count); err != nil {
+				return err
+			}
+		}
+	case "select bucket, count(*) from meters group by bucket order by bucket":
+		for i, tc := range []struct{ value, count int64 }{{0, 1006}, {1, 1004}} {
+			if err := wantCellInt(got, i, 0, tc.value); err != nil {
+				return err
+			}
+			if err := wantCellInt(got, i, 1, tc.count); err != nil {
+				return err
+			}
+		}
+	case "select count(*) from meters group by bucket order by bucket":
+		for i, count := range []int64{1006, 1004} {
+			if err := wantCellInt(got, i, 0, count); err != nil {
+				return err
+			}
+		}
+	case "select hyperloglog(current) from p3meters":
+		return wantUint(got, 0, 1006)
+	case "select rate(current) from p3meters":
+		return wantCellFloat(got, 0, 0, 1011, 1e-9)
+	case "select stddev(current) from p3meters":
+		return wantCellFloat(got, 0, 0, 290.118366648, 1e-6)
+	case "select top(current,2) from p3meters":
+		for i := range got {
+			if err := wantCellInt(got, i, 1, 1004); err != nil {
+				return err
+			}
+		}
+	case "select bottom(current,2) from p3meters":
+		for i := range got {
+			if err := wantCellInt(got, i, 1, 0); err != nil {
+				return err
+			}
+		}
+	case "select ts,current from p3meters order by ts asc limit 5":
+		for i, value := range []int64{0, 2, 4, 6, 8} {
+			if err := wantCellInt(got, i, 1, value); err != nil {
+				return err
+			}
+		}
+	case "select count(*) from meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(null)":
+		for i, count := range []any{int64(1005), int64(1005), nil} {
+			if got[i][1] != count {
+				return fmt.Errorf("multi-vgroup FILL NULL row %d = %v, want %v", i, got[i][1], count)
+			}
+		}
+	case "select sum(voltage) from meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(value,7)":
+		for i, sum := range []int64{227125, 227125, 7} {
+			if err := wantCellInt(got, i, 1, sum); err != nil {
+				return fmt.Errorf("multi-vgroup FILL VALUE row %d: %w", i, err)
+			}
+		}
+	case "select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(null)":
+		for i, count := range []any{int64(1005), int64(1005), nil} {
+			if got[i][1] != count {
+				return fmt.Errorf("multi-vgroup stable FILL NULL row %d = %v, want %v", i, got[i][1], count)
+			}
+		}
+	case "select sum(current) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(value,7)":
+		for i, sum := range []int64{504510, 504510, 7} {
+			if err := wantCellInt(got, i, 1, sum); err != nil {
+				return fmt.Errorf("multi-vgroup stable FILL VALUE row %d: %w", i, err)
+			}
+		}
+	case "select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(prev)":
+		for i, count := range []int64{1005, 1005, 1005} {
+			if err := wantCellInt(got, i, 1, count); err != nil {
+				return fmt.Errorf("multi-vgroup stable FILL PREV row %d: %w", i, err)
+			}
+		}
+	case "select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(next)":
+		for i, count := range []any{int64(1005), int64(1005), nil} {
+			if got[i][1] != count {
+				return fmt.Errorf("multi-vgroup stable FILL NEXT row %d = %v, want %v", i, got[i][1], count)
+			}
+		}
+	case "select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(none)":
+		if len(got) != 2 {
+			return fmt.Errorf("multi-vgroup stable FILL NONE produced %d rows, want 2", len(got))
+		}
+		for i, count := range []int64{1005, 1005} {
+			if err := wantCellInt(got, i, 1, count); err != nil {
+				return fmt.Errorf("multi-vgroup stable FILL NONE row %d: %w", i, err)
+			}
+		}
+	case "select count(*) from p3meters where ts >= 1796600000000 and ts < 1796600003000 interval(1s) fill(null) limit 1 offset 1":
+		if got[0][0] != int64(1796600001000) || got[0][1] != int64(1005) {
+			return fmt.Errorf("multi-vgroup stable FILL NULL LIMIT/OFFSET row = %v, want [1796600001000 1005]", got[0])
 		}
 	case "select voltage+1 from f1":
 		for i, value := range []float64{222, 232} {

@@ -103,6 +103,7 @@ type legacy2xFetchCall struct {
 type legacy2xFetchFake struct {
 	calls []legacy2xFetchCall
 	err   error
+	rsp   proto.LegacyRetrieveRsp
 }
 
 func (*legacy2xFetchFake) QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error) {
@@ -113,6 +114,9 @@ func (f *legacy2xFetchFake) FetchLegacy(_ context.Context, vgroup int32, handle 
 	f.calls = append(f.calls, legacy2xFetchCall{vgroup: vgroup, handle: handle, free: free})
 	if f.err != nil {
 		return proto.LegacyRetrieveRsp{}, f.err
+	}
+	if f.rsp.Data != nil {
+		return f.rsp, nil
 	}
 	return proto.LegacyRetrieveRsp{Completed: 1}, nil
 }
@@ -171,6 +175,25 @@ type legacy2xMidFetchFailFake struct {
 	reads int
 }
 
+type legacy2xEmptyThenFailFake struct {
+	calls []legacy2xFetchCall
+}
+
+func (*legacy2xEmptyThenFailFake) QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error) {
+	return proto.LegacyQueryRsp{}, errors.New("unexpected query request")
+}
+
+func (f *legacy2xEmptyThenFailFake) FetchLegacy(_ context.Context, vgroup int32, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
+	f.calls = append(f.calls, legacy2xFetchCall{vgroup: vgroup, handle: handle, free: free})
+	if free {
+		return proto.LegacyRetrieveRsp{Completed: 1}, nil
+	}
+	if vgroup == 1 {
+		return proto.LegacyRetrieveRsp{Completed: 1, Data: []byte{0, 0, 0, 0}}, nil
+	}
+	return proto.LegacyRetrieveRsp{}, errors.New("next leg fetch failed")
+}
+
 func (*legacy2xMidFetchFailFake) QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error) {
 	return proto.LegacyQueryRsp{}, errors.New("unexpected query request")
 }
@@ -218,6 +241,64 @@ func TestRows2xMergedFetchFailureReleasesEveryActiveLeg(t *testing.T) {
 	}
 	if r.merge != nil {
 		t.Fatal("failed Rows2x retained merge handles")
+	}
+}
+
+func TestRows2xMergedFetchSkipsEmptyVgroupLegs(t *testing.T) {
+	fake := &legacy2xFetchFake{rsp: proto.LegacyRetrieveRsp{Completed: 1, Data: []byte{0, 0, 0, 0}}}
+	r := &Rows2x{
+		conn: fake,
+		merge: &legacy2xMerge{limit: -1, legs: []legacy2xMergeLeg{
+			{vgroup: 1, qhandle: 10},
+			{vgroup: 2, qhandle: 20},
+		}},
+	}
+	if r.Next(context.Background()) {
+		t.Fatal("Next advanced despite both vgroup legs being empty")
+	}
+	if r.Err() != nil {
+		t.Fatalf("Rows2x.Err = %v, want nil for empty legs", r.Err())
+	}
+	want := []legacy2xFetchCall{{vgroup: 1, handle: 10}, {vgroup: 2, handle: 20}}
+	if len(fake.calls) != len(want) {
+		t.Fatalf("fetch calls = %#v, want %#v", fake.calls, want)
+	}
+	for i := range want {
+		if fake.calls[i] != want[i] {
+			t.Fatalf("fetch call %d = %#v, want %#v", i, fake.calls[i], want[i])
+		}
+	}
+}
+
+func TestRows2xMergedFetchFailureSkipsCompletedEmptyLeg(t *testing.T) {
+	fake := &legacy2xEmptyThenFailFake{}
+	r := &Rows2x{
+		conn: fake,
+		merge: &legacy2xMerge{limit: -1, legs: []legacy2xMergeLeg{
+			{vgroup: 1, qhandle: 10},
+			{vgroup: 2, qhandle: 20},
+			{vgroup: 3, qhandle: 30},
+		}},
+	}
+	if r.Next(context.Background()) {
+		t.Fatal("Next advanced despite a failed later leg")
+	}
+	if r.Err() == nil || !strings.Contains(r.Err().Error(), "next leg fetch failed") {
+		t.Fatalf("Rows2x.Err = %v, want next-leg FETCH error", r.Err())
+	}
+	want := []legacy2xFetchCall{
+		{vgroup: 1, handle: 10},
+		{vgroup: 2, handle: 20},
+		{vgroup: 2, handle: 20, free: true},
+		{vgroup: 3, handle: 30, free: true},
+	}
+	if len(fake.calls) != len(want) {
+		t.Fatalf("fetch calls = %#v, want %#v", fake.calls, want)
+	}
+	for i := range want {
+		if fake.calls[i] != want[i] {
+			t.Fatalf("fetch call %d = %#v, want %#v", i, fake.calls[i], want[i])
+		}
 	}
 }
 
