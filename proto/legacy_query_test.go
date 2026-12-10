@@ -1,6 +1,9 @@
 package proto
 
-import "testing"
+import (
+	"encoding/binary"
+	"testing"
+)
 
 func TestLegacyRetrieveReqRoundTrip(t *testing.T) {
 	want := LegacyRetrieveReq{ContLen: 19, VGroup: 3, Extend: 1, QHandle: 0x0102030405060708, Free: 1}
@@ -25,5 +28,22 @@ func TestLegacyRetrieveRspRejectsBadCompLen(t *testing.T) {
 	b[25] = 1
 	if _, err := DecodeLegacyRetrieveRsp(b); err == nil {
 		t.Fatal("invalid compressed length accepted")
+	}
+}
+
+func TestLegacyRetrieveRspCompressedLenExcludesSizeTable(t *testing.T) {
+	// The data section is [compressed column body][numCols*4 size table]
+	// [STableIdInfo count/tail]. compLen covers only the first section.
+	body := make([]byte, LegacyRetrieveRspLen+3+4+4)
+	body[LegacyRetrieveRspLen-1] = 1 // compressed
+	binary.BigEndian.PutUint32(body[LegacyRetrieveRspLen-4:], 3)
+	copy(body[LegacyRetrieveRspLen:], []byte{0, 1, 2})
+	binary.BigEndian.PutUint32(body[LegacyRetrieveRspLen+3:], 3)
+	got, err := DecodeLegacyRetrieveRsp(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CompLen != 3 || len(got.Data) != 11 {
+		t.Fatalf("compressed response len=%d body=%d", got.CompLen, len(got.Data))
 	}
 }

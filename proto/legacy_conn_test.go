@@ -114,6 +114,50 @@ func TestLegacyFetchFreeStaleHandleAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestLegacyFetchPreservesTopologyErrorCode(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	c := &LegacyConn{c: client, connected: true}
+	done := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		h, err := readLegacyHeader(server)
+		if err != nil {
+			done <- err
+			return
+		}
+		body := make([]byte, LegacyRetrieveReqLen)
+		if _, err := io.ReadFull(server, body); err != nil {
+			done <- err
+			return
+		}
+		req, err := DecodeLegacyRetrieveReq(body)
+		if err != nil || h.MsgType != LegacyMsgFetch || req.Free != uint16(legacyQueryTypeTablePrj) || req.VGroup != 3 || req.QHandle != 42 {
+			done <- fmt.Errorf("unexpected topology-error fetch: header=%+v body=%+v error=%v", h, req, err)
+			return
+		}
+		h.MsgType++
+		h.MsgLen = LegacyRPCHeaderLen
+		h.Code = int32(errs.VndInvalidVgroupId)
+		_, err = server.Write(EncodeLegacyRPCHeader(h))
+		done <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := c.FetchLegacy(ctx, 3, 42, false); err == nil {
+		t.Fatal("FetchLegacy succeeded after a topology error")
+	} else {
+		var rpcErr *LegacyRPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != int32(errs.VndInvalidVgroupId) {
+			t.Fatalf("FetchLegacy error = %v, want VND_INVALID_VGROUP_ID LegacyRPCError", err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLegacyConnDo(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

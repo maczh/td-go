@@ -43,12 +43,19 @@ func main() {
 		for _, tc := range []struct {
 			sql  string
 			rows int
-		}{{stateWindowSQL, 3}, {stateWindowEndsSQL, 1}, {stateWindowEmptySQL, 0}} {
+		}{{stateWindowSQL, 3}, {stateWindowEndsSQL, 1}, {stateWindowEmptySQL, 0},
+			{stateWindowMinMaxSQL, 3}, {stateWindowSelectivitySQL, 3},
+			{stateWindowStddevSQL, 3}, {stateWindowSpreadSQL, 3}} {
 			if err := run(ctx, c, tc.sql, tc.rows); err != nil {
 				fmt.Fprintln(os.Stderr, "agg failed:", err)
 				os.Exit(1)
 			}
 		}
+		if _, err := c.Query(ctx, "select last_row(v) from samples state_window(st)"); !errors.Is(err, td.Err2xOutsideSubset) {
+			fmt.Fprintf(os.Stderr, "STATE_WINDOW LAST_ROW error = %v, want Err2xOutsideSubset (2.6 C CLI rejects it)\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("STATE_WINDOW LAST_ROW -> rejected with Err2xOutsideSubset (matches 2.6 C client)")
 		return
 	case "stddev-mixed":
 		for _, sql := range []string{stddevMixedSQL, stddevExtremaSQL, stddevAliasSQL} {
@@ -186,6 +193,14 @@ func main() {
 			{"select hyperloglog(current) from p3meters", 1},
 			{"select rate(current) from p3meters", 1},
 			{"select stddev(current) from p3meters", 1},
+			{"select stddev(current),count(*) from p3meters interval(1s)", 2},
+			{"select stddev(current),count(*) from p3meters interval(1s) limit 1", 1},
+			{"select stddev(current),count(*) from p3meters interval(1s) limit 0", 0},
+			{"select stddev(current),count(*) from p3meters interval(1s) limit 1 offset 1", 1},
+			{"select stddev(current),count(*) from p3meters interval(1s) limit 1 offset 9", 0},
+			{"select mode(current) from p3meters", 1},
+			{"select first(current),last(current) from p3meters", 1},
+			{"select first(current),last(current) from p3meters interval(1s)", 2},
 			{"select top(current,2) from p3meters", 2},
 			{"select bottom(current,2) from p3meters", 2},
 			{"select ts,current from p3meters order by ts asc limit 5", 5},
@@ -195,11 +210,11 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		if _, err := c.Query(ctx, "select mode(current) from p3meters"); !errors.Is(err, td.Err2xOutsideSubset) {
-			fmt.Fprintf(os.Stderr, "multi-vgroup stable MODE error = %v, want Err2xOutsideSubset (2.6 C CLI returns NULL)\n", err)
+		if _, err := c.Query(ctx, "select irate(current) from p3meters"); !errors.Is(err, td.Err2xOutsideSubset) {
+			fmt.Fprintf(os.Stderr, "multi-vgroup stable IRATE error = %v, want Err2xOutsideSubset (2.6 C CLI rejects it)\n", err)
 			os.Exit(1)
 		}
-		fmt.Println("multi-vgroup stable MODE -> rejected with Err2xOutsideSubset (matches pinned C CLI NULL baseline)")
+		fmt.Println("multi-vgroup stable IRATE -> rejected with Err2xOutsideSubset (matches 2.6 C client)")
 		return
 	case "scalar-arithmetic":
 		for _, sql := range []string{"select voltage+1 from f1", "select voltage-1 as adjusted from f1", "select voltage + -1 from f1", "select voltage*2 from f1", "select voltage/2.0 from f1", "select voltage+voltage from f1", "select current+1 from f1", "select voltage+current from f1", "select (voltage + 2.5) * current as ratio from f1", "select voltage+1 from f1 where voltage > 221", "select voltage+1 from f1 order by ts desc limit 1", "select voltage+1 from f1 order by ts asc limit 1 offset 1", "select voltage+1 from f1 limit 0"} {
@@ -400,6 +415,10 @@ const stableFillNextSQL = "select count(*) from meters where ts >= '2026-12-06 2
 const stateWindowSQL = "select count(*), sum(v), avg(v) from samples state_window(st)"
 const stateWindowEndsSQL = "select first(v) as head, last(v) as tail from state_child state_window(st) limit 1 offset 1"
 const stateWindowEmptySQL = "select first(v) as head, last(v) as tail from state_child state_window(st) limit 0"
+const stateWindowMinMaxSQL = "select min(v), max(v) from samples state_window(st)"
+const stateWindowSelectivitySQL = "select first(v), last(v) from samples state_window(st)"
+const stateWindowStddevSQL = "select stddev(v) from samples state_window(st)"
+const stateWindowSpreadSQL = "select spread(v) from samples state_window(st)"
 
 func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 	rows, err := c.Query(ctx, sql)
@@ -509,6 +528,54 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 		return wantCellFloat(got, 0, 0, 1011, 1e-9)
 	case "select stddev(current) from p3meters":
 		return wantCellFloat(got, 0, 0, 290.118366648, 1e-6)
+	case "select stddev(current),count(*) from p3meters interval(1s)":
+		for row := range got {
+			if err := wantCellFloat(got, row, 1, 290.118366648, 1e-6); err != nil {
+				return fmt.Errorf("multi-vgroup window STDDEV row %d: %w", row, err)
+			}
+			if err := wantCellInt(got, row, 2, 1005); err != nil {
+				return fmt.Errorf("multi-vgroup window COUNT row %d: %w", row, err)
+			}
+		}
+	case "select stddev(current),count(*) from p3meters interval(1s) limit 1",
+		"select stddev(current),count(*) from p3meters interval(1s) limit 1 offset 1":
+		if err := wantCellFloat(got, 0, 1, 290.118366648, 1e-6); err != nil {
+			return fmt.Errorf("multi-vgroup window STDDEV page: %w", err)
+		}
+		if err := wantCellInt(got, 0, 2, 1005); err != nil {
+			return fmt.Errorf("multi-vgroup window COUNT page: %w", err)
+		}
+		if strings.HasSuffix(sql, "offset 1") {
+			if err := wantCellInt(got, 0, 0, 1796600001000); err != nil {
+				return fmt.Errorf("multi-vgroup window OFFSET timestamp: %w", err)
+			}
+		}
+	case "select stddev(current),count(*) from p3meters interval(1s) limit 0":
+		if rows.Fetches() != 0 {
+			return fmt.Errorf("multi-vgroup window STDDEV LIMIT 0 made %d FETCH calls, want none", rows.Fetches())
+		}
+	case "select stddev(current),count(*) from p3meters interval(1s) limit 1 offset 9":
+		if len(got) != 0 {
+			return fmt.Errorf("multi-vgroup window STDDEV beyond end returned %d rows, want 0", len(got))
+		}
+	case "select mode(current) from p3meters":
+		if got[0][0] != nil {
+			return fmt.Errorf("multi-vgroup stable MODE = %v, want NULL (2.6 C CLI baseline)", got[0][0])
+		}
+	case "select first(current),last(current) from p3meters":
+		for col, value := range []int64{0, 0} {
+			if err := wantCellInt(got, 0, col, value); err != nil {
+				return fmt.Errorf("multi-vgroup FIRST/LAST column %d: %w", col, err)
+			}
+		}
+	case "select first(current),last(current) from p3meters interval(1s)":
+		for row, value := range []int64{0, 996} {
+			for col := 1; col <= 2; col++ {
+				if err := wantCellInt(got, row, col, value); err != nil {
+					return fmt.Errorf("multi-vgroup window FIRST/LAST row %d column %d: %w", row, col, err)
+				}
+			}
+		}
 	case "select top(current,2) from p3meters":
 		for i := range got {
 			if err := wantCellInt(got, i, 1, 1004); err != nil {
@@ -754,6 +821,38 @@ func run(ctx context.Context, c *td.Client2x, sql string, want int) error {
 			}
 			if err := wantCellFloat(got, i, 2, float64(sum)/float64(count), 1e-9); err != nil {
 				return err
+			}
+		}
+		return nil
+	case stateWindowMinMaxSQL:
+		for i, pair := range [][2]int64{{2, 4}, {8, 10}, {15, 15}} {
+			for col, value := range pair {
+				if err := wantCellInt(got, i, col, value); err != nil {
+					return fmt.Errorf("state-window min/max row %d: %w", i, err)
+				}
+			}
+		}
+		return nil
+	case stateWindowSelectivitySQL:
+		for i, pair := range [][2]int64{{2, 4}, {8, 10}, {15, 15}} {
+			for col, value := range pair {
+				if err := wantCellInt(got, i, col, value); err != nil {
+					return fmt.Errorf("state-window first/last row %d: %w", i, err)
+				}
+			}
+		}
+		return nil
+	case stateWindowStddevSQL:
+		for i, value := range []float64{1, 1, 0} {
+			if err := wantCellFloat(got, i, 0, value, 1e-9); err != nil {
+				return fmt.Errorf("state-window stddev row %d: %w", i, err)
+			}
+		}
+		return nil
+	case stateWindowSpreadSQL:
+		for i, value := range []float64{2, 2, 0} {
+			if err := wantCellFloat(got, i, 0, value, 1e-9); err != nil {
+				return fmt.Errorf("state-window spread row %d: %w", i, err)
 			}
 		}
 		return nil

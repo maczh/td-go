@@ -359,7 +359,7 @@ func (c *LegacyConn) FetchLegacy(ctx context.Context, vgroup int32, qhandle uint
 func (c *LegacyConn) retrieveLegacy(ctx context.Context, qhandle uint64, free bool) (LegacyRetrieveRsp, error) {
 	var flag uint16
 	if free {
-		flag = 1
+		flag = 0x0100 // mnodeShow.c tests the flag in host order.
 	}
 	_, body, err := c.Do(ctx, LegacyRequest{MsgType: LegacyMsgRetrieve, Body: EncodeLegacyRetrieveReq(LegacyRetrieveReq{ContLen: LegacyRetrieveReqLen, QHandle: qhandle, Free: flag})})
 	if err != nil {

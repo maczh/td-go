@@ -28,9 +28,7 @@ type Field struct {
 	Scale     int64
 }
 
-// blockSource is where Rows gets its bytes. wsx's result is the only implementation today, and
-// the native fetch and a TMQ poll will hand over the same columnar blocks when those routes
-// arrive, which is why the seam is these two methods rather than a transport.
+// blockSource supplies result blocks from taosadapter or a native cursor.
 type blockSource interface {
 	NextBlock(ctx context.Context) (block []byte, done bool, err error)
 	Close() error
@@ -101,10 +99,16 @@ func (r *Rows) Close() error {
 	r.closed = true
 	r.blk = nil
 	r.row = -1
-	if r.src == nil {
+	return r.release()
+}
+
+func (r *Rows) release() error {
+	src := r.src
+	r.src = nil
+	if src == nil {
 		return nil
 	}
-	err := r.src.Close()
+	err := src.Close()
 	if errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -117,15 +121,24 @@ func (r *Rows) Close() error {
 // and no rows, and treating it as the end would drop the rows behind it.
 func (r *Rows) Next(ctx context.Context) bool {
 	if r.closed {
-		r.err = ErrClosed
+		if r.err == nil {
+			r.err = ErrClosed
+		}
 		return false
 	}
-	if r.err != nil {
+	if r.err != nil || r.src == nil {
 		return false
+	}
+	if source, ok := r.src.(*nativeFetchSource); ok && source.activity != nil {
+		if cause := context.Cause(source.activity.ctx); cause != nil {
+			return r.finish(cause)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return r.finish(err)
 	}
 	if r.limitSet && r.emitted >= r.limit {
-		_ = r.Close()
-		return false
+		return r.finish(nil)
 	}
 	for {
 		if r.blk != nil && r.row+1 < r.blk.Rows() {
@@ -134,28 +147,15 @@ func (r *Rows) Next(ctx context.Context) bool {
 			return true
 		}
 		b, done, err := r.src.NextBlock(ctx)
-		if err != nil {
-			r.err = err
-			r.blk = nil
-			r.row = -1
-			return false
-		}
-		if done {
-			r.blk = nil
-			r.row = -1
-			return false
+		if err != nil || done {
+			return r.finish(err)
 		}
 		blk, err := rawblock.Parse(b)
 		if err != nil {
-			r.err = fmt.Errorf("td: result block: %w", err)
-			return false
+			return r.finish(fmt.Errorf("td: result block: %w", err))
 		}
-		// A block whose column count disagrees with the metadata means the framing was wrong
-		// somewhere below, and every value after the mismatch would be read from the wrong
-		// column. Better a refused block than a plausible one.
 		if n := blk.Cols(); n != len(r.fields) {
-			r.err = fmt.Errorf("td: block has %d columns, result metadata said %d", n, len(r.fields))
-			return false
+			return r.finish(fmt.Errorf("td: block has %d columns, result metadata said %d", n, len(r.fields)))
 		}
 		if blk.Rows() == 0 {
 			continue
@@ -165,6 +165,13 @@ func (r *Rows) Next(ctx context.Context) bool {
 		r.emitted++
 		return true
 	}
+}
+
+// finish releases the handle and preserves the iteration error for Err.
+func (r *Rows) finish(err error) bool {
+	r.blk, r.row = nil, -1
+	r.err = errors.Join(err, r.release())
+	return false
 }
 
 // Index is the position of a named column, or -1. Names are compared as the server sent them,

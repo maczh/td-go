@@ -12,6 +12,7 @@
 package proto
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	"github.com/maczh/td-go/v2/wire"
@@ -172,4 +173,43 @@ func DecodeDeleteRes(body []byte) (*DeleteRes, error) {
 		return nil, fmt.Errorf("proto: delete: %w", err)
 	}
 	return r, nil
+}
+
+// DeleteReq is the client-side SVDeleteReq, including the vnode execution
+// plan. DeleteRes below is the distinct WAL record created by the vnode.
+type DeleteReq struct {
+	VGroupID                       int32
+	SID, QueryID, TaskID, ClientID uint64
+	SQL                            string
+	Plan                           []byte
+}
+
+// Encode serializes the vnode delete request for the selected server version.
+func (r DeleteReq) Encode(atLeast34 bool) []byte {
+	e := wire.NewEncoder()
+	e.Start()
+	e.U64(r.SID)
+	e.U64(r.QueryID)
+	e.U64(r.TaskID)
+	e.U32(uint32(len(r.SQL)))
+	e.CStr(r.SQL)
+	e.Binary(r.Plan)
+	e.I8(0) // source
+	e.U64(r.ClientID)
+	if atLeast34 {
+		e.I8(0) // secureDelete
+	}
+	e.End()
+	body := binary.BigEndian.AppendUint32(nil, uint32(8+len(e.Bytes())))
+	body = binary.BigEndian.AppendUint32(body, uint32(r.VGroupID))
+	return append(body, e.Bytes()...)
+}
+
+// DecodeDeleteRsp reads the affected-row count reported by the vnode.
+func DecodeDeleteRsp(body []byte) (int64, error) {
+	d := wire.NewDecoder(body)
+	d.Start()
+	affected := d.I64()
+	d.End()
+	return affected, d.Err()
 }

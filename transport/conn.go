@@ -140,12 +140,12 @@ type Conn struct {
 	cfg  Config
 	tc   net.Conn
 
-	// wmu covers frame assembly and the socket write together so the decision
+	// writer covers frame assembly and the socket write together so the decision
 	// that "this connection's first frame carries the user field" cannot race
 	// with another sender's frame ordering.
-	wmu  sync.Mutex
-	wbuf []byte
-	user bool
+	writer chan struct{}
+	wbuf   []byte
+	user   bool
 
 	mu      sync.Mutex
 	seq     int64
@@ -187,6 +187,7 @@ func newConn(addr string, cfg Config, tc net.Conn) *Conn {
 		tc:      tc,
 		pending: make(map[int64]*call),
 		done:    make(chan struct{}),
+		writer:  make(chan struct{}, 1),
 	}
 	go c.readLoop()
 	return c
@@ -293,6 +294,9 @@ func (c *Conn) unregister(seq int64) {
 // failure kills the connection, because a frame that cannot be parsed leaves no
 // way to find the next message boundary.
 func (c *Conn) Do(ctx context.Context, req *Request) (*Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := c.Err(); err != nil {
 		return nil, err
 	}
@@ -302,7 +306,7 @@ func (c *Conn) Do(ctx context.Context, req *Request) (*Response, error) {
 	if !req.NoResp {
 		cl = c.register(seq, req.Type)
 	}
-	if err := c.send(seq, req); err != nil {
+	if err := c.send(ctx, seq, req); err != nil {
 		c.unregister(seq)
 		return nil, err
 	}
@@ -328,15 +332,23 @@ func (c *Conn) Do(ctx context.Context, req *Request) (*Response, error) {
 	}
 }
 
-// send assembles and writes one frame under wmu, inserting the user field into
+// send assembles and writes one frame under the writer gate, inserting the user field into
 // the first frame of the connection as cliConnMayAddUserInfo does.
-func (c *Conn) send(seq int64, req *Request) error {
+func (c *Conn) send(ctx context.Context, seq int64, req *Request) error {
+	select {
+	case c.writer <- struct{}{}:
+		defer func() { <-c.writer }()
+	case <-c.done:
+		return c.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if err := c.Err(); err != nil {
 		return err
 	}
-
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var user []byte
 	if !c.user {
@@ -367,13 +379,36 @@ func (c *Conn) send(seq int64, req *Request) error {
 	}
 	c.wbuf = Frame(c.wbuf, c.cfg.Seal, h, user, body)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var deadline time.Time
 	if c.cfg.WriteTimeout > 0 {
-		_ = c.tc.SetWriteDeadline(time.Now().Add(c.cfg.WriteTimeout))
+		deadline = time.Now().Add(c.cfg.WriteTimeout)
+	}
+	if limit, ok := ctx.Deadline(); ok && (deadline.IsZero() || limit.Before(deadline)) {
+		deadline = limit
+	}
+	_ = c.tc.SetWriteDeadline(deadline)
+	if ctx.Done() != nil {
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.tc.SetWriteDeadline(time.Now())
+			close(interrupted)
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+		}()
 	}
 	n, err := c.tc.Write(c.wbuf)
 	if err != nil {
 		werr := fmt.Errorf("transport: write %s: %w", c.addr, err)
 		c.fail(werr)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return werr
 	}
 	if n != len(c.wbuf) {

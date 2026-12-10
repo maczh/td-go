@@ -26,8 +26,9 @@ import (
 //
 // Bind is safe for concurrent use; Exec is not.
 type Stmt2 struct {
-	c   *Client
-	tpl *par.Template
+	c    *Client
+	tpl  *par.Template
+	opts Stmt2Options
 
 	mu     sync.Mutex
 	binds  []Binding
@@ -57,11 +58,25 @@ type Binding struct {
 // The statement writes to Config.DB unless it names a database of its own, and it goes over the native
 // route, so a Client without Config.Native reports ErrNoNative at Exec.
 func (c *Client) PrepareInsert(sql string) (*Stmt2, error) {
+	return c.PrepareInsertWithOptions(sql, Stmt2Options{})
+}
+
+// Stmt2Options selects the wire format and batching for a prepared insert.
+type Stmt2Options struct {
+	// BindRowFormat sends bound values as native SRow records.
+	BindRowFormat bool
+	// Interlace combines writes to different tables in one SRow submit per
+	// vgroup. Binds for a repeated table are sent in their original order.
+	Interlace bool
+}
+
+// PrepareInsertWithOptions prepares an insert with explicit native write options.
+func (c *Client) PrepareInsertWithOptions(sql string, opts Stmt2Options) (*Stmt2, error) {
 	tpl, err := par.ParseInsert(sql)
 	if err != nil {
 		return nil, err
 	}
-	return &Stmt2{c: c, tpl: tpl}, nil
+	return &Stmt2{c: c, tpl: tpl, opts: opts}, nil
 }
 
 // Columns is the template's column list as written, empty when the statement leaves the table's own order to
@@ -76,11 +91,27 @@ func (st *Stmt2) NumParams() int { return st.tpl.NumParams() }
 
 // Bind appends one set of values, to be written by the next Exec.
 func (st *Stmt2) Bind(b Binding) error {
+	return st.BindBatch(b)
+}
+
+// BindBatch appends all bindings in order, or leaves the statement unchanged
+// when any binding fails validation.
+func (st *Stmt2) BindBatch(bindings ...Binding) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
 		return ErrClosed
 	}
+	for i, binding := range bindings {
+		if err := st.validateBinding(binding); err != nil {
+			return fmt.Errorf("binding %d: %w", i, err)
+		}
+	}
+	st.binds = append(st.binds, bindings...)
+	return nil
+}
+
+func (st *Stmt2) validateBinding(b Binding) error {
 	if got, want := len(b.Tags), countKind(st.tpl.TagValues, par.FieldParam); got != want {
 		return fmt.Errorf("td: Stmt2.Bind: the template has %d tag placeholders, %d values were given: %w",
 			want, got, errs.ParInvalidColumnsNum)
@@ -103,7 +134,6 @@ func (st *Stmt2) Bind(b Binding) error {
 	if len(b.Rows) == 0 {
 		return fmt.Errorf("td: Stmt2.Bind: nothing to write: %w", ErrRowLength)
 	}
-	st.binds = append(st.binds, b)
 	return nil
 }
 
@@ -157,16 +187,36 @@ func (st *Stmt2) Exec(ctx context.Context) (int64, error) {
 		return 0, errors.New("td: Stmt2 needs a database: qualify the table name, set Config.DB, or Use one")
 	}
 
+	if st.opts.Interlace {
+		var batches []Batch
+		for _, b := range binds {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			planned, err := st.plan(ctx, db, b)
+			if err != nil {
+				return 0, err
+			}
+			batches = append(batches, planned...)
+		}
+		return st.c.native.writeInterlaced(ctx, db, batches)
+	}
+
 	var total int64
 	for _, b := range binds {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
 		batches, err := st.plan(ctx, db, b)
 		if err != nil {
 			return total, err
 		}
-		rows, err := st.c.WriteRows(ctx, db, batches...)
-		total += rows
-		if err != nil {
-			return total, err
+		for _, batch := range batches {
+			rows, err := st.c.native.writeFormat(ctx, db, batch, st.opts.BindRowFormat)
+			total += rows
+			if err != nil {
+				return total, err
+			}
 		}
 	}
 	return total, nil

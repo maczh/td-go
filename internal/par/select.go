@@ -904,8 +904,8 @@ func (stmt *SelectStatement) parseWhereCond(s *scanner) error {
 		}
 		switch op {
 		case CondGe, CondGt, CondEq:
-			if stmt.startSet {
-				return s.err("duplicate ts lower bound")
+			if stmt.startSet || op == CondEq && stmt.endSet {
+				return s.err("duplicate ts bound")
 			}
 			lo := n
 			if op == CondGt {

@@ -1099,7 +1099,13 @@ func legacyAggInterBytes(c LegacyQueryCol) int32 {
 // column set, where the offsets coincide and either layout is correct.
 func DecodeLegacyProjectionRows(rsp LegacyRetrieveRsp, cols []LegacyQueryCol) ([]LegacyTableRow, []LegacyTableIdKey, error) {
 	if rsp.Compressed != 0 {
-		return nil, nil, fmt.Errorf("proto: compressed legacy fetch payload (%d bytes) is not supported yet", rsp.CompLen)
+		data, err := decompressLegacyQueryColumns(rsp, cols)
+		if err != nil {
+			return nil, nil, err
+		}
+		rsp.Data = data
+		rsp.CompLen = 0
+		rsp.Compressed = 0
 	}
 	rows := int(rsp.Rows)
 	if rows < 0 {

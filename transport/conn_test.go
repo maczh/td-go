@@ -549,3 +549,39 @@ func TestConnResponseWithUserInfoIsRefused(t *testing.T) {
 		t.Error("a misaligned response should have killed the connection")
 	}
 }
+
+func TestCanceledWriterUnblocksAndQueuedRequestsDoNotSend(t *testing.T) {
+	local, remote := net.Pipe()
+	defer remote.Close()
+	conn := newConn("pipe", Config{WriteTimeout: time.Minute}, local)
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Do(ctx, &Request{Type: 7, Body: []byte("blocked")})
+		done <- err
+	}()
+	deadline := time.After(2 * time.Second)
+	for len(conn.writer) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("request did not acquire the writer")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	queued, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	if _, err := conn.Do(queued, &Request{Type: 7}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued request returned %v", err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked request returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled write remained blocked")
+	}
+}

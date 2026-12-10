@@ -180,6 +180,12 @@ func TestPoolHealthChecksSeeADeadSession(t *testing.T) {
 	if err := cn.ResetSession(context.Background()); !errors.Is(err, sqlDriver.ErrBadConn) {
 		t.Errorf("ResetSession = %v, want driver.ErrBadConn so the pool redials", err)
 	}
+	if _, err := cn.ExecContext(context.Background(), "insert into t values (now, 1)", nil); !errors.Is(err, sqlDriver.ErrBadConn) {
+		t.Errorf("ExecContext before dispatch = %v, want driver.ErrBadConn", err)
+	}
+	if err := cn.wrap(context.Canceled); !errors.Is(err, context.Canceled) || errors.Is(err, sqlDriver.ErrBadConn) {
+		t.Errorf("wrap canceled context = %v, want context.Canceled", err)
+	}
 }
 
 // A prepared statement is text with the name on it until the native stmt2 handle exists, so

@@ -489,3 +489,18 @@ func DecodeLegacySubmitRsp(b []byte) (LegacySubmitRsp, error) {
 		NumOfTables:  int32(binary.BigEndian.Uint32(b[17:])),
 	}, nil
 }
+
+// EncodeLegacyDeleteBlk encodes the 2.6 control block for an inclusive time-range delete.
+func EncodeLegacyDeleteBlk(uid uint64, tid int32, version int16, start, end int64, stable bool) []byte {
+	var control [24]byte
+	command := uint32(1) // CMD_DELETE_DATA
+	if stable {
+		command |= 0x10000 // FLAG_SUPER_TABLE
+	}
+	binary.BigEndian.PutUint32(control[:], command)
+	binary.BigEndian.PutUint64(control[4:], uint64(start))
+	binary.BigEndian.PutUint64(control[12:], uint64(end))
+	b := EncodeLegacySubmitBlk(uid, tid, version, [][]byte{control[:]})
+	b[12] = 1 // FLAG_BLK_CONTROL is assigned in host order by tscBuildDelDataMsg.
+	return b
+}

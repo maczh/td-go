@@ -17,15 +17,66 @@
 | M5 | SCRAM-SHA-256、可配置出站 LZ4、模糊测试、三后端兼容性套件、文档与来源声明 | RFC 7677 向量与完整假服务器互认证；两代压缩首帧/后续帧；native/WS/CGO 数据交叉验证；三个 fuzz 各 10 分钟 |
 | TMQ 元数据 JSON | `internal/cjson`（cJSON 打印器）与 `internal/metajson`（逐类型渲染），公开入口 `tmq.Message.JSONMeta()`；`proto` 侧补齐 create/alter/delete 元数据解码，alter table 渲染按 3.3/3.4 两代分别实现 | 两代实服上由本驱动写入的 9 语句 DDL 脚本，Go 消费者与 `tmq_get_json_meta` 各 8 条记录字节一致；`TestEncodeDropTableTail` 与两代渲染/错误用例固化差异；`FuzzPrint` 10 分钟 |
 
-保留执行计划已明确的范围：SRow 行格式只在公开
-`stbInterlaceMode/bindRowFormat` 时实现；当前列式写入不依赖该格式。
+P4 增加了可选 SRow 和 interlace，见下方 P4 记录。默认路径继续使用列式 submit。
 
 ## 验证命令与结果
 
-### P2 进度（未完成）
+### P4 进度（验收通过）
 
-- 2026-12-10：新增可复建的 2010 子表 fixture，确认覆盖 3 个 vgroup。普通列 GROUP BY、stable TAG GROUP BY、隐藏分组键与跨 vgroup FILL NULL/VALUE 均与 2.6 C CLI 逐行一致；stable HYPERLOGLOG/RATE 分别为 1006/1011，跨 vgroup 结果也一致。普通/stable 单 vgroup GROUP BY 与排序、嵌套和负数常量算术表达式回归通过。stable MODE 的 C CLI 返回 NULL，Go 保持结构化拒绝，不计为支持。PARTITION BY 经核实 C CLI 自身返回 syntax error，Go 保持结构化拒绝。
+- `Stmt2.BindBatch` 原子校验整批绑定。`PrepareInsertWithOptions` 提供 `BindRowFormat` 和
+  `Interlace`。行式 submit 按完整 schema 保留 NULL、NONE、空值和变长列，支持附加主键
+  索引。同一 vgroup 的不同子表合并到一个 submit，可携带多个自动建表请求。
+- `submit_rows_336.bin` 由 3.3.6.0 libtaos 的 `tBuildTSchema`、`tRowBuild` 和
+  `tEncodeSubmitReq` 生成。Go 与金样逐字节一致，覆盖 tuple、稀疏索引、附加主键和空值。
+- `TestLiveNativeStmt2RowFormats` 与 `TestLiveNativeStmt2InterlaceThroughput` 在
+  3.3.6.0 和 3.4.4.2 通过。吞吐夹具每种模式写入 20 个子表、10,000 行，逐表读回
+  500 行。本次两代实服行式单表提交约为 83 万和 98 万行/秒，interlace 约为 135 万和
+  120 万行/秒。数据为同机器单次执行测量。
+- 已取消的批量绑定在规划前退出。传输层在排队写入及写 socket 时响应 context，
+  已发出但未确认的写请求保留原错误与已确认行数。
+
+### P5 进度（验收通过）
+
+- TDengine 2.6.0.12 在独立容器验收了 CM_SHOW/CM_RETRIEVE、提前 Close、重复 Close，
+  以及普通表和超级表的时间范围 DELETE。2.6 单表/子表订阅按 timestamp 推进，
+  新写入行在下一轮按序推送，取消回调后原连接保持可用。
+- 两套 3.x 实服已通过 native SHOW、时间范围 DELETE、心跳 `KILL QUERY` 和重复 Close。
+  DELETE 用 vnode scan/aggregate/deleter 计算受影响行数，验收覆盖重复删除返回 0
+  以及剩余行逐条读回。普通查询取消时释放调度任务，同时保留主错误。
+- 3.3.6.0 和 3.4.4.2 均在隔离三节点、三副本夹具上验收。强制结束原主节点 taosd 后，
+  同一个 Go 会话经心跳重新 CONNECT，并向新的 vnode leader 写入。原节点重启后恢复为
+  ready，三个副本进度一致，两条测试行均可读回。3.4 初次容器 DNS 失效的夹具已用固定
+  测试端点重建并重跑通过。
+- 两代 3.x 实服均通过密码轮换和 `ReauthenticateNative`，3.3 通过心跳的 USER_AUTH
+  记录获取密码版本，3.4 采用服务端的失效通知。native TMQ 的 Subscribe/Poll/Commit
+  在两代实服通过。驱动在派发前对死亡连接返回 `driver.ErrBadConn`，已派发而结果未知
+  的写入保留原错误，避免 `database/sql` 自动重放。
+- 最终回归通过 `CGO_ENABLED=0 go test ./...`、`go test -race ./...`、
+  `go vet ./...` 和 `git diff --check`。2.6 的 P3 拓扑注入在重新建立的
+  2010 子表、三 vgroup 夹具上复测，通过 query 和 FETCH 两条路径；2.6 SMemRow
+  写入及自动建表也在隔离实例重跑通过。
+- Bug 修复复核：补齐 2.6 `SRetrieveTableRsp.compressed` 的逐列 FETCH 解码（BOOL、整数、
+  TIMESTAMP、FLOAT/DOUBLE、BINARY/NCHAR/JSON 的 LZ4/raw 编码），并修正响应 `compLen`
+  只计压缩列体、不包含列长度表的解析校验。协议与畸形输入测试覆盖奇偶行数和 BOOL NULL；
+  随后在一次性 2.6.0.12 容器启用 `compressColData=0` 做 native 冒烟时，真实单行 FLOAT 响应
+  暴露奇数行尾部 dummy delta 未消费的问题，已按 C 编码规则修复。压缩模式下 CONNECT/heartbeat、
+  单行多类型投影、stable 子表查询及 10,000 行多批 FETCH 均通过；SHOW/DELETE 与订阅取消 live
+  回归也通过。全量 no-cgo/race、vet、gofmt、diff-check 通过。原有挂载持久卷的 2.6 容器未启动或改动。
+
+
+### P2 进度（验收通过）
+
+- 2026-12-10：P2 执行清单的协议编码、planner 元数据绑定、跨 vgroup typed-key partial 累加/排序、Rows2x 分页与句柄回收，以及 3-vgroup GROUP BY/FILL 对拍均已完成。STATE_WINDOW 在新建的隔离 2.6.0.12 容器上复验：COUNT/SUM/AVG、MIN/MAX、FIRST/LAST、STDDEV、SPREAD 的每段结果与 C CLI 一致；子表 FIRST/LAST 的 `LIMIT 1 OFFSET 1` 返回 `[8,10]`，`LIMIT 0` 不 FETCH，`LAST_ROW` 按 C client 规则以 `Err2xOutsideSubset` 拒绝。`CGO_ENABLED=0 go test ./...`、`go test -race ./...`、`go vet ./...` 与 `git diff --check` 全绿。PARTITION 在 2.6 C client 中本身返回 syntax error，故维持结构化拒绝，不作为未完成能力。
+
+- 2026-12-10：新增可复建的 2010 子表 fixture，确认覆盖 3 个 vgroup。普通列 GROUP BY、stable TAG GROUP BY、隐藏分组键与跨 vgroup FILL NULL/VALUE 均与 2.6 C CLI 逐行一致；stable HYPERLOGLOG/RATE 分别为 1006/1011，跨 vgroup 结果也一致。普通/stable 单 vgroup GROUP BY 与排序、嵌套和负数常量算术表达式回归通过。stable MODE 与 PARTITION 另有下文记录。
 - 同 fixture 继续验收 P3 stable fan-out：HYPERLOGLOG/RATE/STDDEV、TOP/BOTTOM 以及带 `ts` 投影的全局排序 LIMIT 均与 C CLI 逐列一致，FETCH 次数均为 2。INTERVAL 1s 的 FILL NULL/VALUE/PREV/NEXT/NONE 和 NULL 的全局 LIMIT 1 OFFSET 1 也逐行一致（1005/1005/NULL、504510/504510/7、PREV 末窗 1005、NEXT 末窗 NULL），均为 2 FETCH。查询夹具在 `scripts/td260agg` 的 `stable-agg-vgroup` 与 `stable-fill-vgroup` 模式。
+- 2026-12-10：稳定表两轮 STDDEV 窗口路径在 2-vgroup `p3meters` fixture 上补齐实服对拍；两个 1s 窗口均为
+  STDDEV `290.118366648`、COUNT 1005，`LIMIT 1`、`LIMIT 0`、`LIMIT 1 OFFSET 1`、越界 `OFFSET 9` 与 C CLI
+  的行数、起点和值相同；LIMIT 0 为 0 FETCH，其余各为 2 FETCH。
+- STATE_WINDOW 白名单复核确认 2.6 C CLI 拒绝 `last_row(v)`；Go 已将其从 STATE_WINDOW 子集移除，离线边界测试通过。
+  随后用现有 `tdgo_state_window` fixture 发起原已通过的 `COUNT/SUM/AVG` live 查询时连接 EOF，容器退出 139；
+  只读 Docker 状态确认服务已退出，近 5 分钟日志无可用崩溃细节。没有重启容器或再次发送该 SQL；后续 live 验收
+  等待用户决定是否授权恢复服务，离线任务继续。
 
 - 2026-12-09：单普通表数值投影新增 `+ - * /` scalar expression tree，右侧可为数值常量或数值列
   （`TSDB_FUNC_SCALAR_EXPR` + BINARY expr-tree 参数）。单运算符表达式已在 2.6.0.12 `tdgo_fan2.f1`
@@ -67,7 +118,7 @@
 - 同次只读检查确认 `/var/lib/taos` 使用 Docker 持久卷；但重启可能再次执行崩溃恢复流程。在用户明确授权前
   不启动容器、不操作数据目录。后续离线工作继续推进。
 
-### P3 进度（未完成）
+### P3 进度（已完成）
 
 - 2026-12-09：排序 fan-out 的 `LIMIT + OFFSET` 加入 int64 wire 范围校验与边界单测；
   排序归并拒绝错误类型/索引的时间键；MIN/MAX、SPREAD 区分 NULL/无结果与畸形 partial，避免
@@ -89,7 +140,7 @@
   其余四窗 NULL。`TZ=UTC TD260AGG_CASE=stable-fill` 在 2.6 单 vgroup fixture 上通过
   NULL/VALUE/PREV/NEXT 及 LIMIT/OFFSET，与 C CLI 对拍；FILL(NONE) 当时只有离线覆盖。容器恢复后现已通过
   3-vgroup fixture 对拍 NULL/VALUE/PREV/NEXT/NONE 与 LIMIT/OFFSET（详见 2026-12-10 记录）。C 源码显示 Fill
-  属于 global merge plan；stable FILL 的 C CLI 报文金样仍待补齐。
+  属于 global merge plan；stable vnode FILL 报文已有 `legacy_q_sw_fill_*.bin` C CLI 金样，3-vgroup 结果与分页也已逐行通过。
 - 2026-12-09 曾无可用实服，导致跨 vgroup 验收搁置；2026-12-10 用户启动 `td-go-td260` 后已建立独立 fixture，
   不依赖临时 `VGROUPS` 参数或 `tdgo_fan6`。
 - 2026-12-09：通过可访问的 2.6 C CLI 复核 stable 聚合边界：`tscMultiRoundQuery` 仅为
@@ -97,15 +148,30 @@
   Go 的 HYPERLOGLOG 已合并各 vnode 的 16,384 个寄存器并计算基数；本轮 `stable-hll` 在 2.6
   `tdgo_fan2` 实服返回 12，与 C CLI 基线一致；2010-child fixture 的 3-vgroup 结果为 1006，亦与 CLI 一致。本轮另接入 48B
   `SRateInfo` 解码和 RATE finalizer，单 vgroup 和 3-vgroup fixture 均与 C CLI 一致，后者为 1011。MODE 仍返回
-  `Err2xOutsideSubset`，因为 CLI 的结果为 NULL 而 Go partial 原型会选出非空值；不能将其算作已验收能力。
+  `Err2xOutsideSubset`，因为 CLI 的结果为 NULL 而 Go partial 原型会选出非空值；该差异在 2026-12-10 按源码继续调查并修复，见下文。
 - 对 MODE 的 2.6 BINARY partial 已完成离线布局/计数合并原型和畸形输入测试；但 C CLI 在当前 fixture
   对 `mode(current)`（子表 `f1` 和超表 `meters`）均返回 NULL，而 Go 按 partial 频次合并得到 26。
-  因无法与 C client 对齐，stable MODE 仍明确拒绝；这不是实服验收通过。
-- P3 仍需核对 MODE/IRATE stable 路径、NULL partial/重定向刷新与 stable FILL 报文金样；空腿和部分 FETCH 清理已有离线覆盖。
+  当时因无法与 C client 对齐，stable MODE 仍明确拒绝；此状态于 2026-12-10 修复并实服对拍，见下方记录。
+- 2026-12-10：对比子表 `mode(current)`（值重复时返回 0）和 stable `mode(current)`（返回 NULL），并读取 2.6 源码确认 stable MODE 使用 `MAX_MODE_INNER_RESULT_SIZE` 上限的 BINARY partial。Go 现用 `legacy2xModePartialBytes` 编码 partial 宽度、验证频次结构，并复刻 2.6 generic stable merge 的 NULL 终值；3-vgroup stable MODE 与 CLI 一致。stable IRATE 按 CLI 行为结构化拒绝。
+- P3 拓扑变化路径已新增端到端 fake native conn 故障注入：`Client2x.Query` 在 fan-out 第二条 leg 开启时收到
+  `VND_INVALID_VGROUP_ID`，以及所有 legs 已开启后首次 FETCH 收到 `TDB_TABLE_RECONFIGURE`，均验证旧句柄释放、
+  重取 TABLE_META/TABLES_META、重建两条查询 leg 并成功完成；回归名为
+-  `TestClient2xQueryRetriesFanoutAfterTopologyChangeAndReleasesOldHandle`。可选 live 注入测试也连接真实 2.6，
+  在解码连接边界注入上述错误，验证真实元数据/查询句柄清理与刷新后 5 行查询成功。
+-  同 fixture 的 FIRST/LAST 窗口平局曾暴露 C/Go 差异；对照 2.6 `tLoserTree` 和 `first_dist_func_merge` /
+  `last_dist_func_merge` 后，Go 窗口 partial 现在按相同的 loser-tree 行顺序归并，并保留空 vgroup leg。`p3meters`
+  两窗结果与 CLI `[0,0]`、`[996,996]` 逐列一致。空腿、部分 FETCH 清理和 stable FILL 报文金样已有离线覆盖，P3 验收通过。
   stable 多 vgroup 窗口矩阵与分页已逐行验收。详见
   [P3 执行清单](native-client-go-port.md#p3超级表-fan-out-与全局归并)。
 - 2026-12-09：新增 ordered fan-out FETCH 故障注入回归，验证首个 vgroup FETCH 失败后，仍会向所有
   未完成句柄发送释放请求并保留主错误；这补齐一条离线错误路径，不替代协议级重定向或多 vgroup 实服验收。
+- 2026-12-10：新增 Query 编排级拓扑错误测试，覆盖 query fan-out 中途和首次 FETCH 两种注入点；并在真实
+  2.6 session 的 decoded native-conn 边界注入同类 RPC 错误，两个场景均刷新后成功返回 5 行并完成旧句柄回收。
+  对照 2.6 loser-tree/first/last merge 源码，按真实跨 leg partial 顺序合并后，窗口 FIRST/LAST tie 与 C CLI 一致。
+  全量
+  `CGO_ENABLED=0 go test ./...`、`go vet ./...`、`git diff --check` 通过。2.6 live 回归重跑 stable 聚合/排序、
+  stable FILL、普通/stable GROUP BY 与普通 FILL，均与既有 C CLI 基线逐列一致且每查询 2 FETCH；仍需在线服务端
+  自主拓扑变更可作为后续集群级压力场景，P3 的客户端重定向错误处理验收已通过。
 - 2026-12-09：`tdgo_fan2` 上 `COUNT(*)` 的稳定表过滤条件无匹配行时，C CLI 返回 0 行；Go fan-out
   原先合成一行 NULL。现当所有腿均无 partial 时返回空 Rows，live `stable-empty` 与 C 基线一致（1 次 FETCH）。
 
@@ -159,7 +225,7 @@ client 行为一致。
 `GROUP BY key ORDER BY key [ASC|DESC]` 的解析、wire groupOrderType（DESC=2）和最终排序；`f1`
 单 vgroup 的 `ORDER BY voltage DESC` 与 2.6 C CLI 一致。随后将分组键排序扩展到 stable tag，
 `meters GROUP BY group_id ORDER BY group_id DESC` 在单 vgroup 返回 6 到 1，与 C CLI 逐行一致；
-GROUP BY 跨 vgroup 对拍仍待 fixture。
+当时 GROUP BY 跨 vgroup 对拍仍待 fixture，已于 2026-12-10 用 2010 子表、3-vgroup fixture 补齐。
 
 - `go test ./...`：通过。
 - `go test -race ./...`：通过；生命周期精简后也重新检查了受影响包。

@@ -58,6 +58,8 @@ func DecodeLegacyRetrieveRsp(b []byte) (LegacyRetrieveRsp, error) {
 		return LegacyRetrieveRsp{}, fmt.Errorf("proto: legacy retrieve response has %d bytes, want %d", len(b), LegacyRetrieveRspLen)
 	}
 	r := LegacyRetrieveRsp{Extend: int8(b[0]), Rows: int32(binary.BigEndian.Uint32(b[1:])), Completed: int8(b[5]), Precision: int16(binary.BigEndian.Uint16(b[6:])), Offset: int64(binary.BigEndian.Uint64(b[8:])), Useconds: int64(binary.BigEndian.Uint64(b[16:])), Compressed: int8(b[24]), CompLen: int32(binary.BigEndian.Uint32(b[25:]))}
+	// For compressed responses compLen excludes the per-column size table,
+	// which follows the compressed column bodies in data[] (tscServer.c).
 	if r.CompLen < 0 || int64(r.CompLen) > int64(len(b)-LegacyRetrieveRspLen) {
 		return LegacyRetrieveRsp{}, fmt.Errorf("proto: legacy retrieve compressed length %d exceeds data %d", r.CompLen, len(b)-LegacyRetrieveRspLen)
 	}

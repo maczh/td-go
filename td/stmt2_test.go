@@ -1,6 +1,7 @@
 package td
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -823,4 +824,30 @@ func sameValue(got, want any) bool {
 		return ok && g == w
 	}
 	return false
+}
+
+func TestBindBatchValidationIsAtomicAndCanceledExecSendsNothing(t *testing.T) {
+	c := &Client{native: &nativeSession{}, db: "db"}
+	stmt, err := c.PrepareInsertWithOptions("insert into ? (ts, v) values (?, ?)", Stmt2Options{Interlace: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := Binding{Table: "t", Rows: [][]any{{1, 2}}}
+	if err := stmt.BindBatch(bind, Binding{Table: "t", Rows: [][]any{{1}}}); !errors.Is(err, errs.ParInvalidColumnsNum) {
+		t.Fatalf("invalid batch: %v", err)
+	}
+	if count, err := stmt.Exec(context.Background()); err != nil || count != 0 {
+		t.Fatalf("rejected bind left work behind: %d, %v", count, err)
+	}
+	if err := stmt.BindBatch(bind, bind); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if count, err := stmt.Exec(ctx); count != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled write: %d, %v", count, err)
+	}
+	if c.native.conns != nil {
+		t.Fatal("a canceled batch touched the network")
+	}
 }

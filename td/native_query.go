@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/maczh/td-go/v2/errs"
 	"github.com/maczh/td-go/v2/internal/nodesmsg"
@@ -41,7 +42,12 @@ func (c *Client) queryNative(ctx context.Context, sql string) (*Rows, error) {
 	}
 
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			n.mu.Unlock()
+		}
+	}()
 	if err := n.ensure(ctx); err != nil {
 		return nil, err
 	}
@@ -98,26 +104,50 @@ func (c *Client) queryNative(ctx context.Context, sql string) (*Rows, error) {
 	if err != nil {
 		return nil, err
 	}
-	addr, err := epAddr(vg)
+	conn, err := n.connForVgroup(ctx, vg)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := n.connFor(ctx, addr)
+	source, err := newNativeFetchSource(conn, fetchReq, dropReq)
 	if err != nil {
 		return nil, err
 	}
+	if n.hb != nil {
+		activity, cancel := context.WithCancelCause(context.Background())
+		source.activity = &nativeQueryActivity{
+			ctx: activity, cancel: cancel,
+			desc: proto.HbQueryDesc{SQL: sql, QueryID: planID, ReqRid: dropReq.RefID,
+				StartTime: time.Now().UnixMilli(), FQDN: conn.Addr()},
+			unregister: func() { n.queries.Delete(uint64(dropReq.RefID)) },
+		}
+		n.queries.Store(uint64(dropReq.RefID), source)
+		var stop func()
+		ctx, stop = source.activity.operationContext(ctx)
+		defer stop()
+	}
+	n.mu.Unlock()
+	locked = false
 	rsp, err := conn.Do(ctx, &transport.Request{Type: uint32(msgtype.SchQuery), Body: body})
 	if err != nil {
-		return nil, fmt.Errorf("td: native SELECT query node: %w", err)
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		return nil, errors.Join(fmt.Errorf("td: native SELECT query node: %w", err), source.Close())
 	}
 	if code := errs.FromWire(rsp.Code); code != errs.Success {
+		if source.activity != nil {
+			source.activity.unregister()
+		}
 		return nil, fmt.Errorf("td: native SELECT: %w", code)
 	}
 	queryRsp, err := proto.DecodeQueryTableRsp(rsp.Body)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, source.Close())
 	}
 	if code := errs.Code(queryRsp.Code); code != errs.Success {
+		if source.activity != nil {
+			source.activity.unregister()
+		}
 		if queryRsp.ExtendedError != "" {
 			return nil, fmt.Errorf("td: native SELECT: %w: %s", code, queryRsp.ExtendedError)
 		}
@@ -127,10 +157,6 @@ func (c *Client) queryNative(ctx context.Context, sql string) (*Rows, error) {
 	fields := make([]Field, len(selected))
 	for i, col := range selected {
 		fields[i] = Field{Name: col.Name, Type: col.Type, Bytes: int64(col.Bytes)}
-	}
-	source, err := newNativeFetchSource(conn, fetchReq, dropReq)
-	if err != nil {
-		return nil, err
 	}
 	return &Rows{src: source, fields: fields, precision: meta.Precision, row: -1, limit: stmt.Limit, limitSet: stmt.LimitSet}, nil
 }

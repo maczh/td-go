@@ -2,16 +2,225 @@ package td
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/maczh/td-go/v2/errs"
 	"github.com/maczh/td-go/v2/internal/par"
 	"github.com/maczh/td-go/v2/proto"
 	"github.com/maczh/td-go/v2/types"
 )
+
+type legacy2xTopologyRetryFake struct {
+	metaCalls, multiMetaCalls, queryCalls int
+	fetches                               []legacy2xFetchCall
+	failQuery, failFetch                  bool
+}
+
+type legacy2xLiveTopologyInjector struct {
+	legacy2xNativeConn
+	mode       string
+	queryCalls int
+	injected   bool
+}
+
+type legacy2xStateWindowMetaFake struct{ *legacy2xTopologyRetryFake }
+
+func (f *legacy2xStateWindowMetaFake) TableMeta(context.Context, string, bool, []byte) (proto.LegacyTableMeta, error) {
+	f.metaCalls++
+	return proto.LegacyTableMeta{TableFName: "0.demo.samples", TableType: proto.LegacyTableNormal,
+		Precision: 0, NumOfCols: 3, Uid: 101, Tid: 1,
+		Columns: []proto.LegacyField{{Name: "ts", Type: proto.LegacyTypeTime, Bytes: 8, ColId: 0},
+			{Name: "v", Type: proto.LegacyTypeInt, Bytes: 4, ColId: 1},
+			{Name: "st", Type: proto.LegacyTypeInt, Bytes: 4, ColId: 2}}}, nil
+}
+
+func (c *legacy2xLiveTopologyInjector) QueryLegacy(ctx context.Context, body []byte) (proto.LegacyQueryRsp, error) {
+	c.queryCalls++
+	if c.mode == "query" && c.queryCalls == 2 && !c.injected {
+		c.injected = true
+		return proto.LegacyQueryRsp{}, &proto.LegacyRPCError{Code: int32(errs.VndInvalidVgroupId)}
+	}
+	return c.legacy2xNativeConn.QueryLegacy(ctx, body)
+}
+
+func (c *legacy2xLiveTopologyInjector) FetchLegacy(ctx context.Context, vg int32, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
+	if c.mode == "fetch" && !free && !c.injected {
+		c.injected = true
+		return proto.LegacyRetrieveRsp{}, &proto.LegacyRPCError{Code: int32(errs.TdbTableReconfigure)}
+	}
+	return c.legacy2xNativeConn.FetchLegacy(ctx, vg, handle, free)
+}
+
+// Set TD260_NATIVE_ADDR, TD260_NATIVE_PASSWORD, and TD260_NATIVE_DB to run
+// this destructive-free live test. It injects one decoded RPC error at the
+// client/native-conn boundary while metadata, data, and released qhandles are
+// otherwise exercised against the real 2.6 server.
+func TestClient2xLiveTopologyRetryInjection(t *testing.T) {
+	addr, db := os.Getenv("TD260_NATIVE_ADDR"), os.Getenv("TD260_NATIVE_DB")
+	if addr == "" || db == "" {
+		t.Skip("set TD260_NATIVE_ADDR and TD260_NATIVE_DB for live 2.6 topology retry injection")
+	}
+	password := os.Getenv("TD260_NATIVE_PASSWORD")
+	for _, mode := range []string{"query", "fetch"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			c, err := Open2x(ctx, Config2x{Addr: addr, User: "root", Password: password, DB: db, App: "td-go-topology-injection-test"})
+			if err != nil {
+				t.Fatalf("Open2x: %v", err)
+			}
+			defer c.Close()
+			injector := &legacy2xLiveTopologyInjector{legacy2xNativeConn: c.conn, mode: mode}
+			c.conn = injector
+			rows, err := c.Query(ctx, "select ts,current from p3meters order by ts asc limit 5")
+			if err != nil {
+				t.Fatalf("Query after injected topology error: %v", err)
+			}
+			defer rows.Close()
+			count := 0
+			for rows.Next(ctx) {
+				count++
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("Rows.Err: %v", err)
+			}
+			if !injector.injected || count != 5 {
+				t.Fatalf("injected=%v rows=%d, want one injected topology error and 5 real rows", injector.injected, count)
+			}
+		})
+	}
+}
+
+func (*legacy2xTopologyRetryFake) Close() error { return nil }
+func (*legacy2xTopologyRetryFake) CreateDB(context.Context, proto.LegacyCreateDBReq) error {
+	return nil
+}
+func (*legacy2xTopologyRetryFake) DropDB(context.Context, string, bool) error { return nil }
+func (*legacy2xTopologyRetryFake) UseDB(context.Context, string) error        { return nil }
+func (*legacy2xTopologyRetryFake) CreateTable(context.Context, string, []proto.LegacyField, []proto.LegacyField, bool, string) error {
+	return nil
+}
+func (*legacy2xTopologyRetryFake) DropTable(context.Context, string, bool, bool) error { return nil }
+func (*legacy2xTopologyRetryFake) Heartbeat(context.Context) (proto.LegacyHeartbeatRsp, error) {
+	return proto.LegacyHeartbeatRsp{}, nil
+}
+func (*legacy2xTopologyRetryFake) Submit(context.Context, int32, [][]byte) (proto.LegacySubmitRsp, error) {
+	return proto.LegacySubmitRsp{}, nil
+}
+func (f *legacy2xTopologyRetryFake) TableMeta(context.Context, string, bool, []byte) (proto.LegacyTableMeta, error) {
+	f.metaCalls++
+	return proto.LegacyTableMeta{TableFName: "0.demo.meters", TableType: proto.LegacyTableSuper,
+		Precision: 0, NumOfCols: 2, NumOfTags: 1, Uid: 100, SVersion: 1,
+		Columns: []proto.LegacyField{{Name: "ts", Type: proto.LegacyTypeTime, Bytes: 8, ColId: 0}, {Name: "voltage", Type: proto.LegacyTypeInt, Bytes: 4, ColId: 1}},
+		Tags:    []proto.LegacyField{{Name: "bucket", Type: proto.LegacyTypeInt, Bytes: 4, ColId: 2}}}, nil
+}
+func (f *legacy2xTopologyRetryFake) TablesMeta(context.Context, []string) ([]proto.LegacyTableMeta, []proto.LegacyStableVgroups, error) {
+	f.multiMetaCalls++
+	return nil, []proto.LegacyStableVgroups{{Name: "0.demo.meters", VGroups: []proto.LegacyVgroup{{ID: 11}, {ID: 12}}}}, nil
+}
+func (f *legacy2xTopologyRetryFake) QueryLegacy(_ context.Context, body []byte) (proto.LegacyQueryRsp, error) {
+	f.queryCalls++
+	if len(body) < 8 {
+		return proto.LegacyQueryRsp{}, fmt.Errorf("query body too short: %d", len(body))
+	}
+	vg := int32(binary.BigEndian.Uint32(body[4:8]))
+	// Simulate topology movement after the first leg opened. The retry gets
+	// fresh metadata and both new legs succeed.
+	if f.failQuery && f.queryCalls == 2 {
+		return proto.LegacyQueryRsp{}, &proto.LegacyRPCError{Code: int32(errs.VndInvalidVgroupId)}
+	}
+	return proto.LegacyQueryRsp{QHandle: uint64(100 + vg)}, nil
+}
+func (f *legacy2xTopologyRetryFake) FetchLegacy(_ context.Context, vg int32, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
+	f.fetches = append(f.fetches, legacy2xFetchCall{vgroup: vg, handle: handle, free: free})
+	if f.failFetch && !free {
+		f.failFetch = false
+		return proto.LegacyRetrieveRsp{}, &proto.LegacyRPCError{Code: int32(errs.TdbTableReconfigure)}
+	}
+	return proto.LegacyRetrieveRsp{Completed: 1, Data: []byte{0, 0, 0, 0}}, nil
+}
+
+func TestClient2xQueryRetriesFanoutAfterTopologyChangeAndReleasesOldHandle(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		failQuery    bool
+		failFetch    bool
+		cleanupStart int
+		oldHandles   []legacy2xFetchCall
+	}{
+		{name: "query fanout", failQuery: true, oldHandles: []legacy2xFetchCall{{vgroup: 11, handle: 111, free: true}}},
+		{name: "first fetch", failFetch: true, cleanupStart: 1, oldHandles: []legacy2xFetchCall{{vgroup: 11, handle: 111, free: true}, {vgroup: 12, handle: 112, free: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &legacy2xTopologyRetryFake{failQuery: tc.failQuery, failFetch: tc.failFetch}
+			c := &Client2x{conn: fake, acctID: "0", db: "demo"}
+			rows, err := c.Query(context.Background(), "select voltage from meters")
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			for rows.Next(context.Background()) {
+				t.Fatalf("unexpected row: %#v", rows.Values())
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("Rows.Err: %v", err)
+			}
+			if fake.metaCalls != 2 || fake.multiMetaCalls != 2 || fake.queryCalls != 4 {
+				t.Fatalf("metadata calls=%d multi-meta calls=%d query calls=%d, want 2/2/4", fake.metaCalls, fake.multiMetaCalls, fake.queryCalls)
+			}
+			if len(fake.fetches) < tc.cleanupStart+len(tc.oldHandles) {
+				t.Fatalf("fetch/free calls = %#v, want old handles freed before retry", fake.fetches)
+			}
+			for i, want := range tc.oldHandles {
+				call := tc.cleanupStart + i
+				if fake.fetches[call] != want {
+					t.Fatalf("fetch/free call %d = %#v, want %#v; all calls: %#v", call, fake.fetches[call], want, fake.fetches)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacy2xWindowMergeOrderMatches26LoserTreeTies(t *testing.T) {
+	legs := [][]proto.LegacyTableRow{
+		nil, // An empty vgroup is still an input in the C losertree topology.
+		{{int64(1000), int64(0)}, {int64(2000), int64(0)}},
+		{{int64(1000), int64(996)}, {int64(2000), int64(996)}},
+	}
+	order, err := legacy2xWindowMergeOrder(legs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for _, item := range order {
+		got = append(got, item.leg)
+	}
+	want := []int{1, 2, 2, 1}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("window merge leg order = %v, want 2.6 losertree order %v", got, want)
+	}
+	for _, tc := range []struct {
+		name string
+		legs [][]proto.LegacyTableRow
+	}{
+		{name: "missing timestamp", legs: [][]proto.LegacyTableRow{{{}}}},
+		{name: "wrong timestamp type", legs: [][]proto.LegacyTableRow{{{"1000"}}}},
+		{name: "descending timestamps", legs: [][]proto.LegacyTableRow{{{int64(2)}, {int64(1)}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := legacy2xWindowMergeOrder(tc.legs); !errors.Is(err, Err2xWireFormat) {
+				t.Fatalf("legacy2xWindowMergeOrder error = %v, want Err2xWireFormat", err)
+			}
+		})
+	}
+}
 
 func TestClient2xQualify(t *testing.T) {
 	c := &Client2x{acctID: "0", db: "demo"}
@@ -36,6 +245,65 @@ func TestClient2xQualify(t *testing.T) {
 	c2 := &Client2x{acctID: "0"}
 	if _, err := c2.qualifyTable("", "tbl"); err == nil {
 		t.Fatal("unqualified table with no session db must fail")
+	}
+}
+
+func TestLegacy2xQueryRetryClassificationAndCancellation(t *testing.T) {
+	for _, code := range []errs.Code{errs.VndInvalidVgroupId, errs.TdbInvalidTableId, errs.TdbTableReconfigure} {
+		err := fmt.Errorf("query failed: %w", &proto.LegacyRPCError{Code: int32(code)})
+		if !legacy2xQueryRetryable(err) {
+			t.Errorf("code %v should be retried", code)
+		}
+	}
+	for _, err := range []error{errors.New("transport failure"), &proto.LegacyRPCError{Code: int32(errs.QryInvalidMsg)}} {
+		if legacy2xQueryRetryable(err) {
+			t.Errorf("error %v should not be retried", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := legacy2xQueryRetryWait(ctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled retry wait returned %v, want context.Canceled", err)
+	}
+}
+
+func TestRows2xRetriesTopologyFailureBeforeDeliveringRows(t *testing.T) {
+	fake := &legacy2xRetryFetchFake{}
+	retries := 0
+	r := &Rows2x{
+		conn:  fake,
+		merge: &legacy2xMerge{limit: -1, legs: []legacy2xMergeLeg{{vgroup: 1, qhandle: 10}}},
+		retry: func(_ context.Context, attempt int) (*Rows2x, error) {
+			retries++
+			if attempt != 1 {
+				return nil, fmt.Errorf("retry attempt = %d, want 1", attempt)
+			}
+			return &Rows2x{buf: []proto.LegacyTableRow{{int64(9)}}, row: -1, done: true}, nil
+		},
+	}
+	if !r.Next(context.Background()) {
+		t.Fatalf("Next = false after successful retry: %v", r.Err())
+	}
+	if retries != 1 || r.retryAttempt != 1 || r.delivered != 1 || r.Values()[0] != int64(9) {
+		t.Fatalf("retry state=%d attempt=%d delivered=%d row=%v, want one retry at attempt 1 and [9]", retries, r.retryAttempt, r.delivered, r.Values())
+	}
+	if len(fake.calls) != 2 || fake.calls[0] != (legacy2xFetchCall{vgroup: 1, handle: 10}) ||
+		fake.calls[1] != (legacy2xFetchCall{vgroup: 1, handle: 10, free: true}) {
+		t.Fatalf("failed query handle was not released before retry: %#v", fake.calls)
+	}
+}
+
+func TestRows2xDoesNotRetryTopologyFailureAfterDeliveringRows(t *testing.T) {
+	retries := 0
+	r := &Rows2x{delivered: 1, retryAttempt: 0, retry: func(context.Context, int) (*Rows2x, error) {
+		retries++
+		return nil, nil
+	}}
+	if r.fail(context.Background(), &proto.LegacyRPCError{Code: int32(errs.VndInvalidVgroupId)}) {
+		t.Fatal("fail unexpectedly advanced rows")
+	}
+	if retries != 0 {
+		t.Fatalf("retry invoked %d times after a row was delivered, want 0", retries)
 	}
 }
 
@@ -159,7 +427,7 @@ func TestRows2xFailJoinsFetchAndReleaseErrors(t *testing.T) {
 	cleanupErr := errors.New("release failed")
 	fake := &legacy2xFetchFake{err: cleanupErr}
 	r := &Rows2x{conn: fake, subs: []legacy2xSub{{vgroup: 2, qhandle: 20}}}
-	if r.fail(fetchErr) {
+	if r.fail(context.Background(), fetchErr) {
 		t.Fatal("fail unexpectedly advanced rows")
 	}
 	if !errors.Is(r.Err(), fetchErr) || !errors.Is(r.Err(), cleanupErr) {
@@ -173,6 +441,22 @@ func TestRows2xFailJoinsFetchAndReleaseErrors(t *testing.T) {
 type legacy2xMidFetchFailFake struct {
 	calls []legacy2xFetchCall
 	reads int
+}
+
+type legacy2xRetryFetchFake struct {
+	calls []legacy2xFetchCall
+}
+
+func (*legacy2xRetryFetchFake) QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error) {
+	return proto.LegacyQueryRsp{}, errors.New("unexpected query request")
+}
+
+func (f *legacy2xRetryFetchFake) FetchLegacy(_ context.Context, vgroup int32, handle uint64, free bool) (proto.LegacyRetrieveRsp, error) {
+	f.calls = append(f.calls, legacy2xFetchCall{vgroup: vgroup, handle: handle, free: free})
+	if free {
+		return proto.LegacyRetrieveRsp{Completed: 1}, nil
+	}
+	return proto.LegacyRetrieveRsp{}, &proto.LegacyRPCError{Code: int32(errs.VndInvalidVgroupId)}
 }
 
 type legacy2xEmptyThenFailFake struct {
@@ -524,5 +808,35 @@ func TestLegacyStateWindowAggregateSupported(t *testing.T) {
 		if got := legacyStateWindowAggregateSupported(tc.name); got != tc.want {
 			t.Errorf("legacyStateWindowAggregateSupported(%q) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestLegacyStateWindowFunctionSupported(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"count", true}, {"sum", true}, {"avg", true}, {"stddev", true},
+		{"min", true}, {"max", true}, {"first", true}, {"last", true},
+		{"spread", true}, {"twa", true}, {"diff", true}, {"derivative", true},
+		{"elapsed", true}, {"rate", true}, {"irate", true}, {"percentile", true},
+		{"apercentile", true}, {"mode", true}, {"hyperloglog", true},
+		{"leastsquares", true}, {"top", true}, {"bottom", true},
+		{"last_row", false}, {"state_count", false}, {"state_duration", false},
+	} {
+		if got := legacyStateWindowFunctionSupported(tc.name); got != tc.want {
+			t.Errorf("legacyStateWindowFunctionSupported(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestLegacyStateWindowLastRowRejectedBeforeNativeQuery(t *testing.T) {
+	fake := &legacy2xStateWindowMetaFake{legacy2xTopologyRetryFake: &legacy2xTopologyRetryFake{}}
+	c := &Client2x{conn: fake, acctID: "0", db: "demo"}
+	if _, err := c.Query(context.Background(), "select last_row(v) from samples state_window(st)"); !errors.Is(err, Err2xOutsideSubset) {
+		t.Fatalf("STATE_WINDOW LAST_ROW error = %v, want Err2xOutsideSubset", err)
+	}
+	if fake.queryCalls != 0 {
+		t.Fatalf("STATE_WINDOW LAST_ROW sent %d native query requests, want none", fake.queryCalls)
 	}
 }

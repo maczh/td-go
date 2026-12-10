@@ -1,5 +1,10 @@
 # TDengine 2.6 兼容性实测（td-go driver）
 
+> 本文主体是 2026-12-05 的兼容性快照。其后新增的 P2/P3、管理 API 和跨 vgroup 验收，
+> 以及 2.6 列压缩 FETCH 的实现/验收状态，以 [里程碑记录](milestone-status.md) 和
+> [native client 移植状态](native-client-go-port.md) 为准。下文出现“未复刻/未完成”时，
+> 表示该快照日期的状态，不代表当前代码状态。
+
 实测对象：`tdengine/tdengine:2.6.0.12` Docker 容器（本机 `td-go-td260`，宿主端口
 6330→6030 native / 6341→6041 adapter），2026-12-05。
 

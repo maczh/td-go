@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maczh/td-go/v2/errs"
 	"github.com/maczh/td-go/v2/internal/par"
 	"github.com/maczh/td-go/v2/proto"
 	"github.com/maczh/td-go/v2/types"
@@ -37,10 +38,26 @@ type Config2x struct {
 // the rest. It is not safe for concurrent use; the 2.x RPC correlation is a
 // 16-bit transaction id on one socket, so one session serves one worker.
 type Client2x struct {
-	conn      *proto.LegacyConn
+	conn      legacy2xNativeConn
 	acctID    string
 	serverVer string
 	db        string
+	closed    bool
+}
+
+type legacy2xNativeConn interface {
+	Close() error
+	CreateDB(context.Context, proto.LegacyCreateDBReq) error
+	DropDB(context.Context, string, bool) error
+	UseDB(context.Context, string) error
+	CreateTable(context.Context, string, []proto.LegacyField, []proto.LegacyField, bool, string) error
+	DropTable(context.Context, string, bool, bool) error
+	Heartbeat(context.Context) (proto.LegacyHeartbeatRsp, error)
+	Submit(context.Context, int32, [][]byte) (proto.LegacySubmitRsp, error)
+	TableMeta(context.Context, string, bool, []byte) (proto.LegacyTableMeta, error)
+	TablesMeta(context.Context, []string) ([]proto.LegacyTableMeta, []proto.LegacyStableVgroups, error)
+	QueryLegacy(context.Context, []byte) (proto.LegacyQueryRsp, error)
+	FetchLegacy(context.Context, int32, uint64, bool) (proto.LegacyRetrieveRsp, error)
 }
 
 // legacyClientVersion is the build the 2.6 mnode accepts on the wire: the
@@ -102,10 +119,22 @@ func Open2x(ctx context.Context, cfg Config2x) (*Client2x, error) {
 
 // Close shuts the TCP session. Idempotent.
 func (c *Client2x) Close() error {
-	if c == nil || c.conn == nil {
+	if c == nil || c.conn == nil || c.closed {
 		return nil
 	}
+	c.closed = true
 	return c.conn.Close()
+}
+
+// Err reports when the TCP session can no longer carry a request.
+func (c *Client2x) Err() error {
+	if c == nil || c.conn == nil || c.closed {
+		return ErrClosed
+	}
+	if conn, ok := c.conn.(interface{ Connected() bool }); ok && !conn.Connected() {
+		return ErrClosed
+	}
+	return nil
 }
 
 // AccountID is the account string the mnode returned at CONNECT; 2.x names on
@@ -136,17 +165,20 @@ func (c *Client2x) DB() string {
 // Ping issues the CM_HEARTBEAT keep-alive: the call the C client's activity
 // timer repeats, and what keeps SHOW CONNECTIONS honest about this session.
 func (c *Client2x) Ping(ctx context.Context) error {
-	if c == nil || c.conn == nil {
-		return ErrClosed
+	if err := c.Err(); err != nil {
+		return err
 	}
-	_, err := c.conn.Heartbeat(ctx)
+	rsp, err := c.conn.Heartbeat(ctx)
+	if err == nil && rsp.KillConnection {
+		return errors.Join(errs.TscDisconnected, c.Close())
+	}
 	return err
 }
 
 // Use switches the session database so unqualified names resolve against it.
 func (c *Client2x) Use(ctx context.Context, db string) error {
-	if c == nil || c.conn == nil {
-		return ErrClosed
+	if err := c.Err(); err != nil {
+		return err
 	}
 	if err := c.conn.UseDB(ctx, c.qualifyDB(db)); err != nil {
 		return err
@@ -186,11 +218,11 @@ func (c *Client2x) qualifyTable(db, table string) (string, error) {
 	return c.acctID + "." + db + "." + table, nil
 }
 
-// Exec runs a statement in the 2.x native subset (CREATE/DROP DATABASE,
-// DROP TABLE, INSERT) and returns the affected row count.
+// Exec runs a write in the 2.x native subset and returns the affected row
+// count. This includes timestamp-range DELETE for tables and supertables.
 func (c *Client2x) Exec(ctx context.Context, sql string) (int64, error) {
-	if c == nil || c.conn == nil {
-		return 0, ErrClosed
+	if err := c.Err(); err != nil {
+		return 0, err
 	}
 	switch {
 	case par.IsDatabaseStatement(sql):
@@ -224,6 +256,9 @@ func (c *Client2x) Exec(ctx context.Context, sql string) (int64, error) {
 			}
 		}
 		return 0, nil
+
+	case par.IsDeleteStatement(sql):
+		return c.execDelete(ctx, sql)
 
 	case par.IsInsertStatement(sql):
 		return c.execInsert(ctx, sql)
@@ -670,6 +705,9 @@ func legacyFillPlan(stmt *par.SelectStatement, win *proto.LegacyQueryWindow, fie
 // CreateTable issues CM_CREATE_TABLE for a normal table. 2.x CREATE TABLE SQL
 // has no parser in this driver yet, so schema-based creation is structured.
 func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.LegacyField) error {
+	if err := c.Err(); err != nil {
+		return err
+	}
 	full, err := c.qualifyTable("", table)
 	if err != nil {
 		return err
@@ -677,14 +715,19 @@ func (c *Client2x) CreateTable(ctx context.Context, table string, cols []proto.L
 	return c.conn.CreateTable(ctx, full, cols, nil, false, "")
 }
 
-// Query runs a SELECT from the 2.x native subset and streams the projected
-// rows; read to the end or Close. A normal or child table is one vnode query;
-// a super table fans out into one SQueryTableMsg per vnode group (captured
-// byte-for-byte from the C client), fetched sequentially on the same session.
-// The C client applies ORDER BY ts DESC and LIMIT across a global merge of the
-// per-vgroup streams, which this sequential subset cannot reproduce, so those
-// forms are refused rather than answered with a row superset.
+// Query streams rows from the 2.x native SELECT and SHOW subsets. Read to
+// the end or call Close. A normal or child table SELECT uses one vnode query.
+// Stable queries fan out to the table's vgroups. Ordered scans use a global
+// timestamp merge, and grouped aggregates merge per-vgroup partial rows before
+// exposing their results. Query start and pre-first-row topology errors may
+// refresh metadata and retry within a bounded budget.
 func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
+	if err := c.Err(); err != nil {
+		return nil, err
+	}
+	if par.IsShowStatement(sql) {
+		return c.queryShow(ctx, sql)
+	}
 	stmt, err := par.ParseSimpleSelect(sql)
 	if err != nil {
 		if errors.Is(err, par.ErrOutsideNativeSubset) {
@@ -696,11 +739,57 @@ func (c *Client2x) Query(ctx context.Context, sql string) (*Rows2x, error) {
 	if err != nil {
 		return nil, err
 	}
-	meta, err := c.conn.TableMeta(ctx, full, false, nil)
-	if err != nil {
-		return nil, err
+	return c.querySelectRetry(ctx, sql, stmt, full, 0)
+}
+
+func (c *Client2x) querySelectRetry(ctx context.Context, sql string, stmt *par.SelectStatement, full string, startAttempt int) (*Rows2x, error) {
+	for attempt := startAttempt; ; attempt++ {
+		meta, err := c.conn.TableMeta(ctx, full, false, nil)
+		if err == nil {
+			var rows *Rows2x
+			rows, err = c.querySelect(ctx, sql, stmt, full, meta, nil, false)
+			if err == nil {
+				rows.retryAttempt = attempt
+				rows.retry = func(ctx context.Context, nextAttempt int) (*Rows2x, error) {
+					return c.querySelectRetry(ctx, sql, stmt, full, nextAttempt)
+				}
+				return rows, nil
+			}
+		}
+		if attempt >= legacy2xQueryRetryLimit || !legacy2xQueryRetryable(err) {
+			return nil, err
+		}
+		if err := legacy2xQueryRetryWait(ctx, attempt); err != nil {
+			return nil, errors.Join(err, ctx.Err())
+		}
 	}
-	return c.querySelect(ctx, sql, stmt, full, meta, nil, false)
+}
+
+const legacy2xQueryRetryLimit = 2
+
+func legacy2xQueryRetryable(err error) bool {
+	var rpcErr *proto.LegacyRPCError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	switch rpcErr.Code {
+	case int32(errs.VndInvalidVgroupId), int32(errs.TdbInvalidTableId), int32(errs.TdbTableReconfigure):
+		return true
+	default:
+		return false
+	}
+}
+
+func legacy2xQueryRetryWait(ctx context.Context, attempt int) error {
+	delay := time.Duration(attempt+1) * 25 * time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // legacyStateWindowTypeSupported mirrors validateStateWindowNode in the 2.6
@@ -722,7 +811,7 @@ func legacyStateWindowTypeSupported(t uint8) bool {
 // and result shapes are covered.
 func legacyStateWindowFunctionSupported(name string) bool {
 	switch name {
-	case "count", "sum", "avg", "stddev", "min", "max", "first", "last", "last_row", "spread", "twa", "diff", "derivative", "elapsed", "rate", "irate", "percentile", "apercentile", "mode", "hyperloglog", "leastsquares", "top", "bottom":
+	case "count", "sum", "avg", "stddev", "min", "max", "first", "last", "spread", "twa", "diff", "derivative", "elapsed", "rate", "irate", "percentile", "apercentile", "mode", "hyperloglog", "leastsquares", "top", "bottom":
 		return true
 	default:
 		return false
@@ -757,7 +846,7 @@ func (c *Client2x) legacySelectVgroups(ctx context.Context, full string) ([]prot
 
 // stddevMean marks the internal AVG round, which uses the caller's vgroups
 // and preserves an empty result.
-func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.SelectStatement, full string, meta proto.LegacyTableMeta, vgroups []proto.LegacyVgroup, stddevMean bool) (*Rows2x, error) {
+func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.SelectStatement, full string, meta proto.LegacyTableMeta, vgroups []proto.LegacyVgroup, stddevMean bool) (result *Rows2x, retErr error) {
 	stable := meta.TableType == proto.LegacyTableSuper
 	if stmt.Scalar != nil && (stable || len(stmt.Aggs) > 0 || len(stmt.GroupBy) > 0 || stmt.AllColumns ||
 		stmt.IntervalSet || stmt.SessionGap != "" || stmt.StateWindowColumn != "" || stmt.FillSet) {
@@ -1358,7 +1447,10 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 	// Until a streaming Rows2x takes ownership, release live legs on early
 	// planner or aggregate-fetch failure.
 	defer func() {
-		_ = (&Rows2x{conn: c.conn, subs: subs}).Close()
+		if retErr != nil && len(subs) != 0 {
+			cleanupErr := (&Rows2x{conn: c.conn, subs: subs}).releaseActive()
+			retErr = errors.Join(retErr, cleanupErr)
+		}
 	}()
 	// tscCreateSTableSubquery rewrites the ordered fan-out window: every vnode
 	// gets limit+offset rows and no offset; the client skips offset globally.
@@ -1562,6 +1654,7 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 			groups := map[int64]*swGroup{}
 			var tss []int64
 			fetches := 0
+			legRows := make([][]proto.LegacyTableRow, len(subs))
 			for i := range subs {
 				s := &subs[i]
 				for {
@@ -1575,49 +1668,52 @@ func (c *Client2x) querySelect(ctx context.Context, sql string, stmt *par.Select
 					if err != nil {
 						return nil, err
 					}
-					for _, row := range rows {
-						ts, ok := row[0].(int64)
-						if !ok {
-							return nil, fmt.Errorf("td: window row has a %T ts cell: %w", row[0], Err2xWireFormat)
-						}
-						g := groups[ts]
-						if g == nil {
-							// Every mean window adds one 16-byte (mean, key)
-							// pair per aggregate in the second-round query body.
-							if stddevMean && (int64(len(groups))+1)*int64(len(aggIdxs))*16 > proto.LegacyQueryBodyLimit {
-								return nil, fmt.Errorf("td: stddev window means exceed the 16 MiB legacy query body limit")
-							}
-							g = &swGroup{accs: make([]legacy2xAggAcc, len(decodeCols))}
-							for _, i := range aggIdxs {
-								g.accs[i].col = decodeCols[i]
-							}
-							groups[ts] = g
-							tss = append(tss, ts)
-						}
-						for _, i := range aggIdxs {
-							if err := g.accs[i].add(row[i]); err != nil {
-								return nil, err
-							}
-						}
-						if winTbIdx >= 0 && winSrcIdx >= 0 {
-							b, err := partialBytes(row[winSrcIdx])
-							if err != nil {
-								return nil, err
-							}
-							n := int(decodeCols[winSrcIdx].ColBytes)
-							if len(b) >= n+16 && b[n] == ',' {
-								pt := int64(binary.LittleEndian.Uint64(b[n+8:]))
-								better := !g.bset ||
-									(decodeCols[winSrcIdx].Fn == proto.LegacyFuncFirstDst && pt < g.bt) ||
-									(decodeCols[winSrcIdx].Fn == proto.LegacyFuncLastDst && pt > g.bt)
-								if better {
-									g.tb, g.bt, g.bset = row[winTbIdx], pt, true
-								}
-							}
-						}
-					}
+					legRows[i] = append(legRows[i], rows...)
 					if rsp.Completed != 0 {
 						break
+					}
+				}
+			}
+			rowOrder, err := legacy2xWindowMergeOrder(legRows)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range rowOrder {
+				row := legRows[ref.leg][ref.row]
+				ts := row[0].(int64) // validated by legacy2xWindowMergeOrder
+				g := groups[ts]
+				if g == nil {
+					// Every mean window adds one 16-byte (mean, key)
+					// pair per aggregate in the second-round query body.
+					if stddevMean && (int64(len(groups))+1)*int64(len(aggIdxs))*16 > proto.LegacyQueryBodyLimit {
+						return nil, fmt.Errorf("td: stddev window means exceed the 16 MiB legacy query body limit")
+					}
+					g = &swGroup{accs: make([]legacy2xAggAcc, len(decodeCols))}
+					for _, i := range aggIdxs {
+						g.accs[i].col = decodeCols[i]
+					}
+					groups[ts] = g
+					tss = append(tss, ts)
+				}
+				for _, i := range aggIdxs {
+					if err := g.accs[i].add(row[i]); err != nil {
+						return nil, err
+					}
+				}
+				if winTbIdx >= 0 && winSrcIdx >= 0 {
+					b, err := partialBytes(row[winSrcIdx])
+					if err != nil {
+						return nil, err
+					}
+					n := int(decodeCols[winSrcIdx].ColBytes)
+					if len(b) >= n+16 && b[n] == ',' {
+						pt := int64(binary.LittleEndian.Uint64(b[n+8:]))
+						better := !g.bset ||
+							(decodeCols[winSrcIdx].Fn == proto.LegacyFuncFirstDst && pt < g.bt) ||
+							(decodeCols[winSrcIdx].Fn == proto.LegacyFuncLastDst && pt > g.bt)
+						if better {
+							g.tb, g.bt, g.bset = row[winTbIdx], pt, true
+						}
 					}
 				}
 			}
@@ -2368,6 +2464,12 @@ func (ac *legacy2xAggAcc) finish() any {
 		}
 		return legacy2xHLLCount(ac.hll)
 	case proto.LegacyFuncMode:
+		if ac.col.Type == int16(proto.LegacyTypeBinary) {
+			// 2.6's generic stable merge leaves MODE's BINARY partial without
+			// a typed final value; taos CLI returns NULL even when each vnode
+			// partial has a mode candidate.
+			return nil
+		}
 		if len(ac.modeOrder) == 0 {
 			return nil
 		}
@@ -3080,20 +3182,19 @@ func select2xAggs(stmt *par.SelectStatement, meta proto.LegacyTableMeta) ([]prot
 			percentD = a.Percent
 			name = a.Func + "(" + a.Col + "," + strconv.FormatFloat(a.Percent, 'g', -1, 64) + ")"
 		case "mode":
-			// Stable mode is accepted by the 2.6 C client and emits a variable-
-			// length BINARY frequency table. The C CLI on the current fixture
-			// returns NULL for both a child and its stable even when the vnode
-			// partial contains values, so this path stays fail-closed until its
-			// client-side result semantics are pinned by a usable golden.
-			if stable {
-				return nil, nil, fmt.Errorf("td: stable MODE result does not match the 2.6 C client baseline: %w", Err2xOutsideSubset)
-			}
+			// Stable mode emits a variable-length BINARY frequency table. The
+			// 2.6 client sizes it using MAX_MODE_INNER_RESULT_SIZE (1 MiB), then
+			// exposes NULL after the generic stable global merge; preserve that
+			// observed result while still validating each vnode partial.
 			// mode(ts) is barred client-side (tscSQLParser.c msg29).
 			if operand.ColId == 0 && operand.Type == proto.LegacyTypeTime {
 				return nil, nil, fmt.Errorf("td: the 2.6 client rejects mode over the primary timestamp: %w", Err2xOutsideSubset)
 			}
 			fn = proto.LegacyFuncMode
 			res, resBytes = int16(operand.Type), int32(operand.Bytes)
+			if stable {
+				res, resBytes = int16(proto.LegacyTypeBinary), legacy2xModePartialBytes(int32(operand.Bytes))
+			}
 			finT, finB = operand.Type, int32(operand.Bytes)
 			name = "mode(" + a.Col + ")"
 		case "hyperloglog":
@@ -3579,6 +3680,7 @@ type legacy2xFetcher interface {
 }
 
 type Rows2x struct {
+	show      *legacyShowRows
 	conn      legacy2xFetcher
 	subs      []legacy2xSub
 	sub       int
@@ -3595,12 +3697,15 @@ type Rows2x struct {
 	// seq switches iteration to the super-table LIMIT-only sequential form.
 	seq *legacy2xSeq
 
-	buf    []proto.LegacyTableRow
-	row    int
-	done   bool
-	fetch  int
-	err    error
-	closed bool
+	buf          []proto.LegacyTableRow
+	row          int
+	done         bool
+	fetch        int
+	err          error
+	closed       bool
+	delivered    int
+	retryAttempt int
+	retry        func(context.Context, int) (*Rows2x, error)
 }
 
 // Fetches is the number of FETCH requests issued so far. A result that spanned
@@ -3620,6 +3725,17 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 	if r.err != nil || r.closed {
 		return false
 	}
+	if err := ctx.Err(); err != nil {
+		return r.fail(ctx, err)
+	}
+	ok := r.next(ctx)
+	if ok {
+		r.delivered++
+	}
+	return ok
+}
+
+func (r *Rows2x) next(ctx context.Context) bool {
 	if r.merge != nil {
 		return r.nextMerged(ctx)
 	}
@@ -3634,6 +3750,33 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 		if r.done {
 			return false
 		}
+		if r.show != nil {
+			rsp, err := r.show.conn.ShowRows(ctx, r.show.handle)
+			if err != nil {
+				return r.fail(ctx, err)
+			}
+			r.fetch++
+			r.done = rsp.Completed != 0
+			if rsp.Rows == 0 && !r.done {
+				// Profile SHOW may estimate rows from the connection count
+				// even when no connections have queries or streams.
+				r.err = r.releaseActive()
+				r.done = true
+				r.buf = nil
+				r.row = -1
+				return false
+			}
+			rows, err := proto.DecodeLegacyShowRows(rsp.Data, r.show.columns, rsp.Rows)
+			if err != nil {
+				return r.fail(ctx, err)
+			}
+			r.buf = r.buf[:0]
+			for _, row := range rows {
+				r.buf = append(r.buf, proto.LegacyTableRow(row))
+			}
+			r.row = -1
+			continue
+		}
 		for r.sub < len(r.subs) && r.subs[r.sub].done {
 			r.sub++
 		}
@@ -3644,18 +3787,18 @@ func (r *Rows2x) Next(ctx context.Context) bool {
 		s := &r.subs[r.sub]
 		rsp, err := r.conn.FetchLegacy(ctx, s.vgroup, s.qhandle, false)
 		if err != nil {
-			return r.fail(err)
+			return r.fail(ctx, err)
 		}
 		r.fetch++
 		s.done = rsp.Completed != 0
 		rows, _, err := proto.DecodeLegacyProjectionRows(rsp, r.cols)
 		if err != nil {
-			return r.fail(err)
+			return r.fail(ctx, err)
 		}
 		if r.hiddenPrefix > 0 {
 			for i, row := range rows {
 				if len(row) < r.hiddenPrefix {
-					return r.fail(fmt.Errorf("td: grouped row has %d columns, cannot omit %d hidden keys: %w", len(row), r.hiddenPrefix, Err2xWireFormat))
+					return r.fail(ctx, fmt.Errorf("td: grouped row has %d columns, cannot omit %d hidden keys: %w", len(row), r.hiddenPrefix, Err2xWireFormat))
 				}
 				rows[i] = row[r.hiddenPrefix:]
 			}
@@ -3701,13 +3844,13 @@ func (r *Rows2x) nextSeq(ctx context.Context) bool {
 		if s.next > 0 && !s.legDone {
 			rsp, err := r.conn.FetchLegacy(ctx, s.vgroup, s.qhandle, false)
 			if err != nil {
-				return r.fail(err)
+				return r.fail(ctx, err)
 			}
 			r.fetch++
 			s.legDone = rsp.Completed != 0
 			rows, _, err := proto.DecodeLegacyProjectionRows(rsp, r.cols)
 			if err != nil {
-				return r.fail(err)
+				return r.fail(ctx, err)
 			}
 			r.buf, r.row = rows, -1
 			continue
@@ -3725,11 +3868,11 @@ func (r *Rows2x) nextSeq(ctx context.Context) bool {
 		s.firstOffset = 0
 		body, err := proto.EncodeLegacyQuery(in)
 		if err != nil {
-			return r.fail(err)
+			return r.fail(ctx, err)
 		}
 		qr, err := r.conn.QueryLegacy(ctx, body)
 		if err != nil {
-			return r.fail(err)
+			return r.fail(ctx, err)
 		}
 		s.vgroup, s.qhandle, s.legDone = vg, qr.QHandle, false
 	}
@@ -3763,7 +3906,7 @@ func (r *Rows2x) nextMerged(ctx context.Context) bool {
 		return false
 	}
 	if err := ctx.Err(); err != nil {
-		return r.fail(err)
+		return r.fail(ctx, err)
 	}
 	if m.limit >= 0 && m.emitted >= m.limit {
 		r.done = true
@@ -3773,20 +3916,20 @@ func (r *Rows2x) nextMerged(ctx context.Context) bool {
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return r.fail(err)
+			return r.fail(ctx, err)
 		}
 		for i := range m.legs {
 			l := &m.legs[i]
 			for !l.done && len(l.queue) == 0 {
 				rsp, err := r.conn.FetchLegacy(ctx, l.vgroup, l.qhandle, false)
 				if err != nil {
-					return r.fail(err)
+					return r.fail(ctx, err)
 				}
 				r.fetch++
 				l.done = rsp.Completed != 0
 				rows, _, err := proto.DecodeLegacyProjectionRows(rsp, m.cols)
 				if err != nil {
-					return r.fail(err)
+					return r.fail(ctx, err)
 				}
 				l.queue = append(l.queue, rows...)
 			}
@@ -3800,7 +3943,7 @@ func (r *Rows2x) nextMerged(ctx context.Context) bool {
 			row := m.legs[i].queue[0]
 			ts, err := legacy2xMergeTs(row, m.tsIdx)
 			if err != nil {
-				return r.fail(err)
+				return r.fail(ctx, err)
 			}
 			if best < 0 {
 				best, bestTS = i, ts
@@ -3860,10 +4003,26 @@ func (r *Rows2x) Err() error {
 
 // fail records an iteration error and releases any query handles that were
 // still active when FETCH, query dispatch, or block decoding failed.
-func (r *Rows2x) fail(err error) bool {
+func (r *Rows2x) fail(ctx context.Context, err error) bool {
 	r.err = err
-	if cleanupErr := r.releaseActive(); cleanupErr != nil {
+	cleanupErr := r.releaseActive()
+	if cleanupErr != nil {
 		r.err = errors.Join(err, cleanupErr)
+	}
+	if cleanupErr == nil && ctx.Err() == nil && r.delivered == 0 && r.retry != nil &&
+		r.retryAttempt < legacy2xQueryRetryLimit && legacy2xQueryRetryable(err) {
+		fetches := r.fetch
+		nextAttempt := r.retryAttempt + 1
+		next, retryErr := r.retry(ctx, nextAttempt)
+		if retryErr == nil && next != nil {
+			*r = *next
+			r.fetch += fetches
+			r.retryAttempt = nextAttempt
+			return r.next(ctx)
+		}
+		if retryErr != nil {
+			r.err = errors.Join(err, retryErr)
+		}
 	}
 	return false
 }
@@ -3885,11 +4044,12 @@ func (r *Rows2x) Close() error {
 			r.merge.legs[i].queue = nil
 		}
 	}
-	r.done = true
 	// releaseActive must run before merge/seq are cleared: those structures
 	// contain the handles for fan-out and sequential queries.
-	if err := r.releaseActive(); err != nil {
-		r.err = err
+	err := r.releaseActive()
+	r.done = true
+	if err != nil {
+		r.err = errors.Join(r.err, err)
 		return err
 	}
 	r.merge = nil
@@ -3898,6 +4058,16 @@ func (r *Rows2x) Close() error {
 }
 
 func (r *Rows2x) releaseActive() error {
+	if r.show != nil {
+		show := r.show
+		r.show = nil
+		if r.done || show.handle == 0 {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return show.conn.FreeShow(ctx, show.handle)
+	}
 	var active []legacy2xSub
 	seen := make(map[[2]uint64]struct{})
 	add := func(s legacy2xSub) {

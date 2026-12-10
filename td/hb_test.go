@@ -1,6 +1,7 @@
 package td
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -251,8 +252,13 @@ func TestHeartbeatReportsItsConnection(t *testing.T) {
 			}
 			// The fields the driver has no answer for yet must stay empty rather than be guessed: an
 			// invented user IP or connector string lands in information_schema as if the operator set it.
-			if len(r.Info) != 0 {
-				t.Errorf("info carries %d entries, want none until there is a cache, a txn or a consumer", len(r.Info))
+			if !e.s.Version().AtLeast34() {
+				want := proto.HeartbeatUserAuth(faked.DefaultUser)
+				if len(r.Info) != 1 || r.Info[0].Key != want.Key || !bytes.Equal(r.Info[0].Value, want.Value) {
+					t.Errorf("legacy heartbeat auth info = %v, want user auth version request", r.Info)
+				}
+			} else if len(r.Info) != 0 {
+				t.Errorf("3.4 heartbeat has unexpected keyed info: %v", r.Info)
 			}
 			if r.UserIP != 0 || r.UserApp != "" || r.ConnInfo != "" || r.DualIP != (proto.HbIPRange{}) {
 				t.Error("a report filled in a user-declared field td-go has no value for")
@@ -606,4 +612,59 @@ func TestHeartbeatWithoutHandlerIsRefused(t *testing.T) {
 		t.Errorf("a refused heartbeat marked the session dead: %v", e.state().err)
 	}
 	e.waitBatches(2)
+}
+
+func TestNativeHeartbeatReauthenticatesAfterPasswordChange(t *testing.T) {
+	e := startHb(t, faked.Config{Version: faked.DefaultVersion}, 20*time.Millisecond, wideDB)
+	start := e.dialAndReport()
+	c := &Client{native: e.n, db: "wr"}
+	e.s.SetHb(faked.HbPolicy{Kill: proto.KillConnAuth})
+	e.until(2*time.Second, "password change", func() bool { return errors.Is(c.Err(), errs.MndAuthFailure) })
+	e.s.SetHb(faked.HbPolicy{})
+	if err := c.ReauthenticateNative(e.ctx(), "incorrect"); err == nil || !errors.Is(c.Err(), errs.MndAuthFailure) {
+		t.Fatalf("failed reauthentication returned %v and left session error %v", err, c.Err())
+	}
+	if err := c.ReauthenticateNative(e.ctx(), faked.DefaultPassword); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Err(); err != nil {
+		t.Fatal(err)
+	}
+	e.until(2*time.Second, "replacement heartbeat loop", func() bool {
+		s := e.state()
+		return s.loop != nil && s.loop != start.loop && s.live
+	})
+}
+
+func TestNativeHeartbeatKillDropsRegisteredQueryOnce(t *testing.T) {
+	e := startHb(t, faked.Config{Version: faked.DefaultVersion}, 20*time.Millisecond, wideDB)
+	e.dialAndReport()
+	const rid = 11
+	fetch := proto.ResFetchReq{VGroupID: 3, SID: 1, QueryID: 2, TaskID: 4, ClientID: 5}
+	drop := proto.TaskDropReq{VGroupID: 3, SID: 1, QueryID: 2, TaskID: 4, ClientID: 5, RefID: rid}
+	conn := &fetchSequenceConn{}
+	source, err := newNativeFetchSource(conn, fetch, drop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, kill := context.WithCancelCause(context.Background())
+	source.activity = &nativeQueryActivity{
+		ctx: ctx, cancel: kill, desc: proto.HbQueryDesc{ReqRid: rid, SQL: "select * from wide"},
+		unregister: func() { e.n.queries.Delete(uint64(rid)) },
+	}
+	e.n.queries.Store(uint64(rid), source)
+	e.s.SetHb(faked.HbPolicy{KillRid: rid})
+	e.until(2*time.Second, "heartbeat kill", func() bool { return errors.Is(context.Cause(ctx), errs.TscQueryKilled) })
+	rows := &Rows{src: source}
+	if rows.Next(context.Background()) || !errors.Is(rows.Err(), errs.TscQueryKilled) {
+		t.Fatalf("Next after KILL QUERY returned %v", rows.Err())
+	}
+	for i := 0; i < 2; i++ {
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(conn.requests) != 1 || conn.requests[0].Type != uint32(msgtype.SchDropTask) {
+		t.Fatalf("got %d RPCs after KILL QUERY and Close", len(conn.requests))
+	}
 }

@@ -5,9 +5,7 @@
 // source/common/src/tdataformat.c:6505, :6634), field for field, so that a frame td-go builds is
 // byte-identical to one libtaos builds.
 //
-// Only the columnar body (SUBMIT_REQ_COLUMN_DATA_FORMAT) is implemented: it is what a raw-block write
-// and a stmt2 bind both produce. The row form beside it needs the SRow serializer and arrives with its
-// own milestone.
+// Columnar bodies are used for raw blocks and default binds. SetRowFormat selects SRow bodies.
 
 package proto
 
@@ -134,6 +132,10 @@ type TableData struct {
 	// Columns are the data columns, in the order the schema lists them. Their count is encoded,
 	// so a column the rows say nothing about may be left out entirely.
 	Columns []Column
+
+	rows      []byte
+	rowCount  int
+	rowFormat bool
 }
 
 // SubmitReq is one vgroup's worth of writes, which is the unit the native protocol sends: the
@@ -225,7 +227,10 @@ func (c *Column) check() error {
 // uids and the schema version, the columns, then ctimeMs (tmsg.c:24087-24142).
 func (t *TableData) encode(e *wire.Encoder) {
 	e.Start()
-	flags := int32(submitColumnData | submitVersion<<8)
+	flags := int32(submitVersion << 8)
+	if !t.rowFormat {
+		flags |= submitColumnData
+	}
 	if t.AutoCreate != nil {
 		flags |= submitAutoCreate
 	}
@@ -238,9 +243,14 @@ func (t *TableData) encode(e *wire.Encoder) {
 	e.I64(t.SUID)
 	e.I64(t.UID)
 	e.I32v(t.SVer)
-	e.U64v(uint64(len(t.Columns)))
-	for i := range t.Columns {
-		t.Columns[i].encode(e)
+	if t.rowFormat {
+		e.U64v(uint64(t.rowCount))
+		e.Raw(t.rows)
+	} else {
+		e.U64v(uint64(len(t.Columns)))
+		for i := range t.Columns {
+			t.Columns[i].encode(e)
+		}
 	}
 	e.I64(t.CTime)
 	e.End()

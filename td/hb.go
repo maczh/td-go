@@ -2,6 +2,7 @@ package td
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -60,12 +61,8 @@ var (
 //
 // What it leaves out, and why:
 //
-//   - The keyed payloads (HEARTBEAT_KEY_DBINFO, _TMQ, _TXN_KEEPALIVE). Each one is a conversation with a
-//     component this session does not have yet: a versioned metadata cache, a consumer, a transaction. An
-//     empty info list is what a C connection that has none of the three sends.
-//   - The in-flight query list. SQL runs on taosadapter, so the queries of this process are not ones a
-//     native heartbeat can name; a killRid in the answer is therefore read and dropped rather than acted
-//     on, and an admin's KILL QUERY reaches the adapter's copy of the query instead.
+//   - The keyed DB, TMQ and transaction payloads. The 3.3 query heartbeat does request
+//     the password version through the user-auth key.
 //   - The user-declared fields (userApp, userIp, connector info, the dual-stack address), which the C fills
 //     from taos_set_connection_option (clientMain.c:485-518) and td-go has no equivalent of.
 //   - The C's clock-skew refusal, which drops a reply whose svrTimestamp is more than
@@ -125,7 +122,9 @@ func (h *hbLoop) wait() { <-h.done }
 // a change, never across the round trip: a heartbeat that delayed a write by a network latency would be
 // worse than no heartbeat at all.
 func (h *hbLoop) tick() {
-	req, conn, tail := h.prepare()
+	ctx, cancel := context.WithTimeout(context.Background(), hbRoundTimeout)
+	defer cancel()
+	req, conn, tail := h.prepare(ctx)
 	if req == nil {
 		return
 	}
@@ -137,8 +136,6 @@ func (h *hbLoop) tick() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), hbRoundTimeout)
-	defer cancel()
 	resp, err := conn.Do(ctx, &transport.Request{Type: uint32(msgtype.MndHeartbeat), Body: body})
 	if err != nil {
 		h.dropped(conn)
@@ -155,19 +152,21 @@ func (h *hbLoop) tick() {
 		// socket is still the mnode's own answer to a frame it accepted, which is the half that matters.
 		return
 	}
-	h.apply(rsp)
+	if task := h.apply(conn, rsp); task != nil {
+		_ = task.releaseTask()
+	}
 }
 
 // prepare reads what a report needs and the socket to send it on. A nil report means there is nothing to do
 // this tick: the session is closed, marked dead by an earlier answer, or has no connection yet.
-func (h *hbLoop) prepare() (*proto.HbBatchReq, *transport.Conn, bool) {
+func (h *hbLoop) prepare(ctx context.Context) (*proto.HbBatchReq, *transport.Conn, bool) {
 	n := h.n
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed || n.hbErr != nil {
 		return nil, nil, false
 	}
-	if err := n.ensure(context.Background()); err != nil {
+	if err := n.ensure(ctx); err != nil {
 		return nil, nil, false
 	}
 	return &proto.HbBatchReq{
@@ -181,7 +180,14 @@ func (h *hbLoop) prepare() (*proto.HbBatchReq, *transport.Conn, bool) {
 // information_schema.app, and a driver that reported guesses there would be worse than one that reports
 // nothing.
 func (n *nativeSession) hbReport() proto.HbReq {
-	return proto.HbReq{
+	query := &proto.HbQueryReq{ConnID: n.connID}
+	n.queries.Range(func(_, value any) bool {
+		desc := value.(*nativeFetchSource).activity.desc
+		desc.Useconds = (time.Now().UnixMilli() - desc.StartTime) * 1000
+		query.Descs = append(query.Descs, desc)
+		return true
+	})
+	req := proto.HbReq{
 		Key: proto.HbConnKey{TscRid: n.tscRid, Conn: proto.ConnTypeQuery},
 		App: proto.HbApp{
 			ID:        appID,
@@ -191,23 +197,27 @@ func (n *nativeSession) hbReport() proto.HbReq {
 		},
 		// A connection with nothing running still reports itself, because connId is the half the mnode
 		// answers to: it is how a KILL CONNECTION finds this session (mndProfile.c:976).
-		Query:     &proto.HbQueryReq{ConnID: n.connID},
+		Query:     query,
 		ServerVer: n.version.Text,
 		User:      n.tcfg.User,
 		Token:     n.cfg.Token,
 		PassVer:   n.passVer,
 	}
+	if !n.version.AtLeast34() && n.cfg.Token == "" {
+		req.Info = []proto.HbKV{proto.HeartbeatUserAuth(n.tcfg.User)}
+	}
+	return req
 }
 
 // apply takes the answer for this connection out of the batch. The C looks the report up by key and ignores
 // a response for a connection it does not have (clientHb.c:709-716); this has one connection, so the match
 // is against its own rid.
-func (h *hbLoop) apply(rsp *proto.HbBatchRsp) {
+func (h *hbLoop) apply(conn *transport.Conn, rsp *proto.HbBatchRsp) *nativeFetchSource {
 	n := h.n
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed {
-		return
+	if n.closed || n.mnode != conn {
+		return nil
 	}
 	var mine *proto.HbRsp
 	for i := range rsp.Rsps {
@@ -217,11 +227,24 @@ func (h *hbLoop) apply(rsp *proto.HbBatchRsp) {
 		}
 	}
 	if mine == nil {
-		return
+		return nil
+	}
+	if !n.version.AtLeast34() {
+		for _, info := range mine.Info {
+			if info.Key != proto.HbKeyUserAuth {
+				continue
+			}
+			version, err := proto.HeartbeatPasswordVersion(info.Value, n.tcfg.User)
+			if err == nil && version > n.passVer {
+				n.hbErr = fmt.Errorf("td: password changed after this session authenticated: %w", errs.MndAuthFailure)
+				h.shutdown()
+				return nil
+			}
+		}
 	}
 	q := mine.Query
 	if q == nil {
-		return
+		return nil
 	}
 	// The mnode's copy of the connection id wins: it recreates the object when a heartbeat arrives for a
 	// connection it had freed, and the new id is the only one the next report will be recognised by
@@ -231,10 +254,12 @@ func (h *hbLoop) apply(rsp *proto.HbBatchRsp) {
 	// physical-plan job. Keep the mnode's latest copy under the native-session lock so the
 	// native SQL path can choose a qnode without going through the adapter.
 	n.qnodes = append(n.qnodes[:0], q.Qnodes...)
-	if q.TotalDnodes > 1 && !q.EpSet.Equal(n.mgmt) {
+	if q.TotalDnodes > 1 && len(q.EpSet.Eps) != 0 && !q.EpSet.Equal(n.mgmt) {
 		// A single-dnode cluster has nothing to move to, which is why the C only follows the answer when it
 		// claims more than one dnode (clientHb.c:731).
 		n.mgmt = q.EpSet
+		clear(n.layouts)
+		clear(n.metas)
 	}
 	switch q.Kill {
 	case proto.KillConnAuth:
@@ -251,6 +276,14 @@ func (h *hbLoop) apply(rsp *proto.HbBatchRsp) {
 		_ = n.forgetLocked()
 		h.shutdown()
 	}
+	if q.KillRid != 0 {
+		if value, ok := n.queries.Load(q.KillRid); ok {
+			source := value.(*nativeFetchSource)
+			source.activity.cancel(errs.TscQueryKilled)
+			return source
+		}
+	}
+	return nil
 }
 
 // dropped is the transport error path. Only the management socket is known to be at fault, and the caches
@@ -264,4 +297,42 @@ func (h *hbLoop) dropped(conn *transport.Conn) {
 		_ = conn.Close()
 		n.mnode = nil
 	}
+}
+
+// ReauthenticateNative starts a fresh native session after the mnode reports
+// a password change. A failed handshake leaves the authentication failure
+// in place so the caller can retry with updated credentials.
+func (c *Client) ReauthenticateNative(ctx context.Context, password string) error {
+	if c == nil || c.native == nil {
+		return ErrNoNative
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	n := c.native
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return ErrClosed
+	}
+	if !errors.Is(n.hbErr, errs.MndAuthFailure) {
+		n.mu.Unlock()
+		return errors.New("td: native session has no pending password change")
+	}
+
+	old := n.hb
+	n.hb = nil
+	previousPassword, previousError := n.cfg.Password, n.hbErr
+	n.cfg.Password, n.hbErr = password, nil
+	_ = n.forgetLocked()
+	err := n.dial(ctx)
+	if err != nil {
+		n.cfg.Password, n.hbErr = previousPassword, previousError
+	}
+	n.mu.Unlock()
+	if old != nil {
+		old.shutdown()
+		old.wait()
+	}
+	return err
 }

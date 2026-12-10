@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -546,4 +547,107 @@ func sameDay(a, b time.Time) bool {
 	ay, am, ad := a.In(time.Local).Date()
 	by, bm, bd := b.In(time.Local).Date()
 	return ay == by && am == bm && ad == bd
+}
+
+func TestLiveNativeStmt2RowFormats(t *testing.T) {
+	live.SkipUnless(t)
+	for _, ep := range live.Adapters {
+		t.Run(ep.Name, func(t *testing.T) {
+			c, sql, db := liveNative(t, ep, "vgroups 1")
+			mustExec(t, sql, fmt.Sprintf("create stable %s.row_samples (ts timestamp, val int, note nchar(32), spare bigint) tags (site int)", db))
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			base := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+			for _, opts := range []Stmt2Options{{BindRowFormat: true}, {Interlace: true}} {
+				stmt, err := c.PrepareInsertWithOptions("insert into ? using row_samples tags (?) (ts, val, note) values (?, ?, ?)", opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < 4; i++ {
+					err := stmt.Bind(Binding{
+						Table: fmt.Sprintf("row_child_%t_%d", opts.Interlace, i),
+						Tags:  []any{i},
+						Rows: [][]any{
+							{base.Add(time.Millisecond), int64(21), "你好"},
+							{base, nil, ""},
+							{base.Add(2 * time.Millisecond), None, nil},
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got, err := stmt.Exec(ctx); err != nil || got != 12 {
+					t.Fatalf("mode %+v: affected %d, error %v", opts, got, err)
+				}
+				if err := stmt.Close(); err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < 4; i++ {
+					count := 0
+					scan(t, c, fmt.Sprintf("select val, note, spare, site from %s.row_child_%t_%d order by ts", db, opts.Interlace, i), func(row int, r *Rows) {
+						count++
+						want := [][]any{{nil, "", nil, int32(i)}, {int32(21), "你好", nil, int32(i)}, {nil, nil, nil, int32(i)}}
+						got, err := r.Values()
+						if row >= len(want) || err != nil || !reflect.DeepEqual(got, want[row]) {
+							t.Errorf("mode %+v child %d row %d: got %#v, error %v", opts, i, row, got, err)
+						}
+					})
+					if count != 3 {
+						t.Errorf("mode %+v child %d: read %d rows, want 3", opts, i, count)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestLiveNativeStmt2InterlaceThroughput(t *testing.T) {
+	live.SkipUnless(t)
+	for _, ep := range live.Adapters {
+		t.Run(ep.Name, func(t *testing.T) {
+			c, sql, db := liveNative(t, ep, "vgroups 3")
+			mustExec(t, sql, fmt.Sprintf("create stable %s.bulk_samples (ts timestamp, val int, note varchar(32)) tags (site int)", db))
+			const tables, perTable = 20, 500
+			base := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+			for _, interlace := range []bool{false, true} {
+				stmt, err := c.PrepareInsertWithOptions("insert into ? using bulk_samples tags (?) values (?, ?, ?)", Stmt2Options{
+					Interlace: interlace, BindRowFormat: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bindings := make([]Binding, tables)
+				for i := range bindings {
+					binding := Binding{Table: fmt.Sprintf("bulk_%t_%d", interlace, i), Tags: []any{i}, Rows: make([][]any, perTable)}
+					for r := range binding.Rows {
+						binding.Rows[r] = []any{base.Add(time.Duration(r) * time.Millisecond), r, "row"}
+					}
+					bindings[i] = binding
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				start := time.Now()
+				if err := stmt.BindBatch(bindings...); err != nil {
+					cancel()
+					t.Fatal(err)
+				}
+				count, err := stmt.Exec(ctx)
+				cancel()
+				if err != nil || count != tables*perTable {
+					t.Fatalf("interlace=%t affected %d: %v", interlace, count, err)
+				}
+				t.Logf("interlace=%t %d rows in %s (%.0f rows/s)", interlace, count, time.Since(start), float64(count)/time.Since(start).Seconds())
+				for _, binding := range bindings {
+					scan(t, c, fmt.Sprintf("select count(*) from %s.%s", db, binding.Table), func(_ int, r *Rows) {
+						if got, err := r.Int(0); err != nil || got != perTable {
+							t.Errorf("%s: count = %d, %v", binding.Table, got, err)
+						}
+					})
+				}
+				if err := stmt.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
 }

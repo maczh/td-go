@@ -74,7 +74,7 @@ const (
 // scheduler resolves that one when it builds the node's endpoints rather than by refreshing a cache.
 func RefreshForCode(code errs.Code) RefreshScope {
 	switch code {
-	case errs.VndHashMismatch, errs.VndInvalidVgroupId, errs.SchDataSrcEpMiss:
+	case errs.VndHashMismatch, errs.VndInvalidVgroupId, errs.SchDataSrcEpMiss, errs.SynNotLeader:
 		return RefreshFull
 	case errs.ParTableNotExist, errs.TdbTableNotExist, errs.ParInvalidColumnsNum, errs.ParInvalidColumn,
 		errs.ParTagsNotMatched, errs.ParValueTooLong, errs.ParInvalidDropCol, errs.TdbInvalidTableId,

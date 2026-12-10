@@ -3,6 +3,7 @@ package td
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/maczh/td-go/v2/msgtype"
@@ -67,5 +68,30 @@ func TestNativeFetchSourceReadsBlocksAndDropsTask(t *testing.T) {
 	}
 	if len(conn.requests) != 3 || conn.requests[0].Type != uint32(msgtype.SchFetch) || conn.requests[1].Type != uint32(msgtype.SchFetch) || conn.requests[2].Type != uint32(msgtype.SchDropTask) {
 		t.Fatalf("requests: %+v", conn.requests)
+	}
+}
+
+func TestRowsCanceledFetchDropsTaskOnce(t *testing.T) {
+	conn := &fetchSequenceConn{}
+	fetch := proto.ResFetchReq{VGroupID: 3, SID: 1, QueryID: 2, TaskID: 4, ClientID: 5}
+	drop := proto.TaskDropReq{VGroupID: 3, SID: 1, QueryID: 2, TaskID: 4, ClientID: 5, RefID: 6}
+	source, err := newNativeFetchSource(conn, fetch, drop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := &Rows{src: source}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if rows.Next(ctx) || !errors.Is(rows.Err(), context.Canceled) {
+		t.Fatalf("canceled Next returned %v", rows.Err())
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(conn.requests) != 1 || conn.requests[0].Type != uint32(msgtype.SchDropTask) {
+		t.Fatalf("requests = %v, want a single drop", conn.requests)
 	}
 }

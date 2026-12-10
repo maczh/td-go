@@ -47,9 +47,14 @@ func (cn *conn) ExecContext(ctx context.Context, query string, args []sqlDriver.
 	if err != nil {
 		return nil, err
 	}
+	if !cn.valid() {
+		return nil, sqlDriver.ErrBadConn
+	}
 	n, err := cn.c.Exec(ctx, sql)
 	if err != nil {
-		return nil, cn.wrap(err)
+		// A transport failure after dispatch can leave an applied write.
+		// IsValid retires the connection without asking database/sql to replay.
+		return nil, err
 	}
 	return execResult{rows: n}, nil
 }
@@ -85,8 +90,8 @@ func (cn *conn) statement(query string, args []sqlDriver.NamedValue) (string, er
 // out a socket that answers nothing; a server answer is returned as it is, so the code
 // stays readable with errors.As.
 func (cn *conn) wrap(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
 	if cn.c.IsClosed() || errors.Is(err, td.ErrClosed) {
 		return fmt.Errorf("%w: %v", sqlDriver.ErrBadConn, err)

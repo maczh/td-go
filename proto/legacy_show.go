@@ -3,6 +3,7 @@ package proto
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 )
 
 // TDengine 2.6.0.12 CM_SHOW(91) messages, from taosmsg.h ver-2.6.0.12.
@@ -23,6 +24,9 @@ const (
 	LegacyShowMNodes  uint8 = 5
 	LegacyShowVGroups uint8 = 6
 	LegacyShowStables uint8 = 7
+	LegacyShowQueries uint8 = 9
+	LegacyShowStreams uint8 = 10
+	LegacyShowConns   uint8 = 12
 )
 
 // EncodeLegacyShow serializes SShowMsg. db must be the full name
@@ -87,22 +91,29 @@ func DecodeLegacyShowRows(data []byte, cols []LegacyField, rows int32) ([][]any,
 	if rows < 0 {
 		return nil, fmt.Errorf("proto: negative show row count %d", rows)
 	}
-	var total int32
+	var total int
 	for _, c := range cols {
-		total += int32(c.Bytes)
+		width := max(1, legacyTypeBytes(c.Type))
+		if c.Type == LegacyTypeBinary || c.Type == LegacyTypeNChar {
+			width = 2
+		}
+		if int(c.Bytes) < width {
+			return nil, fmt.Errorf("proto: show column %q has invalid width %d", c.Name, c.Bytes)
+		}
+		total += int(c.Bytes)
 	}
-	if int64(total)*int64(rows) > int64(len(data)) {
-		return nil, fmt.Errorf("proto: show block needs %d bytes, have %d", total*rows, len(data))
+	if rows > 0 && (total == 0 || int64(total)*int64(rows) > int64(len(data))) {
+		return nil, fmt.Errorf("proto: show block needs %d bytes, have %d", int64(total)*int64(rows), len(data))
 	}
 	out := make([][]any, rows)
 	for i := range out {
 		out[i] = make([]any, len(cols))
 	}
-	var off int32
+	var off int
 	for ci, c := range cols {
 		stride := c.Bytes
 		for ri := int32(0); ri < rows; ri++ {
-			p := data[off+int32(stride)*ri:]
+			p := data[off+int(stride)*int(ri):]
 			switch c.Type {
 			case LegacyTypeBool:
 				out[ri][ci] = p[0] != 0
@@ -117,11 +128,11 @@ func DecodeLegacyShowRows(data []byte, cols []LegacyField, rows int32) ([][]any,
 			case LegacyTypeInt:
 				out[ri][ci] = int64(int32(binary.LittleEndian.Uint32(p)))
 			case LegacyTypeFloat:
-				out[ri][ci] = float64(float32(binary.LittleEndian.Uint32(p)))
+				out[ri][ci] = float64(math.Float32frombits(binary.LittleEndian.Uint32(p)))
 			case LegacyTypeBigInt, LegacyTypeTime:
 				out[ri][ci] = int64(binary.LittleEndian.Uint64(p))
 			case LegacyTypeDouble:
-				out[ri][ci] = float64(binary.LittleEndian.Uint64(p))
+				out[ri][ci] = math.Float64frombits(binary.LittleEndian.Uint64(p))
 			case LegacyTypeBinary:
 				n := int(binary.LittleEndian.Uint16(p))
 				if n > int(stride)-2 || n < 0 {
@@ -140,7 +151,7 @@ func DecodeLegacyShowRows(data []byte, cols []LegacyField, rows int32) ([][]any,
 				out[ri][ci] = append([]byte(nil), p[:stride]...)
 			}
 		}
-		off += int32(stride) * rows
+		off += int(stride) * int(rows)
 	}
 	return out, nil
 }

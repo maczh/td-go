@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/maczh/td-go/v2/errs"
@@ -20,10 +21,30 @@ type nativeQueryConn interface {
 // nativeFetchSource owns a qnode task's result stream. Query planning supplies
 // the task identity; this source performs scheduler fetches and drops the task
 // when Rows is closed.
+type nativeQueryActivity struct {
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	desc       proto.HbQueryDesc
+	unregister func()
+}
+
+func (a *nativeQueryActivity) operationContext(ctx context.Context) (context.Context, func()) {
+	call, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(a.ctx, func() { cancel(context.Cause(a.ctx)) })
+	if err := context.Cause(a.ctx); err != nil {
+		cancel(err)
+	}
+	return call, func() { stop(); cancel(nil) }
+}
+
 type nativeFetchSource struct {
 	conn  nativeQueryConn
 	fetch proto.ResFetchReq
 	drop  proto.TaskDropReq
+
+	activity *nativeQueryActivity
+	dropOnce sync.Once
+	dropErr  error
 
 	blocks   [][]byte
 	done     bool
@@ -49,6 +70,11 @@ func (s *nativeFetchSource) NextBlock(ctx context.Context) ([]byte, bool, error)
 	if s.closed {
 		return nil, false, ErrClosed
 	}
+	if s.activity != nil {
+		var stop func()
+		ctx, stop = s.activity.operationContext(ctx)
+		defer stop()
+	}
 	for {
 		if len(s.blocks) > 0 {
 			block := s.blocks[0]
@@ -71,6 +97,9 @@ func (s *nativeFetchSource) NextBlock(ctx context.Context) ([]byte, bool, error)
 		}
 		rsp, err := s.conn.Do(ctx, &transport.Request{Type: uint32(msgtype.SchFetch), Body: body})
 		if err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return nil, false, cause
+			}
 			return nil, false, fmt.Errorf("td: native fetch: %w", err)
 		}
 		if rsp == nil {
@@ -111,6 +140,21 @@ func (s *nativeFetchSource) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.blocks = nil
+	return s.releaseTask()
+}
+
+func (s *nativeFetchSource) releaseTask() error {
+	s.dropOnce.Do(func() {
+		if s.activity != nil {
+			s.activity.unregister()
+		}
+		s.dropErr = s.dropTask()
+	})
+	return s.dropErr
+}
+
+func (s *nativeFetchSource) dropTask() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	body, err := s.drop.Encode()

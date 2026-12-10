@@ -49,6 +49,37 @@ func TestLegacy2xModePartialMergeAndValidation(t *testing.T) {
 	}
 }
 
+func TestLegacy2xStableModePartialMatchesClientNullResult(t *testing.T) {
+	var acc legacy2xAggAcc
+	acc.col = proto.LegacyQueryCol{Type: int16(proto.LegacyTypeBinary), Fn: proto.LegacyFuncMode, ColType: int16(proto.LegacyTypeInt), ColBytes: 4}
+	partial := modePartial(struct {
+		value int32
+		count int64
+	}{7, 2})
+	if err := acc.add(partial); err != nil {
+		t.Fatalf("validate stable MODE partial: %v", err)
+	}
+	if got := acc.finish(); got != nil {
+		t.Fatalf("stable MODE result = %#v, want NULL per 2.6 C client", got)
+	}
+}
+
+func TestLegacy2xModePartialWidthMatchesClientLimit(t *testing.T) {
+	for _, tc := range []struct {
+		bytes int32
+		want  int32
+	}{
+		{bytes: 4, want: 120004},
+		{bytes: 100, want: 1 << 20},
+		{bytes: (1 << 20) + 1, want: 1 << 20},
+		{bytes: 1 << 20, want: 1 << 20},
+	} {
+		if got := legacy2xModePartialBytes(tc.bytes); got != tc.want {
+			t.Fatalf("mode partial width for input %d = %d, want %d", tc.bytes, got, tc.want)
+		}
+	}
+}
+
 func legacyRatePartial(firstValue float64, firstKey int64, lastValue float64, lastKey int64, correction float64, hasResult byte) []byte {
 	b := make([]byte, 48)
 	binary.LittleEndian.PutUint64(b, math.Float64bits(correction))

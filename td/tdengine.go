@@ -321,6 +321,8 @@ func (c *Client) Exec(ctx context.Context, sql string) (int64, error) {
 		// and reading "no native attempt" as "the native attempt succeeded" swallows it into a silent no-op.
 		var run func(context.Context, string) (int64, error)
 		switch {
+		case par.IsDeleteStatement(sql):
+			run = c.execNativeDelete
 		case par.IsInsertStatement(sql):
 			run = c.execNativeInsert
 		case par.IsDatabaseStatement(sql):
@@ -363,6 +365,9 @@ func (c *Client) Query(ctx context.Context, sql string) (*Rows, error) {
 		return nil, ErrClosed
 	}
 	if c.ws == nil {
+		if par.IsShowStatement(sql) {
+			return c.queryNativeShow(ctx, sql)
+		}
 		return c.queryNative(ctx, sql)
 	}
 	res, err := c.ws.Query(ctx, sql)

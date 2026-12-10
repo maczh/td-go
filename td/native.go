@@ -1,6 +1,7 @@
 package td
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -81,6 +82,7 @@ type nativeSession struct {
 	submit  []byte
 	scratch frameScratch
 	closed  bool
+	queries sync.Map // request id to *nativeFetchSource
 
 	// The heartbeat identity of this connection, all of it taken from the CONNECT response and all of it
 	// under mu: tscRid is the handle id this session reports itself by (the C takes it from the STscObj's
@@ -174,6 +176,11 @@ func (n *nativeSession) forgetLocked() error {
 		delete(n.conns, addr)
 	}
 	n.mnode = nil
+	n.queries.Range(func(key, value any) bool {
+		value.(*nativeFetchSource).activity.cancel(ErrClosed)
+		n.queries.Delete(key)
+		return true
+	})
 	// A reconnect is not a resume: the account id and the mnode endpoints came out of the handshake, and
 	// a vgroup whose leader moved is exactly the thing a stale cache hides.
 	n.layouts = nil
@@ -187,6 +194,9 @@ func (n *nativeSession) ensure(ctx context.Context) error {
 	// Every entry point to the native route runs through here, which is what makes a heartbeat's verdict
 	// about this connection stick: the socket may be wide open and the mnode still has no connection to
 	// write with.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if n.hbErr != nil {
 		return n.hbErr
 	}
@@ -212,7 +222,13 @@ func (n *nativeSession) dial(ctx context.Context) error {
 		n.conns = make(map[string]*transport.Conn)
 	}
 	var first error
-	for _, addr := range n.addrs {
+	addrs := orderedEndpoints(n.mgmt)
+	for _, seed := range n.addrs {
+		if !slices.Contains(addrs, seed) {
+			addrs = append(addrs, seed)
+		}
+	}
+	for _, addr := range addrs {
 		conn, rsp, err := proto.DialConfig(ctx, addr, proto.ConnectReq{
 			ConnType: proto.ConnTypeQuery,
 			// tcfg holds the resolved user, so the handshake and the vgroup sockets that follow it
@@ -228,6 +244,9 @@ func (n *nativeSession) dial(ctx context.Context) error {
 				first = fmt.Errorf("td: native handshake with %s as version %q: %w", addr, n.version.Text, err)
 			}
 			continue
+		}
+		if previous := n.conns[addr]; previous != nil {
+			_ = previous.Close()
 		}
 		n.conns[addr] = conn
 		n.mnode = conn
@@ -258,6 +277,40 @@ func (n *nativeSession) connFor(ctx context.Context, addr string) (*transport.Co
 	return c, nil
 }
 
+func orderedEndpoints(set transport.EpSet) []string {
+	current, ok := set.Current()
+	if !ok {
+		return nil
+	}
+	addrs := []string{current.String()}
+	for _, ep := range set.Eps {
+		if addr := ep.String(); !slices.Contains(addrs, addr) {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
+func (n *nativeSession) connForVgroup(ctx context.Context, vg *proto.VgroupInfo) (*transport.Conn, error) {
+	if len(vg.EpSet.Eps) == 0 {
+		return nil, fmt.Errorf("td: vgroup %d: %w", vg.VGID, proto.ErrNoVgroup)
+	}
+	var first error
+	for _, addr := range orderedEndpoints(vg.EpSet) {
+		conn, err := n.connFor(ctx, addr)
+		if err == nil {
+			return conn, nil
+		}
+		if first == nil {
+			first = err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, first
+}
+
 // qualified is the database name the protocol carries: "acctId.db" rather than the bare name a user
 // types. tNameSetDbName and tNameExtractFullName build it (parTranslater.c:25620-25625) from the account
 // id the CONNECT response reports, and every routing hash, table name and privilege check past that point
@@ -271,12 +324,27 @@ func (n *nativeSession) mnodeDo(ctx context.Context, typ msgtype.Type, body []by
 	if err := n.ensure(ctx); err != nil {
 		return nil, err
 	}
-	resp, err := n.mnode.Do(ctx, &transport.Request{Type: uint32(typ), Body: body})
-	if err != nil {
-		_ = n.forgetLocked()
-		return nil, fmt.Errorf("td: native connection died: %w", err)
+	for attempt := 1; ; attempt++ {
+		resp, err := n.mnode.Do(ctx, &transport.Request{Type: uint32(typ), Body: body})
+		if err != nil {
+			if ctx.Err() == nil {
+				_ = n.forgetLocked()
+			}
+			return nil, fmt.Errorf("td: native management request: %w", err)
+		}
+		if resp.EpSet == nil || len(resp.EpSet.Eps) == 0 || resp.EpSet.Equal(n.mgmt) {
+			return resp, nil
+		}
+		n.mgmt = *resp.EpSet
+		clear(n.layouts)
+		clear(n.metas)
+		if errs.FromWire(resp.Code) != errs.SynNotLeader || attempt == proto.MaxRefreshAttempts {
+			return resp, nil
+		}
+		if err := n.dial(ctx); err != nil {
+			return nil, err
+		}
 	}
-	return resp, nil
 }
 
 // layout is the database's vgroup table, from the cache or from one USE DB.
@@ -286,6 +354,9 @@ func (n *nativeSession) mnodeDo(ctx context.Context, typ msgtype.Type, body []by
 // catalogInt.h:60). Anything else and the mnode is entitled to answer with no vgroups at all, meaning
 // "your cache is still current" (mndDb.c:2490-2493).
 func (n *nativeSession) layout(ctx context.Context, db string) (*proto.UseDbRsp, error) {
+	if err := n.ensure(ctx); err != nil {
+		return nil, err
+	}
 	fqn := n.qualified(db)
 	if l := n.layouts[fqn]; l != nil {
 		return l, nil
@@ -330,11 +401,7 @@ func (n *nativeSession) metaOf(ctx context.Context, l *proto.UseDbRsp, table str
 	if err != nil {
 		return nil, fmt.Errorf("td: route %s: %w", table, err)
 	}
-	addr, err := epAddr(vg)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := n.connFor(ctx, addr)
+	conn, err := n.connForVgroup(ctx, vg)
 	if err != nil {
 		return nil, err
 	}
@@ -365,8 +432,15 @@ func (n *nativeSession) metaOf(ctx context.Context, l *proto.UseDbRsp, table str
 // -- a value out of range, a database that does not exist, a table no create was asked for -- returns on
 // the first attempt.
 func (n *nativeSession) write(ctx context.Context, db string, b Batch) (int64, error) {
+	return n.writeFormat(ctx, db, b, false)
+}
+
+func (n *nativeSession) writeFormat(ctx context.Context, db string, b Batch, rowFormat bool) (int64, error) {
 	if len(b.Rows) == 0 {
 		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -382,7 +456,10 @@ func (n *nativeSession) write(ctx context.Context, db string, b Batch) (int64, e
 	for attempt := 1; ; attempt++ {
 		// The first attempt trusts the metadata td-go already has. Only a retry, which means the server
 		// objected to something about the table, goes looking for it again.
-		rows, scope, err := n.attempt(ctx, db, b, attempt > 1)
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		rows, scope, err := n.attempt(ctx, db, b, attempt > 1, rowFormat)
 		if err == nil {
 			return rows, nil
 		}
@@ -398,12 +475,12 @@ func (n *nativeSession) write(ctx context.Context, db string, b Batch) (int64, e
 //
 // probe asks the server for the target table's metadata even when a super table was named, which is what a
 // retry wants and what a first write to a device that has never been seen does not need.
-func (n *nativeSession) attempt(ctx context.Context, db string, b Batch, probe bool) (int64, proto.RefreshScope, error) {
+func (n *nativeSession) attempt(ctx context.Context, db string, b Batch, probe, rowFormat bool) (int64, proto.RefreshScope, error) {
 	l, err := n.layout(ctx, db)
 	if err != nil {
 		return 0, scopeOf(err), err
 	}
-	frame, stable, scope, err := n.frame(ctx, l, b, probe)
+	frame, stable, scope, err := n.frame(ctx, l, b, probe, rowFormat)
 	if err != nil {
 		return 0, scope, err
 	}
@@ -411,42 +488,45 @@ func (n *nativeSession) attempt(ctx context.Context, db string, b Batch, probe b
 	if err != nil {
 		return 0, proto.RefreshFull, fmt.Errorf("td: route %s: %w", b.Table, err)
 	}
-	addr, err := epAddr(vg)
+	rsp, scope, err := n.submitTables(ctx, vg, []proto.TableData{frame})
 	if err != nil {
-		return 0, proto.RefreshFull, err
-	}
-	body, err := (&proto.SubmitReq{Tables: []proto.TableData{frame}}).AppendEncode(n.submit[:0], vg.VGID)
-	if err != nil {
-		// The frame is the caller's to fix. A column the encoder cannot write says nothing about metadata,
-		// so refreshing would only repeat the refusal.
-		return 0, proto.RefreshNone, fmt.Errorf("td: encode %s: %w", b.Table, err)
-	}
-	// Kept rather than dropped: the next submit encodes into the same block, which is the point of asking for
-	// an append. Nothing holds it past the send -- conn.send copies the framed bytes into the connection's own
-	// buffer under the write lock and returns -- and write holds n.mu across the whole attempt.
-	n.submit = body
-	conn, err := n.connFor(ctx, addr)
-	if err != nil {
-		return 0, proto.RefreshFull, err
-	}
-	resp, err := conn.Do(ctx, &transport.Request{Type: uint32(msgtype.VndSubmit), Body: body})
-	if err != nil {
-		// A socket that broke under a write is not a metadata problem, but it is a reason to drop the
-		// routing table: the leader this batch was aimed at may be the thing that moved.
-		_ = n.forgetLocked()
-		return 0, proto.RefreshNone, fmt.Errorf("td: submit to vgroup %d: %w", vg.VGID, err)
-	}
-	if code := errs.FromWire(resp.Code); code != errs.Success {
-		return 0, proto.RefreshForCode(code), fmt.Errorf("td: write %s: %w", b.Table, code)
-	}
-	// The answer's shape is the server's, not ours: a 3.3.6.0 vnode stops its auto-create entries at the
-	// metadata it hands back, while a 3.4 one adds the request index after it.
-	rsp, err := proto.DecodeSubmitRsp(resp.Body, n.version.AtLeast34())
-	if err != nil {
-		return 0, proto.RefreshNone, fmt.Errorf("td: write %s: %w", b.Table, err)
+		return 0, scope, fmt.Errorf("td: write %s: %w", b.Table, err)
 	}
 	n.cacheCreated(l, b, rsp, stable)
 	return int64(rsp.AffectedRows), proto.RefreshNone, nil
+}
+
+func (n *nativeSession) submitTables(ctx context.Context, vg *proto.VgroupInfo, frames []proto.TableData) (*proto.SubmitRsp, proto.RefreshScope, error) {
+	body, err := (&proto.SubmitReq{Tables: frames}).AppendEncode(n.submit[:0], vg.VGID)
+	if err != nil {
+		return nil, proto.RefreshNone, err
+	}
+	n.submit = body
+	if err := ctx.Err(); err != nil {
+		return nil, proto.RefreshNone, err
+	}
+	conn, err := n.connForVgroup(ctx, vg)
+	if err != nil {
+		return nil, proto.RefreshFull, err
+	}
+	resp, err := conn.Do(ctx, &transport.Request{Type: uint32(msgtype.VndSubmit), Body: body})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, proto.RefreshNone, ctx.Err()
+		}
+		// A lost response can mean the vnode applied the write. Refresh the
+		// connection for the next operation without replaying this request.
+		_ = n.forgetLocked()
+		return nil, proto.RefreshNone, fmt.Errorf("td: submit to vgroup %d: %w", vg.VGID, err)
+	}
+	if resp.EpSet != nil && len(resp.EpSet.Eps) != 0 {
+		vg.EpSet = *resp.EpSet
+	}
+	if code := errs.FromWire(resp.Code); code != errs.Success {
+		return nil, proto.RefreshForCode(code), code
+	}
+	rsp, err := proto.DecodeSubmitRsp(resp.Body, n.version.AtLeast34())
+	return rsp, proto.RefreshNone, err
 }
 
 // cacheCreated records what an auto-create taught td-go about the table, so the next batch to it carries the
@@ -463,7 +543,7 @@ func (n *nativeSession) cacheCreated(l *proto.UseDbRsp, b Batch, rsp *proto.Subm
 		return
 	}
 	for _, c := range rsp.CreatedTables {
-		if c.Meta == nil || c.Meta.TUID == 0 {
+		if c.Meta == nil || c.Meta.TUID == 0 || c.Meta.TableName != "" && c.Meta.TableName != b.Table {
 			continue
 		}
 		child := *stable
@@ -511,17 +591,24 @@ func (n *nativeSession) forgetMeta(db string, b Batch, scope proto.RefreshScope)
 // The frame's cells point into the session's scratch, which the next frame on this session writes over, so a
 // caller has to encode it into bytes before it builds another one. attempt is that caller, and write holds
 // n.mu across both, so nothing else can slip a frame in between.
-func (n *nativeSession) frame(ctx context.Context, l *proto.UseDbRsp, b Batch, probe bool) (proto.TableData, *proto.TableMeta, proto.RefreshScope, error) {
+func (n *nativeSession) frame(ctx context.Context, l *proto.UseDbRsp, b Batch, probe, rowFormat bool) (proto.TableData, *proto.TableMeta, proto.RefreshScope, error) {
+	encode := func(m *proto.TableMeta, uid, suid int64) (proto.TableData, error) {
+		frame, err := build(m, uid, suid, m.SVer, b, n.scratch.encoder(m.Precision), &n.scratch)
+		if err == nil && rowFormat {
+			err = frame.SetRowFormat(m.Columns)
+		}
+		return frame, err
+	}
 	if m := n.cachedMeta(l, b.Table); m != nil {
 		// A table whose metadata is already in hand: uid, schema version and timestamp unit all come from it,
 		// and the write needs no create request.
-		frame, err := build(m, m.TUID, m.SUID, m.SVer, b, n.scratch.encoder(m.Precision), &n.scratch)
+		frame, err := encode(m, m.TUID, m.SUID)
 		return frame, nil, scopeOf(err), err
 	}
 	if b.Stable == "" || probe {
 		m, err := n.metaOf(ctx, l, b.Table)
 		if err == nil {
-			frame, ferr := build(m, m.TUID, m.SUID, m.SVer, b, n.scratch.encoder(m.Precision), &n.scratch)
+			frame, ferr := encode(m, m.TUID, m.SUID)
 			return frame, nil, scopeOf(ferr), ferr
 		}
 		if b.Stable == "" || !isMissingTable(err) {
@@ -545,7 +632,7 @@ func (n *nativeSession) frame(ctx context.Context, l *proto.UseDbRsp, b Batch, p
 		return proto.TableData{}, nil, scopeOf(err), err
 	}
 	enc := n.scratch.encoder(stb.Precision)
-	frame, err := build(stb, 0, stb.TUID, stb.SVer, b, enc, &n.scratch)
+	frame, err := encode(stb, 0, stb.TUID)
 	if err != nil {
 		return proto.TableData{}, nil, scopeOf(err), err
 	}
@@ -663,6 +750,29 @@ func build(m *proto.TableMeta, uid, suid int64, sver int32, b Batch, enc valueEn
 	// One reservation for the batch's declared widths, so the block is sized once instead of between values.
 	enc.at.reserve(len(b.Rows), width)
 
+	var keys []int
+	for i, s := range m.Columns {
+		if s.CID == tsColID || s.Flags&4 == 0 {
+			continue
+		}
+		j := slices.Index(idx, i)
+		if j < 0 {
+			return proto.TableData{}, fmt.Errorf("td: table %s, column %s: %w", b.Table, s.Name, errs.ParPrimaryKeyIsNone)
+		}
+		keys = append(keys, j)
+	}
+	compare := func(a, b int) int {
+		if order := cmp.Compare(ticks[a], ticks[b]); order != 0 {
+			return order
+		}
+		for _, k := range keys {
+			if order := compareSubmitKey(m.Columns[idx[k]].Type, cols[k][a].Val, cols[k][b].Val); order != 0 {
+				return order
+			}
+		}
+		return 0
+	}
+
 	plain := true
 	for r, row := range b.Rows {
 		if len(row) != len(idx) {
@@ -682,8 +792,17 @@ func build(m *proto.TableMeta, uid, suid int64, sver int32, b Batch, enc valueEn
 			return proto.TableData{}, fmt.Errorf("td: table %s: row %d: %w: a row's timestamp cannot be NULL or omitted",
 				b.Table, r, errs.ParPrimaryKeyIsNull)
 		}
+		for _, k := range keys {
+			if cols[k][r].Kind != proto.CellValue {
+				code := errs.ParPrimaryKeyIsNull
+				if cols[k][r].Kind == proto.CellNone {
+					code = errs.ParPrimaryKeyIsNone
+				}
+				return proto.TableData{}, fmt.Errorf("td: table %s, row %d, column %s: %w", b.Table, r, m.Columns[idx[k]].Name, code)
+			}
+		}
 		ticks[r] = int64(binary.LittleEndian.Uint64(cols[ts][r].Val))
-		if r > 0 && ticks[r-1] >= ticks[r] {
+		if plain && r > 0 && compare(r-1, r) >= 0 {
 			plain = false
 		}
 	}
@@ -707,9 +826,9 @@ func build(m *proto.TableMeta, uid, suid int64, sver int32, b Batch, enc valueEn
 			out[j].Cells = cols[j]
 		}
 	} else {
-		order := sortedRows(ticks)
+		order := sortedRows(len(ticks), compare)
 		for k, r := range order {
-			updated := k > 0 && ticks[r] == ticks[order[k-1]]
+			updated := k > 0 && compare(r, order[k-1]) == 0
 			for j := range out {
 				last := len(out[j].Cells) - 1
 				if updated && last >= 0 {
@@ -814,18 +933,30 @@ func indexOfColumn(m *proto.TableMeta, name string) int {
 // through tColDataMergeSort at :6265), and stability is what decides which of two rows sharing a timestamp
 // is the later one -- the merge walks the sorted array forwards, so the row that came last in the batch
 // wins.
-func sortedRows(ticks []int64) []int {
-	order := make([]int, len(ticks))
+func sortedRows(n int, compare func(a, b int) int) []int {
+	order := make([]int, n)
 	for i := range order {
 		order[i] = i
 	}
-	if slices.IsSorted(ticks) {
-		// Skipping the sort for input that is already in order is the same test the C makes before it sets
-		// its doSort flag (tdataformat.c:6386-6405).
-		return order
-	}
-	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(ticks[a], ticks[b]) })
+	slices.SortStableFunc(order, compare)
 	return order
+}
+
+func compareSubmitKey(typ types.Type, a, b []byte) int {
+	if typ.IsVarLen() {
+		return bytes.Compare(a, b)
+	}
+	var x, y uint64
+	for i := range a {
+		x |= uint64(a[i]) << (8 * i)
+		y |= uint64(b[i]) << (8 * i)
+	}
+	switch typ {
+	case types.TinyInt, types.SmallInt, types.Int, types.BigInt:
+		sign := uint64(1) << (8*len(a) - 1)
+		x, y = x^sign, y^sign
+	}
+	return cmp.Compare(x, y)
 }
 
 // mergeCell is one row of one column arriving at a row that already exists.
